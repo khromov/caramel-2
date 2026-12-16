@@ -1,0 +1,21 @@
+[package]
+name = "caramel-helpers"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "CPU-side helpers for the Caramel-2 WebGPU runtime: the exact HF tokenizer and MLX-compatible RNG."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Same version as the Python reference (requirements.txt pins tokenizers==0.22.2).
+tokenizers = { version = "=0.22.2", default-features = false, features = ["fancy-regex"] }
+getrandom = { version = "0.3", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

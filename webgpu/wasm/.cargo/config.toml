@@ -1,0 +1,7 @@
+[build]
+target = "wasm32-unknown-unknown"
+
+[target.wasm32-unknown-unknown]
+# BPE dropout is off, so tokenizers never asks for randomness; a stub backend
+# avoids the wasm-bindgen glue that getrandom's wasm_js backend would pull in.
+rustflags = ["--cfg", 'getrandom_backend="custom"']

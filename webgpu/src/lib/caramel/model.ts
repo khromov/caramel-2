@@ -1,0 +1,618 @@
+import { Gpu, Program, cols, rows, view, type View } from './gpu';
+import { guidanceSchedule, ropeTables, sinEmb, bf16ToF32 } from './math';
+import { Ops, type Linear, type Pos, type Rope } from './ops';
+import { info, rawBytes, readF32, type SafeTensors } from './safetensors';
+import type { WFmt } from './kernels';
+import { GROUP, type QuantFmt } from './quant';
+
+export interface StackCfg {
+	hidden_size: number;
+	intermediate_size: number;
+	num_layers: number;
+	num_heads: number;
+	head_dim: number;
+}
+
+export interface CaramelConfig {
+	sample_rate: number;
+	patch_size: number;
+	feat_dim: number;
+	max_length: number;
+	fsq_dim: number;
+	fsq_scale: number;
+	backbone: StackCfg & {
+		vocab_size: number;
+		num_kv_heads: number;
+		rms_eps: number;
+		rope_theta: number;
+		max_pos: number;
+		rope_orig_max_pos: number;
+		rope_short_factor: number[];
+		rope_long_factor: number[];
+		residual_layers: number;
+		residual_no_rope: boolean;
+	};
+	encoder: StackCfg;
+	flow: StackCfg;
+	vocoder_rates: number[];
+}
+
+interface Layer {
+	ln1: GPUBuffer;
+	ln2: GPUBuffer;
+	qkv: Linear;
+	o: Linear;
+	gu: Linear;
+	down: Linear;
+}
+
+export interface Stack {
+	layers: Layer[];
+	norm: GPUBuffer;
+	hidden: number;
+	inter: number;
+	heads: number;
+	kvh: number;
+	eps: number;
+}
+
+/** Scratch buffers for running a stack on up to M rows (B sequences of L tokens, S key slots). */
+interface StackScratch {
+	hn: GPUBuffer;
+	qkv: GPUBuffer;
+	attn: GPUBuffer;
+	scores: GPUBuffer;
+	gu: GPUBuffer;
+	act: GPUBuffer;
+}
+
+export type WeightFormat = 'bf16' | QuantFmt;
+
+export interface LoadProgress {
+	(loadedBytes: number, totalBytes: number, label: string): void;
+}
+
+const MB = 1024 * 1024;
+
+/** Loads checkpoint tensors into GPU buffers, fusing q/k/v and gate/up like load_checkpoint. */
+class Loader {
+	private gpu: Gpu;
+	private ops: Ops;
+	/** bf16 staging buffers awaiting GPU quantisation; freed once the queue drains. */
+	private staging: GPUBuffer[] = [];
+	private stagingBytes = 0;
+	private st: SafeTensors;
+	private fmt: WeightFormat;
+	private progress?: LoadProgress;
+	loaded = 0;
+	total = 0;
+
+	constructor(gpu: Gpu, ops: Ops, st: SafeTensors, fmt: WeightFormat, progress?: LoadProgress) {
+		this.gpu = gpu;
+		this.ops = ops;
+		this.st = st;
+		this.fmt = fmt;
+		this.progress = progress;
+		for (const [name, t] of st.tensors) if (!name.startsWith('base_lm.embed_tokens')) this.total += t.end - t.begin;
+	}
+
+	private tick(bytes: number, label: string) {
+		this.loaded += bytes;
+		this.progress?.(this.loaded, this.total, label);
+	}
+
+	async f32(name: string): Promise<GPUBuffer> {
+		const data = await readF32(this.st, name);
+		this.tick(info(this.st, name).end - info(this.st, name).begin, name);
+		return this.gpu.upload(data, name);
+	}
+
+	/** Linear from one or more [Ni, K] bf16 tensors stacked along N, optional bias. */
+	async linear(names: string[], bias?: string, fmt: WeightFormat = this.fmt): Promise<Linear> {
+		const infos = names.map((n) => info(this.st, n));
+		const K = infos[0].shape[1];
+		const N = infos.reduce((a, t) => a + t.shape[0], 0);
+		let lin: Linear;
+		if (fmt === 'bf16') {
+			const w = this.gpu.buffer(N * K * 2, names[0]);
+			let off = 0;
+			for (let i = 0; i < names.length; i++) {
+				const bytes = await rawBytes(this.st, names[i]);
+				this.gpu.write(w, off, bytes);
+				off += bytes.byteLength;
+				this.tick(bytes.byteLength, names[i]);
+			}
+			lin = { fmt: 'bf16', N, K, w };
+		} else {
+			// Upload the bf16 bytes as-is, then quantise on the GPU.
+			const q = fmt as QuantFmt;
+			const G = GROUP[q];
+			const src = this.gpu.device.createBuffer({ size: N * K * 2, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST, label: 'q-staging' });
+			let off = 0;
+			for (const n of names) {
+				const bytes = await rawBytes(this.st, n);
+				this.gpu.write(src, off, bytes);
+				off += bytes.byteLength;
+				this.tick(bytes.byteLength, n);
+			}
+			const per = q === 'q8' ? 4 : 8;
+			lin = { fmt: q, N, K, G, w: this.gpu.buffer((N * K * 4) / per, names[0] + '.q'), scales: this.gpu.buffer((N * K * 4) / G, names[0] + '.s') };
+			const prog = new Program();
+			this.ops.quantize(prog, src, lin.w, lin.scales!, N * K, q, G);
+			const enc = this.gpu.device.createCommandEncoder();
+			const pass = enc.beginComputePass();
+			prog.encode(pass);
+			pass.end();
+			this.gpu.device.queue.submit([enc.finish()]);
+			this.staging.push(src);
+			this.stagingBytes += N * K * 2;
+			if (this.stagingBytes > 256 * MB) await this.drain();
+		}
+		if (bias) lin.bias = await this.f32(bias);
+		return lin;
+	}
+
+	async drain(): Promise<void> {
+		await this.gpu.device.queue.onSubmittedWorkDone();
+		for (const b of this.staging) b.destroy();
+		this.staging = [];
+		this.stagingBytes = 0;
+	}
+
+	async stack(prefix: string, cfg: StackCfg, kvh: number, eps: number, nLayers = cfg.num_layers): Promise<Stack> {
+		const layers: Layer[] = [];
+		for (let i = 0; i < nLayers; i++) {
+			const p = `${prefix}.layers.${i}`;
+			layers.push({
+				ln1: await this.f32(`${p}.input_layernorm.weight`),
+				ln2: await this.f32(`${p}.post_attention_layernorm.weight`),
+				qkv: await this.linear([`${p}.self_attn.q_proj.weight`, `${p}.self_attn.k_proj.weight`, `${p}.self_attn.v_proj.weight`]),
+				o: await this.linear([`${p}.self_attn.o_proj.weight`]),
+				gu: await this.linear([`${p}.mlp.gate_proj.weight`, `${p}.mlp.up_proj.weight`]),
+				down: await this.linear([`${p}.mlp.down_proj.weight`])
+			});
+		}
+		return {
+			layers,
+			norm: await this.f32(`${prefix}.norm.weight`),
+			hidden: cfg.hidden_size,
+			inter: cfg.intermediate_size,
+			heads: cfg.num_heads,
+			kvh,
+			eps
+		};
+	}
+}
+
+export interface VoicePrefix {
+	len: number;
+	/** f32 [layers][kvh][len][128] */
+	bk: Float32Array;
+	bv: Float32Array;
+	rk: Float32Array;
+	rv: Float32Array;
+}
+
+/** The acoustic model (everything except the vocoder), resident on the GPU. */
+export class AcousticModel {
+	readonly cfg: CaramelConfig;
+	readonly gpu: Gpu;
+	readonly ops: Ops;
+	readonly format: WeightFormat;
+	base!: Stack;
+	residual!: Stack;
+	encoder!: Stack;
+	decoder!: Stack;
+	enc = {} as { inProj: Linear; special: GPUBuffer };
+	est = {} as { inProj: Linear; condProj: Linear; outProj: Linear; t1: Linear; t2: Linear; dt1: Linear; dt2: Linear };
+	fsqIn!: Linear;
+	fsqOut!: Linear;
+	encToLm!: Linear;
+	lmToDit!: Linear;
+	resToDit!: Linear;
+	fusion!: Linear;
+	stopProj!: Linear;
+	stopHead!: Linear;
+	lmRope!: Rope;
+	localRope!: Rope;
+	private st: SafeTensors;
+	voices = new Map<string, VoicePrefix>();
+
+	private constructor(gpu: Gpu, ops: Ops, cfg: CaramelConfig, st: SafeTensors, format: WeightFormat) {
+		this.gpu = gpu;
+		this.ops = ops;
+		this.cfg = cfg;
+		this.st = st;
+		this.format = format;
+	}
+
+	static async load(
+		gpu: Gpu,
+		ops: Ops,
+		cfg: CaramelConfig,
+		model: SafeTensors,
+		voices: SafeTensors,
+		format: WeightFormat = 'bf16',
+		progress?: LoadProgress
+	): Promise<AcousticModel> {
+		const m = new AcousticModel(gpu, ops, cfg, model, format);
+		const L = new Loader(gpu, ops, model, format, progress);
+		const b = cfg.backbone;
+		const kvh = b.num_kv_heads;
+		m.base = await L.stack('base_lm', b, kvh, b.rms_eps);
+		m.residual = await L.stack('residual_lm', b, kvh, b.rms_eps, b.residual_layers);
+		m.encoder = await L.stack('feat_encoder.encoder', cfg.encoder, kvh, b.rms_eps);
+		m.decoder = await L.stack('feat_decoder.estimator.decoder', cfg.flow, kvh, b.rms_eps);
+		// Small projections stay bf16 whatever the format: they are a tiny share of the bytes.
+		const small = (names: string[], bias?: string) => L.linear(names, bias, 'bf16');
+		m.enc = {
+			inProj: await small(['feat_encoder.in_proj.weight'], 'feat_encoder.in_proj.bias'),
+			special: await L.f32('feat_encoder.special_token')
+		};
+		const e = 'feat_decoder.estimator';
+		m.est = {
+			inProj: await small([`${e}.in_proj.weight`], `${e}.in_proj.bias`),
+			condProj: await small([`${e}.cond_proj.weight`], `${e}.cond_proj.bias`),
+			outProj: await small([`${e}.out_proj.weight`], `${e}.out_proj.bias`),
+			t1: await small([`${e}.time_mlp.linear_1.weight`], `${e}.time_mlp.linear_1.bias`),
+			t2: await small([`${e}.time_mlp.linear_2.weight`], `${e}.time_mlp.linear_2.bias`),
+			dt1: await small([`${e}.delta_time_mlp.linear_1.weight`], `${e}.delta_time_mlp.linear_1.bias`),
+			dt2: await small([`${e}.delta_time_mlp.linear_2.weight`], `${e}.delta_time_mlp.linear_2.bias`)
+		};
+		m.fsqIn = await small(['fsq_layer.in_proj.weight'], 'fsq_layer.in_proj.bias');
+		m.fsqOut = await small(['fsq_layer.out_proj.weight'], 'fsq_layer.out_proj.bias');
+		m.encToLm = await L.linear(['enc_to_lm_proj.weight'], 'enc_to_lm_proj.bias');
+		m.lmToDit = await small(['lm_to_dit_proj.weight'], 'lm_to_dit_proj.bias');
+		m.resToDit = await small(['res_to_dit_proj.weight'], 'res_to_dit_proj.bias');
+		m.fusion = await L.linear(['fusion_concat_proj.weight'], 'fusion_concat_proj.bias');
+		m.stopProj = await L.linear(['stop_proj.weight'], 'stop_proj.bias');
+		m.stopHead = await small(['stop_head.weight']);
+		await L.drain();
+
+		const lm = ropeTables(b.head_dim, b.rope_theta, b.max_pos, b.rope_orig_max_pos, b.rope_short_factor, b.rope_long_factor, cfg.max_length);
+		m.lmRope = { cos: gpu.upload(lm.cos, 'lm_cos'), sin: gpu.upload(lm.sin, 'lm_sin') };
+		const loc = ropeTables(cfg.flow.head_dim, b.rope_theta, b.max_pos, b.rope_orig_max_pos, b.rope_short_factor, b.rope_long_factor, 64);
+		m.localRope = { cos: gpu.upload(loc.cos, 'loc_cos'), sin: gpu.upload(loc.sin, 'loc_sin') };
+
+		for (const name of new Set([...voices.tensors.keys()].map((k) => k.split('.')[0]))) {
+			if (!voices.tensors.has(`${name}.bk`)) continue;
+			m.voices.set(name, {
+				len: info(voices, `${name}.bk`).shape[3],
+				bk: await readF32(voices, `${name}.bk`),
+				bv: await readF32(voices, `${name}.bv`),
+				rk: await readF32(voices, `${name}.rk`),
+				rv: await readF32(voices, `${name}.rv`)
+			});
+		}
+		return m;
+	}
+
+	/** Embedding rows for token ids, read from the checkpoint on demand (the table stays off the GPU). */
+	async embed(ids: number[]): Promise<Float32Array> {
+		const t = info(this.st, 'base_lm.embed_tokens.weight');
+		const H = t.shape[1];
+		const out = new Float32Array(ids.length * H);
+		for (let i = 0; i < ids.length; i++) {
+			const bytes = await this.st.source.read(t.begin + ids[i] * H * 2, H * 2);
+			const row = bf16ToF32(new Uint16Array(new Uint8Array(bytes).buffer, 0, H));
+			out.set(row, i * H);
+		}
+		return out;
+	}
+
+	scratch(st: Stack, M: number, scoreSlots: number): StackScratch {
+		const g = this.gpu;
+		const qkvDim = (st.heads + 2 * st.kvh) * 128;
+		return {
+			hn: g.f32(M * st.hidden, 'hn'),
+			qkv: g.f32(M * qkvDim, 'qkv'),
+			attn: g.f32(M * st.heads * 128, 'attn'),
+			scores: g.f32(scoreSlots, 'scores'),
+			gu: g.f32(M * 2 * st.inter, 'gu'),
+			act: g.f32(M * st.inter, 'act')
+		};
+	}
+
+	/**
+	 * Record a transformer stack on the residual stream x (M = B * L rows, updated in place);
+	 * the final norm of the first `normRows` rows goes to `out`.
+	 */
+	recordStack(
+		prog: Program,
+		st: Stack,
+		x: View,
+		out: View,
+		sc: StackScratch,
+		a: {
+			B: number;
+			L: number;
+			rope: Rope | null;
+			ropePos: Pos;
+			causal: boolean;
+			past: number;
+			normRows?: number;
+			kv?: { caches: { k: GPUBuffer; v: GPUBuffer }[]; len: number; pos: Pos; S: number };
+		}
+	): void {
+		const ops = this.ops;
+		const M = a.B * a.L;
+		const H = st.heads;
+		const qDim = H * 128;
+		const qkvDim = qDim + 2 * st.kvh * 128;
+		const hn = view(sc.hn, st.hidden);
+		const qkv = view(sc.qkv, qkvDim);
+		const attn = view(sc.attn, qDim);
+		for (let li = 0; li < st.layers.length; li++) {
+			const ly = st.layers[li];
+			ops.rmsnorm(prog, x, ly.ln1, hn, M, st.hidden, st.eps);
+			ops.linear(prog, hn, ly.qkv, qkv, M, { label: 'qkv' });
+			if (a.rope) ops.rope(prog, qkv, M, a.L, H + st.kvh, a.rope, a.ropePos);
+			if (a.kv) {
+				const cache = a.kv.caches[li];
+				ops.kvWrite(prog, qkv, a.L, qDim, st.kvh, cache, a.kv.len, a.kv.pos);
+				ops.attention(prog, {
+					qkv, out: attn, scores: sc.scores, B: a.B, L: a.L, H, kvh: st.kvh, S: a.kv.S,
+					causal: a.causal, past: a.past, usePos: a.kv.pos === 'buf', cache: { ...cache, len: a.kv.len }
+				});
+			} else {
+				ops.attention(prog, {
+					qkv, out: attn, scores: sc.scores, B: a.B, L: a.L, H, kvh: st.kvh, S: a.L,
+					causal: a.causal, past: 0, usePos: false
+				});
+			}
+			ops.linear(prog, attn, ly.o, x, M, { acc: true, label: 'o_proj' });
+			ops.rmsnorm(prog, x, ly.ln2, hn, M, st.hidden, st.eps);
+			ops.linear(prog, hn, ly.gu, view(sc.gu, 2 * st.inter), M, { label: 'gate_up' });
+			ops.siluMul(prog, sc.gu, sc.act, M, st.inter);
+			ops.linear(prog, view(sc.act, st.inter), ly.down, x, M, { acc: true, label: 'down' });
+		}
+		ops.rmsnorm(prog, x, st.norm, out, a.normRows ?? M, st.hidden, st.eps);
+	}
+
+	/** Generation limits exactly as CaramelEngine._prepare_prefix computes them. */
+	limits(nTextIds: number, voice: string) {
+		const ref = this.voice(voice).len;
+		const prefixLen = ref + nTextIds;
+		let cap = Math.min(4096, 6 * (nTextIds - 1) + 10);
+		let cacheLen = 512;
+		while (cacheLen < prefixLen + cap + 4) cacheLen *= 2;
+		cacheLen = Math.min(cacheLen, this.cfg.max_length);
+		cap = Math.min(cap, Math.max(1, cacheLen - prefixLen - 1));
+		return { ref, prefixLen, cap, cacheLen };
+	}
+
+	voice(name: string): VoicePrefix {
+		const v = this.voices.get(name);
+		if (!v) throw new Error(`Unknown voice ${name}. Choose from: ${[...this.voices.keys()].join(', ')}`);
+		return v;
+	}
+}
+
+/**
+ * Everything one utterance needs on the GPU for a given KV-cache length and step count:
+ * caches, per-patch state, and the recorded per-patch program. Reused across utterances
+ * with the same (cacheLen, steps).
+ */
+export class Generator {
+	readonly m: AcousticModel;
+	readonly cacheLen: number;
+	readonly steps: number;
+	readonly maxPatches: number;
+	readonly baseCaches: { k: GPUBuffer; v: GPUBuffer }[];
+	readonly resCaches: { k: GPUBuffer; v: GPUBuffer }[];
+	readonly lmH: GPUBuffer;
+	readonly resH: GPUBuffer;
+	readonly x: GPUBuffer;
+	readonly prefixCond: GPUBuffer;
+	readonly patches: GPUBuffer;
+	readonly noise: GPUBuffer;
+	readonly stopFlags: GPUBuffer;
+	readonly tEmbs: GPUBuffer;
+	readonly schedule: ReturnType<typeof guidanceSchedule>;
+	/** Stop flag + all flow steps for one patch; leaves the patch in x, patches[i], prefix_cond. */
+	readonly flowProgram: Program;
+	/** AR step: encode x, advance both LMs, update lm_h / res_h. */
+	readonly arProgram: Program;
+	private tablesReady = false;
+
+	constructor(m: AcousticModel, cacheLen: number, steps: number) {
+		const g = m.gpu;
+		const c = m.cfg;
+		const b = c.backbone;
+		this.m = m;
+		this.cacheLen = cacheLen;
+		this.steps = steps;
+		this.maxPatches = cacheLen;
+		const kvBytes = b.num_kv_heads * cacheLen * 128;
+		const mk = (n: number, label: string) =>
+			Array.from({ length: n }, (_, i) => ({ k: g.f32(kvBytes, `${label}k${i}`), v: g.f32(kvBytes, `${label}v${i}`) }));
+		this.baseCaches = mk(b.num_layers, 'base');
+		this.resCaches = mk(b.residual_layers, 'res');
+		const H = b.hidden_size;
+		const P = c.patch_size * c.feat_dim;
+		this.lmH = g.f32(H, 'lm_h');
+		this.resH = g.f32(H, 'res_h');
+		this.x = g.f32(P, 'x');
+		this.prefixCond = g.f32(P, 'prefix_cond');
+		this.patches = g.f32(this.maxPatches * P, 'patches');
+		this.noise = g.f32(this.maxPatches * P, 'noise');
+		this.stopFlags = g.f32(this.maxPatches, 'stop');
+		this.tEmbs = g.f32(steps * c.flow.hidden_size, 't_embs');
+		this.schedule = guidanceSchedule(steps);
+		[this.flowProgram, this.arProgram] = this.recordPatch();
+	}
+
+	/** Time-embedding table (time_mlp(sin_emb(t_j)) + delta_time_mlp(sin_emb(0))). */
+	async buildTables(): Promise<void> {
+		if (this.tablesReady) return;
+		const m = this.m;
+		const g = m.gpu;
+		const D = m.cfg.flow.hidden_size;
+		const n = this.steps;
+		const sin = new Float32Array((n + 1) * D);
+		for (let j = 0; j < n; j++) sin.set(sinEmb(D, this.schedule.t[j]), j * D);
+		sin.set(sinEmb(D, 0), n * D);
+		const sinBuf = g.upload(sin, 'sin_emb');
+		const h = g.f32((n + 1) * D, 'temb_h');
+		const dt0 = g.f32(D, 'dt0');
+		const prog = new Program();
+		const ops = m.ops;
+		ops.linear(prog, rows(view(sinBuf, D), n), m.est.dt1, rows(view(h, D), n), 1, { act: 'silu' });
+		ops.linear(prog, rows(view(h, D), n), m.est.dt2, view(dt0, D), 1);
+		ops.copy(prog, view(dt0, 0), view(this.tEmbs, D), n, D); // broadcast dt0 to every row
+		ops.linear(prog, view(sinBuf, D), m.est.t1, view(h, D), n, { act: 'silu' });
+		ops.linear(prog, view(h, D), m.est.t2, view(this.tEmbs, D), n, { acc: true });
+		await prog.run(g);
+		this.tablesReady = true;
+	}
+
+	private recordPatch(): [Program, Program] {
+		const m = this.m;
+		const ops = m.ops;
+		const g = m.gpu;
+		const c = m.cfg;
+		const b = c.backbone;
+		const H = b.hidden_size;
+		const D = c.flow.hidden_size;
+		const F = c.feat_dim;
+		const P = c.patch_size; // rows of a patch
+		let prog = new Program();
+
+		// ---- 1. stop flag from the lm_h that conditions this patch ----
+		const stopTmp = g.f32(H, 'stop_tmp');
+		const logits = g.f32(4, 'stop_logits');
+		ops.linear(prog, view(this.lmH, H), m.stopProj, view(stopTmp, H), 1, { act: 'silu', label: 'stop_proj' });
+		ops.linear(prog, view(stopTmp, H), m.stopHead, view(logits, 2), 1, { label: 'stop_head' });
+		ops.stop(prog, logits, this.stopFlags);
+
+		// ---- 2. flow matching: 11 tokens per sequence, cond + uncond batch ----
+		const SEQ = 2 + 1 + P + P; // mu(2), t, cond(4), x(4)
+		const ctx = g.f32(2 * SEQ * D, 'flow_ctx');
+		const seq = g.f32(2 * SEQ * D, 'flow_seq');
+		const normed = g.f32(2 * SEQ * D, 'flow_norm');
+		const vel = g.f32(2 * SEQ * F, 'vel');
+		const fsc = m.scratch(m.decoder, 2 * SEQ, 2 * m.decoder.heads * SEQ * SEQ);
+		const ctxV = view(ctx, D);
+		ops.linear(prog, view(this.lmH, H), m.lmToDit, rows(ctxV, 0), 1, { label: 'lm_to_dit' });
+		ops.linear(prog, view(this.resH, H), m.resToDit, rows(ctxV, 1), 1, { label: 'res_to_dit' });
+		// A buffer can't be read and written in one dispatch, so the tiny K=64 projections run
+		// once per batch half instead of copying rows within the same buffer.
+		for (const r0 of [3, SEQ + 3])
+			ops.linear(prog, view(this.prefixCond, F), m.est.condProj, rows(ctxV, r0), P, { label: 'cond_proj' });
+		ops.copy(prog, view(this.noise, 0), view(this.x, 0), 1, P * F, { sm: P * F });
+
+		const seqV = view(seq, D);
+		const { w, dts, zero } = this.schedule;
+		for (let j = zero; j < this.steps; j++) {
+			ops.copy(prog, ctxV, seqV, 2 * SEQ, D);
+			ops.copy(prog, { buf: this.tEmbs, stride: 0, off: j * D }, { buf: seq, stride: SEQ * D, off: 2 * D }, 2, D);
+			for (const r0 of [3 + P, SEQ + 3 + P])
+				ops.linear(prog, view(this.x, F), m.est.inProj, rows(seqV, r0), P, { label: 'flow_in' });
+			m.recordStack(prog, m.decoder, seqV, view(normed, D), fsc, {
+				B: 2, L: SEQ, rope: m.localRope, ropePos: 0, causal: false, past: 0
+			});
+			ops.linear(prog, view(normed, D), m.est.outProj, view(vel, F), 2 * SEQ, { label: 'flow_out' });
+			ops.guidance(prog, vel, this.x, 3 + P, SEQ + 3 + P, w[j], dts[j]);
+		}
+		ops.copy(prog, view(this.x, 0), view(this.patches, 0), 1, P * F, { dm: P * F });
+		ops.copy(prog, view(this.x, 0), view(this.prefixCond, 0), 1, P * F);
+		const flowProg = prog;
+		prog = new Program();
+
+		// ---- 3. AR step: encode the patch, advance base LM, FSQ, fuse, advance residual LM ----
+		const E = c.encoder.hidden_size;
+		const encSeq = g.f32((P + 1) * E, 'enc_seq');
+		const encNorm = g.f32((P + 1) * E, 'enc_norm');
+		const esc = m.scratch(m.encoder, P + 1, m.encoder.heads * (P + 1) * (P + 1));
+		ops.copy(prog, view(m.enc.special, 0), view(encSeq, E), 1, E);
+		ops.linear(prog, view(this.x, F), m.enc.inProj, rows(view(encSeq, E), 1), P, { label: 'enc_in' });
+		m.recordStack(prog, m.encoder, view(encSeq, E), view(encNorm, E), esc, {
+			B: 1, L: P + 1, rope: m.localRope, ropePos: 0, causal: false, past: 0, normRows: 1
+		});
+		const cat = g.f32(2 * H, 'cat');
+		ops.linear(prog, view(encNorm, E), m.encToLm, cols(view(cat, 2 * H), H), 1, { label: 'enc_to_lm' });
+
+		const bx = g.f32(H, 'bx');
+		const bnorm = g.f32(H, 'bnorm');
+		const bsc = m.scratch(m.base, 1, m.base.heads * this.cacheLen);
+		ops.copy(prog, cols(view(cat, 2 * H), H), view(bx, H), 1, H);
+		m.recordStack(prog, m.base, view(bx, H), view(bnorm, H), bsc, {
+			B: 1, L: 1, rope: m.lmRope, ropePos: 'buf', causal: false, past: 0,
+			kv: { caches: this.baseCaches, len: this.cacheLen, pos: 'buf', S: this.cacheLen }
+		});
+		const fsqTmp = g.f32(c.fsq_dim, 'fsq');
+		ops.linear(prog, view(bnorm, H), m.fsqIn, view(fsqTmp, c.fsq_dim), 1, { act: 'fsq', label: 'fsq_in' });
+		ops.linear(prog, view(fsqTmp, c.fsq_dim), m.fsqOut, view(this.lmH, H), 1, { label: 'fsq_out' });
+		ops.copy(prog, view(this.lmH, H), view(cat, 2 * H), 1, H);
+
+		const rx = g.f32(H, 'rx');
+		ops.linear(prog, view(cat, 2 * H), m.fusion, view(rx, H), 1, { label: 'fusion' });
+		m.recordStack(prog, m.residual, view(rx, H), view(this.resH, H), bsc, {
+			B: 1, L: 1, rope: null, ropePos: 0, causal: false, past: 0,
+			kv: { caches: this.resCaches, len: this.cacheLen, pos: 'buf', S: this.cacheLen }
+		});
+		return [flowProg, prog];
+	}
+
+	/**
+	 * Prefill for a line: voice KV prefix + text through both LMs. Leaves lm_h/res_h and the
+	 * caches ready for patch 0. Returns the (normed) outputs for inspection.
+	 */
+	async prefill(textIds: number[], voice: string): Promise<{ encOut: GPUBuffer; resOut: GPUBuffer; L: number }> {
+		const m = this.m;
+		const g = m.gpu;
+		const ops = m.ops;
+		const b = m.cfg.backbone;
+		const H = b.hidden_size;
+		const v = m.voice(voice);
+		const L = textIds.length;
+		const ref = v.len;
+		if (ref + L + 1 > this.cacheLen) throw new Error('text too long for the KV cache');
+
+		// Voice prefix KV into cache rows [0, ref).
+		const kvh = b.num_kv_heads;
+		const put = (caches: { k: GPUBuffer; v: GPUBuffer }[], kk: Float32Array, vv: Float32Array) => {
+			caches.forEach((cch, li) => {
+				for (let h = 0; h < kvh; h++) {
+					const src = (li * kvh + h) * ref * 128;
+					const dst = h * this.cacheLen * 128 * 4;
+					g.write(cch.k, dst, kk.subarray(src, src + ref * 128));
+					g.write(cch.v, dst, vv.subarray(src, src + ref * 128));
+				}
+			});
+		};
+		put(this.baseCaches, v.bk, v.bv);
+		put(this.resCaches, v.rk, v.rv);
+
+		const emb = await m.embed(textIds);
+		const px = g.upload(emb, 'prefill_x');
+		const encOut = g.f32(L * 2 * H, 'enc_out'); // [L, 2H]: enc_out | zeros (fusion input)
+		const resIn = g.f32(L * H, 'res_in');
+		const resOut = g.f32(L * H, 'res_out');
+		const S = ref + L;
+		const sc = m.scratch(m.base, L, m.base.heads * L * S);
+		const prog = new Program();
+		m.recordStack(prog, m.base, view(px, H), view(encOut, 2 * H), sc, {
+			B: 1, L, rope: m.lmRope, ropePos: ref, causal: true, past: ref,
+			kv: { caches: this.baseCaches, len: this.cacheLen, pos: ref, S }
+		});
+		ops.linear(prog, view(encOut, 2 * H), m.fusion, view(resIn, H), L, { label: 'fusion' });
+		m.recordStack(prog, m.residual, view(resIn, H), view(resOut, H), sc, {
+			B: 1, L, rope: null, ropePos: 0, causal: true, past: ref,
+			kv: { caches: this.resCaches, len: this.cacheLen, pos: ref, S }
+		});
+		ops.copy(prog, rows(view(encOut, 2 * H), L - 1), view(this.lmH, H), 1, H);
+		ops.copy(prog, rows(view(resOut, H), L - 1), view(this.resH, H), 1, H);
+		// prefix_cond starts as zeros.
+		g.write(this.prefixCond, 0, new Float32Array(m.cfg.patch_size * m.cfg.feat_dim));
+		await prog.run(g);
+		for (const buf of Object.values(sc)) buf.destroy();
+		px.destroy();
+		resIn.destroy();
+		return { encOut, resOut, L };
+	}
+
+	setNoise(noise: Float32Array): void {
+		this.m.gpu.write(this.noise, 0, noise);
+	}
+}

@@ -1,0 +1,33 @@
+node_modules
+
+# Output
+.output
+.vercel
+.netlify
+.wrangler
+.cloudflare
+/.svelte-kit
+/build
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Env
+.env
+.env.*
+!.env.example
+!.env.test
+
+# Vite
+vite.config.js.timestamp-*
+vite.config.ts.timestamp-*
+# Playwright
+test-results
+generations/
+
+# Rust build output (the built .wasm is copied into src/lib/caramel/)
+wasm/target/
+
+# Snapshot fixtures are tracked even though the repo root ignores *.safetensors
+!fixtures/**/*.safetensors
