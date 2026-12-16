@@ -123,7 +123,7 @@
 		return () => mq.removeEventListener('change', onMq);
 	});
 	onDestroy(() => {
-		cancelAnimationFrame(raf);
+		if (typeof cancelAnimationFrame !== 'undefined') cancelAnimationFrame(raf);
 		studio.destroy();
 	});
 
@@ -222,7 +222,20 @@
 </script>
 
 <svelte:head>
-	<title>Caramel-2 · text to speech in your browser</title>
+	<title>Caramel-2 · TTS in the browser</title>
+	<meta name="description" content="Expressive text-to-speech running locally in your browser on WebGPU. Voices, custom tones, and two-voice conversations with nothing leaving your device." />
+	<meta property="og:type" content="website" />
+	<meta property="og:url" content="https://khromov.github.io/caramel-2/" />
+	<meta property="og:title" content="Caramel-2 TTS in the browser" />
+	<meta property="og:description" content="Expressive text-to-speech running locally on your own GPU with WebGPU. Nothing leaves your device." />
+	<meta property="og:image" content="https://khromov.github.io/caramel-2/og.png" />
+	<meta property="og:image:width" content="1200" />
+	<meta property="og:image:height" content="630" />
+	<meta property="og:image:alt" content="Caramel-2 TTS in the browser interface" />
+	<meta name="twitter:card" content="summary_large_image" />
+	<meta name="twitter:title" content="Caramel-2 TTS in the browser" />
+	<meta name="twitter:description" content="Expressive text-to-speech running locally on your own GPU with WebGPU. Nothing leaves your device." />
+	<meta name="twitter:image" content="https://khromov.github.io/caramel-2/og.png" />
 	<link rel="preconnect" href="https://fonts.googleapis.com" />
 	<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="anonymous" />
 	<link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
@@ -322,6 +335,16 @@
 					{#if !solo || mobile}
 						<button bind:this={moreBtn} class="ib" aria-label="More" aria-haspopup="menu" aria-expanded={moreOpen} onclick={() => (moreOpen = !moreOpen)}><Icon name="more" size={20} /></button>
 					{/if}
+					<a
+						class="ib"
+						href="https://github.com/khromov/caramel-2"
+						target="_blank"
+						rel="noopener noreferrer"
+						aria-label="View source on GitHub"
+						title="GitHub"
+					>
+						<Icon name="github" size={19} />
+					</a>
 					<button class="ib" class:on={showDetails} aria-label={showDetails ? 'Hide details' : 'Show details'} aria-expanded={showDetails} onclick={toggleDetails}>
 						<Icon name={mobile ? 'info' : 'panel'} size={20} />
 					</button>
@@ -870,6 +893,7 @@
 		border: 0;
 		background: none;
 		color: var(--text-2);
+		text-decoration: none;
 		cursor: pointer;
 	}
 	.ib:hover,

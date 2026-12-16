@@ -4,7 +4,7 @@
 		| 'play' | 'stop' | 'retake' | 'lock' | 'unlock' | 'dice' | 'download' | 'more' | 'grip' | 'plus' | 'close'
 		| 'chevL' | 'chevR' | 'chevD' | 'swap' | 'search' | 'compose' | 'info' | 'script' | 'grid' | 'enter' | 'check'
 		| 'alert' | 'help' | 'sun' | 'moon' | 'auto' | 'trash' | 'up' | 'down' | 'panel' | 'pin' | 'edit' | 'clock' | 'copy'
-		| 'chip' | 'paste' | 'wave' | 'restore' | 'mic';
+		| 'chip' | 'paste' | 'wave' | 'restore' | 'mic' | 'github';
 </script>
 
 <script lang="ts">
@@ -112,6 +112,12 @@
 		<path d="M4.5 12a7.5 7.5 0 1 0 2.2-5.3L4.5 9" /><path d="M4.5 4.5V9H9" /><path d="M12 8.5V12l2.5 1.5" />
 	{:else if name === 'mic'}
 		<rect x="9" y="3.5" width="6" height="11" rx="3" /><path d="M6 11.5a6 6 0 0 0 12 0M12 17.5v3" />
+	{:else if name === 'github'}
+		<path
+			fill="currentColor"
+			stroke="none"
+			d="M12 2.5a9.5 9.5 0 0 0-3 18.52c.48.09.65-.21.65-.46v-1.7c-2.66.58-3.22-1.13-3.22-1.13-.44-1.1-1.06-1.4-1.06-1.4-.87-.6.07-.59.07-.59.96.07 1.46.98 1.46.98.85 1.46 2.24 1.04 2.79.8.09-.62.33-1.04.6-1.28-2.12-.24-4.35-1.06-4.35-4.73 0-1.05.37-1.9.98-2.57-.1-.24-.43-1.21.09-2.53 0 0 .8-.26 2.62.98a9.1 9.1 0 0 1 4.78 0c1.82-1.24 2.62-.98 2.62-.98.52 1.32.19 2.29.09 2.53.61.67.98 1.52.98 2.57 0 3.68-2.24 4.49-4.37 4.72.34.3.65.88.65 1.78v2.64c0 .25.17.56.66.46A9.5 9.5 0 0 0 12 2.5z"
+		/>
 	{/if}
 </svg>
 

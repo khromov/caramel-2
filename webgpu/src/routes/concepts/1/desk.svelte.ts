@@ -296,7 +296,7 @@ export class Desk {
 		if (!this.raf) this.raf = requestAnimationFrame(this.tick);
 	}
 	destroy(): void {
-		cancelAnimationFrame(this.raf);
+		if (typeof cancelAnimationFrame !== 'undefined') cancelAnimationFrame(this.raf);
 		clearTimeout(this.noteTimer);
 		clearTimeout(this.announceTimer);
 	}

@@ -810,7 +810,7 @@ export class ThreadApp {
 
 	private restore() {
 		try {
-			const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(STORE) : null;
+			const raw = typeof window !== 'undefined' && typeof localStorage !== 'undefined' ? localStorage.getItem(STORE) : null;
 			if (!raw) return;
 			const d = JSON.parse(raw) as {
 				solo?: (ScriptLine & { steps?: Steps })[];
