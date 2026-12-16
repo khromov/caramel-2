@@ -13,14 +13,17 @@ export class MockEngine {
 
 	async *stream(req: SpeakRequest): AsyncGenerator<SpeakEvent> {
 		const t0 = performance.now();
+		const bestOf = Math.max(1, Math.min(4, Math.floor(req.bestOf ?? 1)));
+		const seed = req.seed ?? 697;
 		const words = req.text.replace(/<p:\d+>/g, ' ').split(/\s+/).filter(Boolean).length;
 		const pauses = [...req.text.matchAll(/<p:(\d+)>/g)].reduce((a, m) => a + Number(m[1]) / 1000, 0);
-		const seconds = Math.max(1, words * 0.29 + pauses + 0.4) * (0.9 + ((req.seed ?? 0) % 7) / 30);
+		const seconds = Math.max(1, words * 0.29 + pauses + 0.4) * (0.9 + (seed % 7) / 30);
 		const patches = Math.max(4, Math.round(seconds / 0.16));
-		const delay = (req.steps ?? 16) >= 12 ? 120 : 55;
+		const delay = ((req.steps ?? 16) >= 12 ? 120 : 55) * (bestOf > 1 ? 1.5 : 1);
 		const f0 = req.voice === 'caramel-2-male' ? 118 : 205;
 		let firstAudio = 0;
 		let phase = 0;
+		const chunks: Float32Array[] = [];
 		for (let p = 0; p < patches; p += 2) {
 			if (req.signal?.aborted) break;
 			await new Promise((r) => setTimeout(r, delay * 2));
@@ -34,19 +37,39 @@ export class MockEngine {
 				const v = Math.sin(phase) + 0.5 * Math.sin(2 * phase) + 0.25 * Math.sin(3 * phase);
 				out[i] = 0.22 * v * syl * Math.max(0, fade);
 			}
-			if (!firstAudio) firstAudio = performance.now();
-			yield { type: 'audio', samples: out };
+			if (bestOf > 1) {
+				chunks.push(out);
+				const doneCount = p + 2 >= patches ? bestOf : Math.min(bestOf - 1, Math.floor(((p + 2) / patches) * bestOf));
+				yield { type: 'progress', seconds: ((p + Math.min(2, patches - p)) * PATCH) / SAMPLE_RATE, finished: doneCount, total: bestOf };
+			} else {
+				if (!firstAudio) firstAudio = performance.now();
+				yield { type: 'audio', samples: out };
+			}
+		}
+		if (bestOf > 1 && !req.signal?.aborted && chunks.length) {
+			const full = new Float32Array(chunks.reduce((a, c) => a + c.length, 0));
+			let off = 0;
+			for (const c of chunks) {
+				full.set(c, off);
+				off += c.length;
+			}
+			firstAudio = performance.now();
+			yield { type: 'audio', samples: full };
 		}
 		const total = performance.now() - t0;
+		const bestIndex = bestOf > 1 ? 1 : 0;
 		const stats: SpeakStats = {
 			patches,
 			cap: patches * 2,
 			stopped: true,
 			seconds: (patches * PATCH) / SAMPLE_RATE,
-			firstAudioMs: firstAudio - t0,
+			firstAudioMs: firstAudio ? firstAudio - t0 : 0,
 			totalMs: total,
 			prefillMs: 20,
-			msPerPatch: total / patches
+			msPerPatch: total / patches,
+			seed: seed + bestIndex,
+			bestOf,
+			bestIndex
 		};
 		yield { type: 'done', stats };
 	}

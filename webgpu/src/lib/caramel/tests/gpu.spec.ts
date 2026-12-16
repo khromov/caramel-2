@@ -125,4 +125,17 @@ describe.skipIf(!haveWeights)(`WebGPU runtime (${FORMAT}) vs MLX`, () => {
 			expect(Math.abs(stats.patches - m.n_patches)).toBeLessThanOrEqual(FORMAT === 'bf16' ? 0 : 6);
 		}, 600_000);
 	});
+
+	it('batched bestOf=4 matches single-take generation for its winning seed', async () => {
+		const req = { text: 'That was a really good day. Tired, but really good.', voice: 'caramel-2-female', style: 'happy' as const, seed: 81481, steps: 7 };
+		const batch = await engine.speak({ ...req, bestOf: 4 });
+		expect(batch.stats.bestOf).toBe(4);
+		expect(batch.stats.seed).toBeDefined();
+		expect(batch.stats.seed).not.toBe(81481); // rejects the broken 81481 seed
+		const single = await engine.speak({ ...req, seed: batch.stats.seed!, bestOf: 1 });
+		const c = compare(batch.audio, single.audio);
+		console.log(`[bestOf=4] winner=${batch.stats.seed} (idx ${batch.stats.bestIndex}) vs single ${fmt(c)}`);
+		expect(batch.audio.length).toBe(single.audio.length);
+		expect(c.relL2).toBeLessThan(FORMAT === 'bf16' ? 1e-3 : 5e-2);
+	}, 600_000);
 });

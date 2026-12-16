@@ -5,6 +5,7 @@ import { Helpers } from '../helpers';
 import { encodeText, promptIds, type Style } from '../text';
 import { guidanceSchedule } from '../math';
 import { masterAudio } from '../master';
+import { scoreCandidates } from '../score';
 import { decodeWav, encodeWav } from '../wav';
 import { Ops } from '../ops';
 import { memorySource, openSafetensors } from '../safetensors';
@@ -125,5 +126,38 @@ describe('runtime utilities', () => {
 		const st = await openSafetensors(memorySource(buf));
 		expect(st.metadata).toEqual({});
 		await expect(openSafetensors(memorySource(buf.subarray(0, 8 + header.length + 2)))).rejects.toThrow();
+	});
+
+	it('ranks clean harmonic speech above noisy/bleedy or unstopped candidates', () => {
+		const sr = 48000;
+		const n = sr * 2;
+		const clean = new Float32Array(n);
+		const noisy = new Float32Array(n);
+		// Speech bursts with silent pauses between them (low bleed, high HNR at 200 Hz).
+		for (let i = 0; i < n; i++) {
+			const t = i / sr;
+			const active = (t > 0.2 && t < 0.8) || (t > 1.2 && t < 1.8);
+			const tone = 0.25 * Math.sin(2 * Math.PI * 200 * t) + 0.1 * Math.sin(2 * Math.PI * 400 * t);
+			clean[i] = active ? tone : 0;
+			// Deterministic broadband buzz even during pauses (high bleed, low HNR).
+			const buzz = (((i * 1103515245 + 12345) >>> 16) / 32768 - 1) * 0.2;
+			noisy[i] = active ? tone + buzz : buzz * 0.7;
+		}
+		const refVec = new Float32Array(64).fill(1);
+		const goodPatches = new Float32Array(64 * 8).fill(1);
+		const badPatches = new Float32Array(64 * 8).fill(-1);
+
+		const res = scoreCandidates(
+			[
+				{ patches: badPatches, wav: noisy, stopped: true },
+				{ patches: goodPatches, wav: clean, stopped: false },
+				{ patches: goodPatches, wav: clean, stopped: true }
+			],
+			refVec,
+			sr
+		);
+		expect(res.bestIndex).toBe(2);
+		expect(res.scores[2]).toBeGreaterThan(res.scores[0]);
+		expect(res.scores[2]).toBeGreaterThan(res.scores[1]);
 	});
 });

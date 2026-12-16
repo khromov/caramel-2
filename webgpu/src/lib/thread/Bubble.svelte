@@ -202,7 +202,12 @@
 						{/if}
 						<span class="time mono">{clock(live.seconds)}</span>
 						{#if live.playback === 'held'}
-							<span class="held" title="This GPU is slower than real time at this quality, so the line plays once it is finished instead of stuttering.">Plays when ready</span>
+							<span
+								class="held"
+								title={live.bestOf > 1
+									? 'Generating 4 takes in parallel and picking the cleanest. Plays once ready.'
+									: 'This GPU is slower than real time at this quality, so the line plays once it is finished instead of stuttering.'}
+							>{live.bestOf > 1 ? `Best of ${live.bestOf} · Plays when ready` : 'Plays when ready'}</span>
 						{/if}
 						<span class="sp"></span>
 						<span class="mono dim2">#{live.seed}</span>
@@ -298,7 +303,7 @@
 			{#if info && t}
 				<dl class="info">
 					<div><dt>Seed</dt><dd class="mono">{t.seed}</dd></div>
-					<div><dt>Quality</dt><dd>{STEPS[t.steps].label}</dd></div>
+					<div><dt>Quality</dt><dd>{STEPS[t.steps].label}{(t.bestOf ?? 1) > 1 ? ` · Best of ${t.bestOf}` : ''}</dd></div>
 					<div><dt>Format</dt><dd>{t.format === 'bf16' ? 'Reference' : 'Fast'}</dd></div>
 					<div><dt>Length</dt><dd class="mono">{t.duration.toFixed(2)} s</dd></div>
 					<div><dt>First sound</dt><dd class="mono">{firstSound(t.stats)}</dd></div>

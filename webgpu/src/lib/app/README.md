@@ -24,12 +24,13 @@ Reactive fields (Svelte 5 runes; read them directly in markup, assign to setting
 | `gpuName` | e.g. "apple metal-3" |
 | `voice` | `'female' \| 'male'` |
 | `tone` | `{ id: 'normal'\|'thinking'\|'happy'\|'excited'\|'serious'\|'shout' }` or `{ id: 'custom', text }` |
-| `steps` | `7` (Fast, real time) or `16` (Best); see `STEPS` |
+| `steps` | `7` (Live, default) or `16` (Best); see `STEPS` |
+| `bestOf` | `4` (Best of 4, default — generates 4 parallel takes and picks the cleanest, playing once ready) or `1` (single take, streams live) |
 | `seed`, `seedLocked` | every generation draws a new random seed unless `seedLocked`; `seed` shows the last used |
 | `playWhileGenerating` | play audio as it is made (default true). Streams live when this GPU keeps up with real time; otherwise holds it and plays each line once finished (`live.playback` says which) |
 | `speeds` | measured generation speed by `format:steps` (audio s per s; > 1 is faster than real time) |
 | `gapMs` | silence between conversation lines (default 300) |
-| `live` | while generating: `{ kind, seconds, level, levels[], firstAudioMs, lineIndex, lineCount, seed, playback }`; `playback` is `'live' \| 'held' \| 'deciding' \| 'off'` |
+| `live` | while generating: `{ kind, seconds, level, levels[], firstAudioMs, lineIndex, lineCount, seed, bestOf, finishedTakes?, playback }`; `playback` is `'live' \| 'held' \| 'deciding' \| 'off'` |
 | `takes` | newest first: `LineTake \| ConversationTake` (below) |
 | `playing` | `{ takeId, lineIndex?, startedAt, duration }` while a finished take plays, including the tail of audio streamed while generating that is still sounding after the take is made |
 

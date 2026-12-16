@@ -44,6 +44,10 @@
 		s.steps = v;
 		app.say(`Quality: ${STEPS[v].label}.`);
 	}
+	function toggleBestOf() {
+		s.bestOf = s.bestOf === 4 ? 1 : 4;
+		app.say(s.bestOf === 4 ? 'Best of 4 on. Generates 4 takes and picks the cleanest.' : 'Best of 4 off. Single take.');
+	}
 </script>
 
 <div class="details">
@@ -86,6 +90,16 @@
 			{/each}
 		</div>
 		<p class="muted">{STEPS[s.steps].note}</p>
+		<label class="switch">
+			<input type="checkbox" checked={s.bestOf === 4} onchange={toggleBestOf} />
+			<span class="track" aria-hidden="true"><span></span></span>
+			<span>Best of 4</span>
+		</label>
+		<p class="muted">
+			{s.bestOf === 4
+				? 'Makes 4 takes in parallel and picks the cleanest. Plays once ready.'
+				: 'Off: single take. Streams live when your GPU keeps up.'}
+		</p>
 		<label class="row">
 			<span>Pause between lines</span>
 			<select bind:value={s.gapMs}>
@@ -128,9 +142,11 @@
 		{#if st}
 			<p class="stats mono">
 				<span>first sound <strong>{firstSound(st)}</strong></span>
-				<span class:warn={slow}><strong>{speedX(st).toFixed(1)}×</strong> real time</span>
+				<span class:warn={slow && (st.bestOf ?? 1) === 1}><strong>{speedX(st).toFixed(1)}×</strong> real time</span>
 			</p>
-			{#if slow}
+			{#if (st.bestOf ?? 1) > 1}
+				<p class="muted">Best of {st.bestOf}: picked take {(st.bestIndex ?? 0) + 1}{st.seed !== undefined ? ` (#${st.seed})` : ''}.</p>
+			{:else if slow}
 				<p class="warnbox">
 					Slower than real time on this GPU, so lines play once they are finished.
 					{#if s.steps !== 7}<button class="link" onclick={() => setSteps(7)}>Use Live quality</button>{/if}

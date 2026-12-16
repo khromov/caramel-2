@@ -293,7 +293,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   QKV[o + i + 64u] = b * c + a * s;
 }`;
 
-/** Write K and V rows from fused qkv into a [kvh][cacheLen][128] cache at pos0 + row. */
+/** Write K and V rows from fused qkv ([B, L, stride]) into a [B][kvh][cacheLen][128] cache at pos0 + l. */
 export const kvWriteWGSL = /* wgsl */ `
 struct P { L: u32, stride: u32, koff: u32, voff: u32, cacheLen: u32, pos0: u32, usePos: u32, kvh: u32 }
 @group(0) @binding(0) var<uniform> p: P;
@@ -306,12 +306,14 @@ struct P { L: u32, stride: u32, koff: u32, voff: u32, cacheLen: u32, pos0: u32, 
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let d = gid.x;
   let h = gid.y;
-  let l = gid.z;
-  if (d >= 128u || h >= p.kvh || l >= p.L) { return; }
+  let bl = gid.z;
+  if (d >= 128u || h >= p.kvh) { return; }
+  let b = bl / p.L;
+  let l = bl % p.L;
   var base = p.pos0;
   if (p.usePos != 0u) { base = POS[0]; }
-  let dst = (h * p.cacheLen + base + l) * 128u + d;
-  let src = l * p.stride + h * 128u + d;
+  let dst = ((b * p.kvh + h) * p.cacheLen + base + l) * 128u + d;
+  let src = bl * p.stride + h * 128u + d;
   KC[dst] = QKV[src + p.koff];
   VC[dst] = QKV[src + p.voff];
 }`;
@@ -438,24 +440,27 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   D[r * p.ds + p.do_ + i * p.dm + c] = S[r * p.ss + p.so + i * p.sm + c];
 }`;
 
-/** stop[POS[1]] = argmax(logits[0..2]) (first index wins ties, like mx.argmax). */
+/** stop[POS[1] * B + b] = argmax(logits[b, 0..2]) (first index wins ties, like mx.argmax). */
 export const stopWGSL = /* wgsl */ `
-@group(0) @binding(0) var<storage, read> LG: array<f32>;
-@group(0) @binding(1) var<storage, read_write> STOP: array<u32>;
-@group(0) @binding(2) var<storage, read> POS: array<u32>;
+struct P { B: u32, _a: u32, _b: u32, _c: u32 }
+@group(0) @binding(0) var<uniform> p: P;
+@group(0) @binding(1) var<storage, read> LG: array<f32>;
+@group(0) @binding(2) var<storage, read_write> STOP: array<u32>;
+@group(0) @binding(3) var<storage, read> POS: array<u32>;
 @compute @workgroup_size(1)
-fn main() {
-  STOP[POS[1]] = select(0u, 1u, LG[1] > LG[0]);
+fn main(@builtin(workgroup_id) wid: vec3<u32>) {
+  let b = wid.x;
+  STOP[POS[1] * p.B + b] = select(0u, 1u, LG[b * 2u + 1u] > LG[b * 2u]);
 }`;
 
 /**
  * Orthogonal-projection CFG + Euler step (CaramelEngine._get_flow_step):
  * st = <pos, neg> / (<neg, neg> + 1e-8); guided = neg*st + w*(pos - neg*st); x -= dt * guided.
- * vel rows [posRow .. posRow+4) are the conditional prediction, [negRow ..) the unconditional.
+ * Workgroup b handles batch element b: cond rows [posRow + b*seq .. +4), uncond [negRow + b*seq .. +4).
  */
 export function guidanceWGSL(sg: boolean): string {
 	return /* wgsl */ `${sgEnable(sg)}
-struct P { posRow: u32, negRow: u32, w: f32, dt: f32 }
+struct P { posRow: u32, negRow: u32, w: f32, dt: f32, seq: u32, _a: u32, _b: u32, _c: u32 }
 @group(0) @binding(0) var<uniform> p: P;
 @group(0) @binding(1) var<storage, read> VEL: array<f32>;
 @group(0) @binding(2) var<storage, read_write> X: array<f32>;
@@ -463,9 +468,10 @@ var<workgroup> r1: array<f32, 256>;
 var<workgroup> r2: array<f32, 256>;
 
 @compute @workgroup_size(256)
-fn main(@builtin(local_invocation_index) i: u32) {
-  let pv = VEL[p.posRow * 64u + i];
-  let nv = VEL[p.negRow * 64u + i];
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) i: u32) {
+  let b = wid.x;
+  let pv = VEL[(p.posRow + b * p.seq) * 64u + i];
+  let nv = VEL[(p.negRow + b * p.seq) * 64u + i];
   r1[i] = pv * nv;
   r2[i] = nv * nv;
   workgroupBarrier();
@@ -476,7 +482,7 @@ fn main(@builtin(local_invocation_index) i: u32) {
   let st = r1[0] / (r2[0] + 1e-8);
   let base = nv * st;
   let guided = base + p.w * (pv - base);
-  X[i] = X[i] - p.dt * guided;
+  X[b * 256u + i] = X[b * 256u + i] - p.dt * guided;
 }`;
 }
 

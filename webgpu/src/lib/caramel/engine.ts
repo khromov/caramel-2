@@ -4,6 +4,7 @@ import { bf16ToF32, type ScheduleName } from './math';
 import { AcousticModel, Generator, type CaramelConfig, type LoadProgress, type WeightFormat } from './model';
 import { Ops } from './ops';
 import { openSafetensors, type ByteSource } from './safetensors';
+import { scoreCandidates, type Candidate } from './score';
 import { promptIds, type Style } from './text';
 import { Vocoder, type VocoderStream } from './vocoder';
 
@@ -33,6 +34,8 @@ export interface SpeakRequest {
 	steps?: number;
 	/** Guidance schedule (defaults to caramel.py's cosine125_180). */
 	schedule?: ScheduleName;
+	/** Parallel candidates to generate and auto-select the cleanest from (1..4, default 1). */
+	bestOf?: 1 | 2 | 3 | 4;
 	/** Stops generation after the current patch. */
 	signal?: AbortSignal;
 }
@@ -46,9 +49,18 @@ export interface SpeakStats {
 	totalMs: number;
 	prefillMs: number;
 	msPerPatch: number;
+	/** Winning seed (equals request seed when bestOf = 1, or seed + bestIndex). */
+	seed?: number;
+	/** Number of parallel candidates scored (1..4). */
+	bestOf?: number;
+	/** Index of the winning candidate (0..bestOf-1). */
+	bestIndex?: number;
 }
 
-export type SpeakEvent = { type: 'audio'; samples: Float32Array } | { type: 'done'; stats: SpeakStats };
+export type SpeakEvent =
+	| { type: 'audio'; samples: Float32Array }
+	| { type: 'progress'; seconds: number; finished: number; total: number }
+	| { type: 'done'; stats: SpeakStats };
 
 export const SAMPLE_RATE = 48000;
 
@@ -121,8 +133,8 @@ export class CaramelEngine {
 
 	private static MAX_GENS = 2;
 
-	generator(cacheLen: number, steps: number, schedule: ScheduleName = 'cosine125_180'): Generator {
-		const key = `${cacheLen}:${steps}:${schedule}`;
+	generator(cacheLen: number, steps: number, schedule: ScheduleName = 'cosine125_180', batchSize = 1): Generator {
+		const key = `${cacheLen}:${steps}:${schedule}:${batchSize}`;
 		let g = this.gens.get(key);
 		if (g) {
 			// Refresh LRU position.
@@ -135,7 +147,7 @@ export class CaramelEngine {
 			this.gens.get(oldestKey)!.destroy();
 			this.gens.delete(oldestKey);
 		}
-		g = new Generator(this.model, cacheLen, steps, schedule);
+		g = new Generator(this.model, cacheLen, steps, schedule, batchSize);
 		this.gens.set(key, g);
 		return g;
 	}
@@ -146,15 +158,31 @@ export class CaramelEngine {
 		return bf16ToF32(this.helpers.normalBf16(seed, cap * P));
 	}
 
+	/** Batched noise [cap, B, 4, 64] matching CaramelEngine._patches_batch (seeds seed..seed+B-1). */
+	noiseBatch(seed: number, cap: number, batchSize: number): Float32Array {
+		const P = this.model.cfg.patch_size * this.model.cfg.feat_dim;
+		const out = new Float32Array(cap * batchSize * P);
+		for (let k = 0; k < batchSize; k++) {
+			const single = this.noise(seed + k, cap);
+			for (let i = 0; i < cap; i++) {
+				out.set(single.subarray(i * P, (i + 1) * P), (i * batchSize + k) * P);
+			}
+		}
+		return out;
+	}
+
 	/**
 	 * Speak one line, yielding raw (unmastered) 48 kHz audio as it is made. Equivalent to
-	 * CaramelEngine._patches + streaming vocoder decode in caramel.py.
+	 * CaramelEngine._patches + streaming vocoder decode in caramel.py (or _patches_batch +
+	 * _score_candidates when bestOf > 1).
 	 */
 	async *stream(req: SpeakRequest): AsyncGenerator<SpeakEvent> {
 		if (this.busy) throw new Error('engine is busy with another line');
 		this.busy = true;
 		try {
-			yield* this.run(req);
+			const b = Math.max(1, Math.min(4, Math.floor(req.bestOf ?? 1)));
+			if (b > 1) yield* this.runBatch(req, b);
+			else yield* this.run(req);
 		} finally {
 			this.busy = false;
 		}
@@ -275,7 +303,167 @@ export class CaramelEngine {
 				firstAudioMs: firstAudio ? firstAudio - t0 : 0,
 				totalMs: t1 - t0,
 				prefillMs: tPrefill - t0,
-				msPerPatch: n > 0 ? (t1 - tPrefill) / n : 0
+				msPerPatch: n > 0 ? (t1 - tPrefill) / n : 0,
+				seed,
+				bestOf: 1,
+				bestIndex: 0
+			}
+		};
+	}
+
+	private async *runBatch(req: SpeakRequest, B: number): AsyncGenerator<SpeakEvent> {
+		const voice = req.voice ?? 'caramel-2-female';
+		const style = req.style ?? 'normal';
+		const seed = req.seed ?? 697;
+		const steps = req.steps ?? 16;
+		const schedule = req.schedule ?? 'cosine125_180';
+		if (steps < 2) throw new Error('steps must be at least 2');
+		const t0 = performance.now();
+		const ids = promptIds(this.helpers, req.text, style, req.toneText);
+		const { prefixLen, cap, cacheLen } = this.model.limits(ids.length, voice);
+		const emptyDone = (prefillMs = 0): SpeakEvent => ({
+			type: 'done',
+			stats: {
+				patches: 0,
+				cap,
+				stopped: false,
+				seconds: 0,
+				firstAudioMs: 0,
+				totalMs: performance.now() - t0,
+				prefillMs,
+				msPerPatch: 0,
+				seed,
+				bestOf: B,
+				bestIndex: 0
+			}
+		});
+		if (req.signal?.aborted) {
+			yield emptyDone();
+			return;
+		}
+		const gen = this.generator(cacheLen, steps, schedule, B);
+		await gen.buildTables();
+		if (req.signal?.aborted) {
+			yield emptyDone();
+			return;
+		}
+		gen.setNoise(this.noiseBatch(seed, cap, B));
+		const pre = await gen.prefill(ids, voice);
+		this.gpu.release(pre.encOut);
+		this.gpu.release(pre.resOut);
+		const tPrefill = performance.now();
+		if (req.signal?.aborted) {
+			yield emptyDone(tPrefill - t0);
+			return;
+		}
+		const dev = this.gpu.device;
+		const hop = this.vocoder.hop;
+		const PF = this.model.cfg.patch_size * this.model.cfg.feat_dim;
+
+		const done = new Array<boolean>(B).fill(false);
+		const lengths = new Array<number>(B).fill(0);
+		const finishLens: number[] = [];
+		let runawayCap = cap;
+		let n = 0;
+
+		const encodePatch = (i: number) => {
+			const enc = dev.createCommandEncoder();
+			let pass = enc.beginComputePass();
+			gen.flowProgram.encode(pass);
+			pass.end();
+			const stopRead = dev.createBuffer({ size: B * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+			enc.copyBufferToBuffer(gen.stopFlags, i * B * 4, stopRead, 0, B * 4);
+			pass = enc.beginComputePass();
+			gen.arProgram.encode(pass);
+			pass.end();
+			return { cmd: enc.finish(), stopRead };
+		};
+		let next: { cmd: GPUCommandBuffer; stopRead: GPUBuffer } | null = encodePatch(0);
+		for (let i = 0; i < cap; i++) {
+			if (req.signal?.aborted) break;
+			this.ops.setPos(prefixLen + i, i);
+			const { cmd, stopRead } = next!;
+			next = null;
+			dev.queue.submit([cmd]);
+			if (i + 1 < cap) next = encodePatch(i + 1);
+			await stopRead.mapAsync(GPUMapMode.READ);
+			const stops = new Uint32Array(stopRead.getMappedRange().slice(0));
+			stopRead.unmap();
+			stopRead.destroy();
+			n = i + 1;
+
+			for (let k = 0; k < B; k++) {
+				if (!done[k]) {
+					lengths[k] = n;
+					if (i > 2 && stops[k] === 1) {
+						done[k] = true;
+						finishLens.push(n);
+					}
+				}
+			}
+			yield {
+				type: 'progress',
+				seconds: (n * this.model.cfg.patch_size * hop) / SAMPLE_RATE,
+				finished: finishLens.length,
+				total: B
+			};
+
+			if (done.every(Boolean)) break;
+			if (finishLens.length >= Math.floor((B + 1) / 2)) {
+				const sorted = [...finishLens].sort((a, b) => a - b);
+				const mid = sorted.length >> 1;
+				const med = sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+				runawayCap = Math.min(cap, Math.floor(med * 1.35) + 4);
+			}
+			if (n >= runawayCap) break;
+		}
+		next?.stopRead.destroy();
+		if (req.signal?.aborted || n === 0) {
+			yield emptyDone(tPrefill - t0);
+			return;
+		}
+
+		// Read back generated patches, vocode each candidate, and rank with scoreCandidates.
+		const allPatches = await this.gpu.readF32(gen.patches, n * B * PF);
+		const candidates: Candidate[] = [];
+		for (let k = 0; k < B; k++) {
+			if (req.signal?.aborted) {
+				yield emptyDone(tPrefill - t0);
+				return;
+			}
+			const len = lengths[k];
+			const patches = new Float32Array(len * PF);
+			for (let p = 0; p < len; p++) {
+				patches.set(allPatches.subarray((p * B + k) * PF, (p * B + k + 1) * PF), p * PF);
+			}
+			this.vstream.reset();
+			const wav = await this.vstream.decode(patches);
+			candidates.push({ patches, wav, stopped: done[k] });
+		}
+		if (req.signal?.aborted) {
+			yield emptyDone(tPrefill - t0);
+			return;
+		}
+		const { bestIndex } = scoreCandidates(candidates, this.model.voice(voice).vec, SAMPLE_RATE);
+		const winner = candidates[bestIndex];
+		const winPatches = lengths[bestIndex];
+		const firstAudio = performance.now();
+		yield { type: 'audio', samples: winner.wav };
+		const t1 = performance.now();
+		yield {
+			type: 'done',
+			stats: {
+				patches: winPatches,
+				cap,
+				stopped: winner.stopped,
+				seconds: winner.wav.length / SAMPLE_RATE,
+				firstAudioMs: firstAudio - t0,
+				totalMs: t1 - t0,
+				prefillMs: tPrefill - t0,
+				msPerPatch: winPatches > 0 ? (t1 - tPrefill) / winPatches : 0,
+				seed: seed + bestIndex,
+				bestOf: B,
+				bestIndex
 			}
 		};
 	}
@@ -286,7 +474,7 @@ export class CaramelEngine {
 		let stats: SpeakStats | undefined;
 		for await (const ev of this.stream(req)) {
 			if (ev.type === 'audio') chunks.push(ev.samples);
-			else stats = ev.stats;
+			else if (ev.type === 'done') stats = ev.stats;
 		}
 		const audio = new Float32Array(chunks.reduce((a, c) => a + c.length, 0));
 		let o = 0;

@@ -20,6 +20,7 @@ import type { ScriptLine, Voice } from './script';
 
 export type Format = 'bf16' | 'q8';
 export type Steps = 7 | 16;
+export type BestOf = 1 | 4;
 export type Status = 'idle' | 'loading' | 'ready' | 'busy' | 'error';
 
 export const FORMATS: Record<Format, { label: string; short: string; note: string }> = {
@@ -37,8 +38,8 @@ export const FORMATS: Record<Format, { label: string; short: string; note: strin
 
 /** Quality presets (flow steps under the hood: 7 like caramel.py streaming, 16 like its files). */
 export const STEPS: Record<Steps, { label: string; note: string }> = {
-	7: { label: 'Live', note: 'Plays while it is being made on most GPUs.' },
-	16: { label: 'Best', note: 'The best quality. On slower GPUs a line plays once it is finished.' }
+	7: { label: 'Live', note: 'Fastest. Plays while it is being made when Best of 4 is off.' },
+	16: { label: 'Best', note: 'Higher detail. On slower GPUs a line plays once it is finished.' }
 };
 
 export interface LineTake {
@@ -49,6 +50,7 @@ export interface LineTake {
 	tone: Tone;
 	seed: number;
 	steps: Steps;
+	bestOf?: BestOf;
 	format: Format;
 	/** Mastered audio (caramel.py's file mastering), 48 kHz mono. */
 	audio: Float32Array;
@@ -76,6 +78,7 @@ export interface ConversationTake {
 	lines: RenderedLine[];
 	gapMs: number;
 	steps: Steps;
+	bestOf?: BestOf;
 	format: Format;
 	audio: Float32Array;
 	peaks: number[];
@@ -96,12 +99,15 @@ export interface LiveState {
 	lineIndex: number;
 	lineCount: number;
 	seed: number;
+	bestOf: BestOf;
+	/** Candidates finished so far when bestOf > 1. */
+	finishedTakes?: number;
 	startedAt: number;
 	/**
 	 * What the speakers are doing while generating: `live` streams as it is made; `held` means
-	 * this GPU is slower than real time here, so the line plays once it is finished; `deciding`
-	 * is the first moments of the first line before the speed is known; `off` when
-	 * playWhileGenerating is false.
+	 * this GPU is slower than real time here (or best-of-4 is picking the cleanest take), so the
+	 * line plays once it is finished; `deciding` is the first moments of the first line before the
+	 * speed is known; `off` when playWhileGenerating is false.
 	 */
 	playback: PlaybackMode;
 }
@@ -124,9 +130,9 @@ class StreamPolicy {
 	private firstOfLine = true;
 	private player: Player;
 
-	constructor(player: Player, enabled: boolean, knownSpeed: number | undefined) {
+	constructor(player: Player, enabled: boolean, knownSpeed: number | undefined, hold = false) {
 		this.player = player;
-		this.mode = !enabled ? 'off' : knownSpeed === undefined ? 'deciding' : knownSpeed >= LIVE_MIN_SPEED ? 'live' : 'held';
+		this.mode = !enabled ? 'off' : hold ? 'held' : knownSpeed === undefined ? 'deciding' : knownSpeed >= LIVE_MIN_SPEED ? 'live' : 'held';
 	}
 
 	/** Call when a line starts generating (its first chunk also includes the prefill). */
@@ -204,7 +210,9 @@ export class Studio {
 
 	voice = $state<Voice>('female');
 	tone = $state<Tone>({ id: 'normal' });
-	steps = $state<Steps>(16);
+	steps = $state<Steps>(7);
+	/** Candidates generated in parallel per line (4 picks the cleanest; 1 streams single takes). */
+	bestOf = $state<BestOf>(4);
 	/** Seed of the last (or next, when locked) take. */
 	seed = $state(697);
 	/** When false, every generation draws a new random seed. */
@@ -386,13 +394,13 @@ export class Studio {
 	 * Run one line through the engine, streaming to the speakers. Returns raw audio + stats,
 	 * or null if stopped before any audio.
 	 */
-	private policy(steps: Steps): StreamPolicy {
-		return new StreamPolicy(this.player, this.playWhileGenerating, this.speeds[`${this.loadedFormat}:${steps}`]);
+	private policy(steps: Steps, bestOf: BestOf = 1): StreamPolicy {
+		return new StreamPolicy(this.player, this.playWhileGenerating, this.speeds[`${this.loadedFormat}:${steps}`], bestOf > 1);
 	}
 
 	private async run(
 		req: SpeakRequest,
-		live: Omit<LiveState, 'seconds' | 'level' | 'levels' | 'firstAudioMs' | 'startedAt' | 'playback'>,
+		live: Omit<LiveState, 'seconds' | 'level' | 'levels' | 'firstAudioMs' | 'startedAt' | 'playback' | 'finishedTakes'>,
 		policy: StreamPolicy
 	): Promise<{ raw: Float32Array; stats: SpeakStats } | null> {
 		const chunks: Float32Array[] = [];
@@ -401,7 +409,15 @@ export class Studio {
 		policy.beginLine();
 		this.live = { ...live, seconds: 0, level: 0, levels: [], firstAudioMs: null, startedAt, playback: policy.mode };
 		for await (const ev of this.engine!.stream(req)) {
-			if (ev.type === 'audio') {
+			if (ev.type === 'progress') {
+				const prev: LiveState = this.live!;
+				this.live = {
+					...prev,
+					playback: policy.mode,
+					seconds: ev.seconds,
+					finishedTakes: ev.finished
+				};
+			} else if (ev.type === 'audio') {
 				chunks.push(ev.samples);
 				if (!req.signal?.aborted) policy.chunk(ev.samples);
 				const l = level(ev.samples);
@@ -409,7 +425,7 @@ export class Studio {
 				this.live = {
 					...prev,
 					playback: policy.mode,
-					seconds: prev.seconds + ev.samples.length / SAMPLE_RATE,
+					seconds: live.bestOf > 1 ? ev.samples.length / SAMPLE_RATE : prev.seconds + ev.samples.length / SAMPLE_RATE,
 					level: l,
 					levels: [...prev.levels.slice(-63), l],
 					firstAudioMs: prev.firstAudioMs ?? performance.now() - startedAt
@@ -417,7 +433,9 @@ export class Studio {
 			} else stats = ev.stats;
 		}
 		if (!chunks.length || !stats) return null;
-		this.speeds = { ...this.speeds, [`${this.loadedFormat}:${req.steps ?? 16}`]: 160 / stats.msPerPatch };
+		if ((req.bestOf ?? 1) === 1) {
+			this.speeds = { ...this.speeds, [`${this.loadedFormat}:${req.steps ?? 7}`]: 160 / stats.msPerPatch };
+		}
 		return { raw: concat(chunks), stats };
 	}
 
@@ -485,7 +503,7 @@ export class Studio {
 	 */
 	async speak(
 		text: string,
-		o: { voice?: Voice; tone?: Tone; seed?: number; steps?: Steps } = {}
+		o: { voice?: Voice; tone?: Tone; seed?: number; steps?: Steps; bestOf?: BestOf } = {}
 	): Promise<LineTake | null> {
 		if (!text.trim()) return null;
 		let signal: AbortSignal;
@@ -498,15 +516,18 @@ export class Studio {
 		const voice = o.voice ?? this.voice;
 		const tone = o.tone ?? this.tone;
 		const steps = o.steps ?? this.steps;
+		const bestOf = o.bestOf ?? this.bestOf;
 		const seed = this.nextSeed(o.seed);
-		const policy = this.policy(steps);
+		const policy = this.policy(steps, bestOf);
 		try {
 			const r = await this.run(
-				{ text, voice: VOICE_ID[voice], ...toneRequest(tone), seed, steps, signal },
-				{ kind: 'line', lineIndex: 0, lineCount: 1, seed },
+				{ text, voice: VOICE_ID[voice], ...toneRequest(tone), seed, steps, bestOf, signal },
+				{ kind: 'line', lineIndex: 0, lineCount: 1, seed, bestOf },
 				policy
 			);
 			if (!r || signal.aborted) return null;
+			const usedSeed = r.stats.seed ?? seed;
+			if (!this.seedLocked) this.seed = usedSeed;
 			const audio = masterAudio(r.raw);
 			const take: LineTake = {
 				kind: 'line',
@@ -514,8 +535,9 @@ export class Studio {
 				text,
 				voice,
 				tone,
-				seed,
+				seed: usedSeed,
 				steps,
+				bestOf,
 				format: this.loadedFormat!,
 				audio,
 				peaks: envelope(audio),
@@ -550,6 +572,7 @@ export class Studio {
 			title?: string;
 			gapMs?: number;
 			steps?: Steps;
+			bestOf?: BestOf;
 			/** Called as each line finishes (index into the non-empty lines). */
 			onLine?: (line: RenderedLine, index: number) => void;
 			/** Seeds per line (index into the non-empty lines); missing entries follow the usual rule. */
@@ -566,9 +589,10 @@ export class Studio {
 			return null;
 		}
 		const steps = o.steps ?? this.steps;
+		const bestOf = o.bestOf ?? this.bestOf;
 		const gapMs = o.gapMs ?? this.gapMs;
 		const base = this.seedLocked ? this.seed : null;
-		const policy = this.policy(steps);
+		const policy = this.policy(steps, bestOf);
 		const rendered: RenderedLine[] = [];
 		const finish = (): ConversationTake | null => {
 			if (!rendered.length) return null;
@@ -579,6 +603,7 @@ export class Studio {
 				lines: rendered,
 				gapMs,
 				steps,
+				bestOf,
 				format: this.loadedFormat ?? this.format,
 				audio: new Float32Array(0),
 				peaks: [],
@@ -597,14 +622,15 @@ export class Studio {
 				const line = todo[i];
 				const seed = o.seeds?.[i] ?? (base !== null ? base + i : randomSeed());
 				const r = await this.run(
-					{ text: line.text, voice: VOICE_ID[line.speaker], ...toneRequest(line.tone), seed, steps, signal },
-					{ kind: 'conversation', lineIndex: i, lineCount: todo.length, seed },
+					{ text: line.text, voice: VOICE_ID[line.speaker], ...toneRequest(line.tone), seed, steps, bestOf, signal },
+					{ kind: 'conversation', lineIndex: i, lineCount: todo.length, seed, bestOf },
 					policy
 				);
 				if (!r || signal.aborted) break;
 				if (i < todo.length - 1) policy.gap(gapMs / 1000);
+				const usedSeed = r.stats.seed ?? seed;
 				const audio = masterAudio(r.raw);
-				const done: RenderedLine = { line, seed, audio, peaks: envelope(audio, 100), duration: audio.length / SAMPLE_RATE, start: 0, stats: r.stats };
+				const done: RenderedLine = { line, seed: usedSeed, audio, peaks: envelope(audio, 100), duration: audio.length / SAMPLE_RATE, start: 0, stats: r.stats };
 				rendered.push(done);
 				o.onLine?.(done, i);
 			}
@@ -678,7 +704,7 @@ export class Studio {
 	async regenerateLine(
 		take: ConversationTake,
 		index: number,
-		o: { seed?: number; text?: string; tone?: Tone; speaker?: Voice; steps?: Steps } = {}
+		o: { seed?: number; text?: string; tone?: Tone; speaker?: Voice; steps?: Steps; bestOf?: BestOf } = {}
 	): Promise<ConversationTake | null> {
 		const old = take.lines[index];
 		if (!old) return null;
@@ -692,19 +718,22 @@ export class Studio {
 			return null;
 		}
 		const seed = o.seed ?? randomSeed();
-		this.seed = seed;
+		if (!this.seedLocked) this.seed = seed;
 		const steps = o.steps ?? take.steps;
-		const policy = this.policy(steps);
+		const bestOf = o.bestOf ?? this.bestOf;
+		const policy = this.policy(steps, bestOf);
 		try {
 			const r = await this.run(
-				{ text: line.text, voice: VOICE_ID[line.speaker], ...toneRequest(line.tone), seed, steps, signal },
-				{ kind: 'conversation', lineIndex: index, lineCount: take.lines.length, seed },
+				{ text: line.text, voice: VOICE_ID[line.speaker], ...toneRequest(line.tone), seed, steps, bestOf, signal },
+				{ kind: 'conversation', lineIndex: index, lineCount: take.lines.length, seed, bestOf },
 				policy
 			);
 			if (!r || signal.aborted) return null;
+			const usedSeed = r.stats.seed ?? seed;
+			if (!this.seedLocked) this.seed = usedSeed;
 			const audio = masterAudio(r.raw);
 			const lines = take.lines.slice();
-			lines[index] = { line, seed, audio, peaks: envelope(audio, 100), duration: audio.length / SAMPLE_RATE, start: 0, stats: r.stats };
+			lines[index] = { line, seed: usedSeed, audio, peaks: envelope(audio, 100), duration: audio.length / SAMPLE_RATE, start: 0, stats: r.stats };
 			const updated = this.assemble({ ...take, lines });
 			this.takes = this.takes.map((t) => (t.id === take.id ? updated : t));
 			this.end();

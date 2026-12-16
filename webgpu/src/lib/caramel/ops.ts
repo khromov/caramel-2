@@ -173,6 +173,7 @@ export class Ops {
 	kvWrite(
 		prog: Program,
 		qkv: View,
+		B: number,
 		L: number,
 		qDim: number,
 		kvh: number,
@@ -190,7 +191,7 @@ export class Ops {
 			pos === 'buf' ? 1 : 0,
 			kvh
 		]);
-		this.d(prog, K.kvWriteWGSL, 'kv_write', [u, qkv.buf, cache.k, cache.v, this.pos], [1, kvh, L]);
+		this.d(prog, K.kvWriteWGSL, 'kv_write', [u, qkv.buf, cache.k, cache.v, this.pos], [1, kvh, B * L]);
 	}
 
 	/**
@@ -221,8 +222,9 @@ export class Ops {
 		let k: { buf: GPUBuffer; s: number; o: number; b: number; h: number };
 		let v: { buf: GPUBuffer; s: number; o: number; b: number; h: number };
 		if (a.cache) {
-			k = { buf: a.cache.k, s: 128, o: 0, b: 0, h: a.cache.len * 128 };
-			v = { buf: a.cache.v, s: 128, o: 0, b: 0, h: a.cache.len * 128 };
+			const bStride = a.kvh * a.cache.len * 128;
+			k = { buf: a.cache.k, s: 128, o: 0, b: bStride, h: a.cache.len * 128 };
+			v = { buf: a.cache.v, s: 128, o: 0, b: bStride, h: a.cache.len * 128 };
 		} else {
 			const st = a.qkv.stride;
 			k = { buf: a.qkv.buf, s: st, o: qDim, b: a.L * st, h: 128 };
@@ -261,13 +263,14 @@ export class Ops {
 		this.d(prog, K.copyWGSL, 'copy', [u, src.buf, dst.buf, o.pos ?? this.pos], [ceil(cols, 256), rows, 1]);
 	}
 
-	stop(prog: Program, logits: GPUBuffer, flags: GPUBuffer): void {
-		this.d(prog, K.stopWGSL, 'stop', [logits, flags, this.pos], [1, 1, 1]);
+	stop(prog: Program, logits: GPUBuffer, flags: GPUBuffer, B = 1): void {
+		const u = this.arena.alloc([B, 0, 0, 0]);
+		this.d(prog, K.stopWGSL, 'stop', [u, logits, flags, this.pos], [B, 1, 1]);
 	}
 
-	guidance(prog: Program, vel: GPUBuffer, x: GPUBuffer, posRow: number, negRow: number, w: number, dt: number) {
-		const u = this.arena.alloc([posRow, negRow, { f: w }, { f: dt }]);
-		this.d(prog, K.guidanceWGSL(false), 'guidance', [u, vel, x], [1, 1, 1]);
+	guidance(prog: Program, vel: GPUBuffer, x: GPUBuffer, posRow: number, negRow: number, w: number, dt: number, B = 1, seq = 0) {
+		const u = this.arena.alloc([posRow, negRow, { f: w }, { f: dt }, seq, 0, 0, 0]);
+		this.d(prog, K.guidanceWGSL(false), 'guidance', [u, vel, x], [B, 1, 1]);
 	}
 
 	// ---- vocoder primitives -------------------------------------------------------------

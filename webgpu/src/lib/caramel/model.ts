@@ -230,6 +230,8 @@ export interface VoicePrefix {
 	bv: Float32Array;
 	rk: Float32Array;
 	rv: Float32Array;
+	/** Speaker timbre reference vector in patch space [feat_dim]. */
+	vec?: Float32Array;
 }
 
 /** The acoustic model (everything except the vocoder), resident on the GPU. */
@@ -321,7 +323,8 @@ export class AcousticModel {
 				bk: await readF32(voices, `${name}.bk`),
 				bv: await readF32(voices, `${name}.bv`),
 				rk: await readF32(voices, `${name}.rk`),
-				rv: await readF32(voices, `${name}.rv`)
+				rv: await readF32(voices, `${name}.rv`),
+				vec: voices.tensors.has(`${name}.vec`) ? await readF32(voices, `${name}.vec`) : undefined
 			});
 		}
 		return m;
@@ -389,7 +392,7 @@ export class AcousticModel {
 			if (a.rope) ops.rope(prog, qkv, M, a.L, H + st.kvh, a.rope, a.ropePos);
 			if (a.kv) {
 				const cache = a.kv.caches[li];
-				ops.kvWrite(prog, qkv, a.L, qDim, st.kvh, cache, a.kv.len, a.kv.pos);
+				ops.kvWrite(prog, qkv, a.B, a.L, qDim, st.kvh, cache, a.kv.len, a.kv.pos);
 				ops.attention(prog, {
 					qkv, out: attn, scores: sc.scores, B: a.B, L: a.L, H, kvh: st.kvh, S: a.kv.S,
 					causal: a.causal, past: a.past, usePos: a.kv.pos === 'buf', cache: { ...cache, len: a.kv.len }
@@ -437,6 +440,7 @@ export class Generator {
 	readonly m: AcousticModel;
 	readonly cacheLen: number;
 	readonly steps: number;
+	readonly batchSize: number;
 	readonly maxPatches: number;
 	readonly baseCaches: { k: GPUBuffer; v: GPUBuffer }[];
 	readonly resCaches: { k: GPUBuffer; v: GPUBuffer }[];
@@ -457,36 +461,38 @@ export class Generator {
 	private ownedBufs: GPUBuffer[] = [];
 	private tablesReady = false;
 
-	constructor(m: AcousticModel, cacheLen: number, steps: number, scheduleName: ScheduleName = 'cosine125_180') {
+	constructor(m: AcousticModel, cacheLen: number, steps: number, scheduleName: ScheduleName = 'cosine125_180', batchSize = 1) {
 		const g = m.gpu;
 		const c = m.cfg;
 		const b = c.backbone;
+		const B = Math.max(1, Math.min(4, Math.floor(batchSize)));
 		this.m = m;
 		this.cacheLen = cacheLen;
 		this.steps = steps;
+		this.batchSize = B;
 		this.maxPatches = cacheLen;
 		this.arena = new UniformArena(g);
 		const track = (buf: GPUBuffer) => {
 			this.ownedBufs.push(buf);
 			return buf;
 		};
-		const kvBytes = b.num_kv_heads * cacheLen * 128;
+		const kvElems = B * b.num_kv_heads * cacheLen * 128;
 		const mk = (n: number, label: string) =>
 			Array.from({ length: n }, (_, i) => ({
-				k: track(g.f32(kvBytes, `${label}k${i}`)),
-				v: track(g.f32(kvBytes, `${label}v${i}`))
+				k: track(g.f32(kvElems, `${label}k${i}`)),
+				v: track(g.f32(kvElems, `${label}v${i}`))
 			}));
 		this.baseCaches = mk(b.num_layers, 'base');
 		this.resCaches = mk(b.residual_layers, 'res');
 		const H = b.hidden_size;
 		const P = c.patch_size * c.feat_dim;
-		this.lmH = track(g.f32(H, 'lm_h'));
-		this.resH = track(g.f32(H, 'res_h'));
-		this.x = track(g.f32(P, 'x'));
-		this.prefixCond = track(g.f32(P, 'prefix_cond'));
-		this.patches = track(g.f32(this.maxPatches * P, 'patches'));
-		this.noise = track(g.f32(this.maxPatches * P, 'noise'));
-		this.stopFlags = track(g.f32(this.maxPatches, 'stop'));
+		this.lmH = track(g.f32(B * H, 'lm_h'));
+		this.resH = track(g.f32(B * H, 'res_h'));
+		this.x = track(g.f32(B * P, 'x'));
+		this.prefixCond = track(g.f32(B * P, 'prefix_cond'));
+		this.patches = track(g.f32(this.maxPatches * B * P, 'patches'));
+		this.noise = track(g.f32(this.maxPatches * B * P, 'noise'));
+		this.stopFlags = track(g.f32(this.maxPatches * B, 'stop'));
 		this.tEmbs = track(g.f32(steps * c.flow.hidden_size, 't_embs'));
 		this.schedule = guidanceSchedule(steps, scheduleName);
 		[this.flowProgram, this.arProgram] = m.ops.withArena(this.arena, () => this.recordPatch(track));
@@ -538,6 +544,7 @@ export class Generator {
 		const g = m.gpu;
 		const c = m.cfg;
 		const b = c.backbone;
+		const B = this.batchSize;
 		const H = b.hidden_size;
 		const D = c.flow.hidden_size;
 		const F = c.feat_dim;
@@ -549,77 +556,81 @@ export class Generator {
 		};
 
 		// ---- 1. stop flag from the lm_h that conditions this patch ----
-		const stopTmp = track(g.f32(H, 'stop_tmp'));
-		const logits = track(g.f32(4, 'stop_logits'));
-		ops.linear(prog, view(this.lmH, H), m.stopProj, view(stopTmp, H), 1, { act: 'silu', label: 'stop_proj' });
-		ops.linear(prog, view(stopTmp, H), m.stopHead, view(logits, 2), 1, { label: 'stop_head' });
-		ops.stop(prog, logits, this.stopFlags);
+		const stopTmp = track(g.f32(B * H, 'stop_tmp'));
+		const logits = track(g.f32(Math.max(4, B * 2), 'stop_logits'));
+		ops.linear(prog, view(this.lmH, H), m.stopProj, view(stopTmp, H), B, { act: 'silu', label: 'stop_proj' });
+		ops.linear(prog, view(stopTmp, H), m.stopHead, view(logits, 2), B, { label: 'stop_head' });
+		ops.stop(prog, logits, this.stopFlags, B);
 
-		// ---- 2. flow matching: 11 tokens per sequence, cond + uncond batch ----
+		// ---- 2. flow matching: 11 tokens per sequence, B cond + B uncond ----
 		const SEQ = 2 + 1 + P + P; // mu(2), t, cond(4), x(4)
-		const ctx = track(g.f32(2 * SEQ * D, 'flow_ctx'));
-		const seq = track(g.f32(2 * SEQ * D, 'flow_seq'));
-		const normed = track(g.f32(2 * SEQ * D, 'flow_norm'));
-		const vel = track(g.f32(2 * SEQ * F, 'vel'));
-		const fsc = trackScratch(m.scratch(m.decoder, 2 * SEQ, 2 * m.decoder.heads * SEQ * SEQ));
+		const ctx = track(g.f32(2 * B * SEQ * D, 'flow_ctx'));
+		const seq = track(g.f32(2 * B * SEQ * D, 'flow_seq'));
+		const normed = track(g.f32(2 * B * SEQ * D, 'flow_norm'));
+		const vel = track(g.f32(2 * B * SEQ * F, 'vel'));
+		const condTmp = track(g.f32(B * P * D, 'cond_tmp'));
+		const inTmp = track(g.f32(B * P * D, 'in_tmp'));
+		const fsc = trackScratch(m.scratch(m.decoder, 2 * B * SEQ, 2 * B * m.decoder.heads * SEQ * SEQ));
 		const ctxV = view(ctx, D);
-		ops.linear(prog, view(this.lmH, H), m.lmToDit, rows(ctxV, 0), 1, { label: 'lm_to_dit' });
-		ops.linear(prog, view(this.resH, H), m.resToDit, rows(ctxV, 1), 1, { label: 'res_to_dit' });
-		// A buffer can't be read and written in one dispatch, so the tiny K=64 projections run
-		// once per batch half instead of copying rows within the same buffer.
-		for (const r0 of [3, SEQ + 3])
-			ops.linear(prog, view(this.prefixCond, F), m.est.condProj, rows(ctxV, r0), P, { label: 'cond_proj' });
-		ops.copy(prog, view(this.noise, 0), view(this.x, 0), 1, P * F, { sm: P * F });
+		ops.linear(prog, view(this.lmH, H), m.lmToDit, { buf: ctx, stride: SEQ * D, off: 0 }, B, { label: 'lm_to_dit' });
+		ops.linear(prog, view(this.resH, H), m.resToDit, { buf: ctx, stride: SEQ * D, off: D }, B, { label: 'res_to_dit' });
+		ops.linear(prog, view(this.prefixCond, F), m.est.condProj, view(condTmp, D), B * P, { label: 'cond_proj' });
+		ops.copy(prog, { buf: condTmp, stride: P * D, off: 0 }, { buf: ctx, stride: SEQ * D, off: 3 * D }, B, P * D);
+		ops.copy(prog, { buf: condTmp, stride: P * D, off: 0 }, { buf: ctx, stride: SEQ * D, off: (B * SEQ + 3) * D }, B, P * D);
+		ops.copy(prog, view(this.noise, 0), view(this.x, 0), 1, B * P * F, { sm: B * P * F });
 
 		const seqV = view(seq, D);
 		const { w, dts, zero } = this.schedule;
 		for (let j = zero; j < this.steps; j++) {
-			ops.copy(prog, ctxV, seqV, 2 * SEQ, D);
-			ops.copy(prog, { buf: this.tEmbs, stride: 0, off: j * D }, { buf: seq, stride: SEQ * D, off: 2 * D }, 2, D);
-			for (const r0 of [3 + P, SEQ + 3 + P])
-				ops.linear(prog, view(this.x, F), m.est.inProj, rows(seqV, r0), P, { label: 'flow_in' });
+			ops.copy(prog, ctxV, seqV, 2 * B * SEQ, D);
+			ops.copy(prog, { buf: this.tEmbs, stride: 0, off: j * D }, { buf: seq, stride: SEQ * D, off: 2 * D }, 2 * B, D);
+			ops.linear(prog, view(this.x, F), m.est.inProj, view(inTmp, D), B * P, { label: 'flow_in' });
+			ops.copy(prog, { buf: inTmp, stride: P * D, off: 0 }, { buf: seq, stride: SEQ * D, off: (3 + P) * D }, B, P * D);
+			ops.copy(prog, { buf: inTmp, stride: P * D, off: 0 }, { buf: seq, stride: SEQ * D, off: (B * SEQ + 3 + P) * D }, B, P * D);
 			m.recordStack(prog, m.decoder, seqV, view(normed, D), fsc, {
-				B: 2, L: SEQ, rope: m.localRope, ropePos: 0, causal: false, past: 0
+				B: 2 * B, L: SEQ, rope: m.localRope, ropePos: 0, causal: false, past: 0
 			});
-			ops.linear(prog, view(normed, D), m.est.outProj, view(vel, F), 2 * SEQ, { label: 'flow_out' });
-			ops.guidance(prog, vel, this.x, 3 + P, SEQ + 3 + P, w[j], dts[j]);
+			ops.linear(prog, view(normed, D), m.est.outProj, view(vel, F), 2 * B * SEQ, { label: 'flow_out' });
+			ops.guidance(prog, vel, this.x, 3 + P, B * SEQ + 3 + P, w[j], dts[j], B, SEQ);
 		}
-		ops.copy(prog, view(this.x, 0), view(this.patches, 0), 1, P * F, { dm: P * F });
-		ops.copy(prog, view(this.x, 0), view(this.prefixCond, 0), 1, P * F);
+		ops.copy(prog, view(this.x, 0), view(this.patches, 0), 1, B * P * F, { dm: B * P * F });
+		ops.copy(prog, view(this.x, 0), view(this.prefixCond, 0), 1, B * P * F);
 		const flowProg = prog;
 		prog = new Program();
 
 		// ---- 3. AR step: encode the patch, advance base LM, FSQ, fuse, advance residual LM ----
 		const E = c.encoder.hidden_size;
-		const encSeq = track(g.f32((P + 1) * E, 'enc_seq'));
-		const encNorm = track(g.f32((P + 1) * E, 'enc_norm'));
-		const esc = trackScratch(m.scratch(m.encoder, P + 1, m.encoder.heads * (P + 1) * (P + 1)));
-		ops.copy(prog, view(m.enc.special, 0), view(encSeq, E), 1, E);
-		ops.linear(prog, view(this.x, F), m.enc.inProj, rows(view(encSeq, E), 1), P, { label: 'enc_in' });
+		const encSeq = track(g.f32(B * (P + 1) * E, 'enc_seq'));
+		const encInTmp = track(g.f32(B * P * E, 'enc_in_tmp'));
+		const encNorm = track(g.f32(B * (P + 1) * E, 'enc_norm'));
+		const esc = trackScratch(m.scratch(m.encoder, B * (P + 1), B * m.encoder.heads * (P + 1) * (P + 1)));
+		ops.copy(prog, view(m.enc.special, 0), { buf: encSeq, stride: (P + 1) * E, off: 0 }, B, E);
+		ops.linear(prog, view(this.x, F), m.enc.inProj, view(encInTmp, E), B * P, { label: 'enc_in' });
+		ops.copy(prog, { buf: encInTmp, stride: P * E, off: 0 }, { buf: encSeq, stride: (P + 1) * E, off: E }, B, P * E);
 		m.recordStack(prog, m.encoder, view(encSeq, E), view(encNorm, E), esc, {
-			B: 1, L: P + 1, rope: m.localRope, ropePos: 0, causal: false, past: 0, normRows: 1
+			B, L: P + 1, rope: m.localRope, ropePos: 0, causal: false, past: 0, normRows: B === 1 ? 1 : B * (P + 1)
 		});
-		const cat = track(g.f32(2 * H, 'cat'));
-		ops.linear(prog, view(encNorm, E), m.encToLm, cols(view(cat, 2 * H), H), 1, { label: 'enc_to_lm' });
+		const cat = track(g.f32(B * 2 * H, 'cat'));
+		ops.linear(prog, { buf: encNorm, stride: (P + 1) * E, off: 0 }, m.encToLm, cols(view(cat, 2 * H), H), B, { label: 'enc_to_lm' });
 
-		const bx = track(g.f32(H, 'bx'));
-		const bnorm = track(g.f32(H, 'bnorm'));
-		const bsc = trackScratch(m.scratch(m.base, 1, m.base.heads * this.cacheLen));
-		ops.copy(prog, cols(view(cat, 2 * H), H), view(bx, H), 1, H);
+		const bx = track(g.f32(B * H, 'bx'));
+		const bnorm = track(g.f32(B * H, 'bnorm'));
+		const bsc = trackScratch(m.scratch(m.base, B, B * m.base.heads * this.cacheLen));
+		ops.copy(prog, cols(view(cat, 2 * H), H), view(bx, H), B, H);
 		m.recordStack(prog, m.base, view(bx, H), view(bnorm, H), bsc, {
-			B: 1, L: 1, rope: m.lmRope, ropePos: 'buf', causal: false, past: 0,
+			B, L: 1, rope: m.lmRope, ropePos: 'buf', causal: false, past: 0,
 			kv: { caches: this.baseCaches, len: this.cacheLen, pos: 'buf', S: this.cacheLen }
 		});
-		const fsqTmp = track(g.f32(c.fsq_dim, 'fsq'));
-		ops.linear(prog, view(bnorm, H), m.fsqIn, view(fsqTmp, c.fsq_dim), 1, { act: 'fsq', fsqScale: c.fsq_scale, label: 'fsq_in' });
-		ops.linear(prog, view(fsqTmp, c.fsq_dim), m.fsqOut, view(this.lmH, H), 1, { label: 'fsq_out' });
-		ops.copy(prog, view(this.lmH, H), view(cat, 2 * H), 1, H);
+		const fsqTmp = track(g.f32(B * c.fsq_dim, 'fsq'));
+		ops.linear(prog, view(bnorm, H), m.fsqIn, view(fsqTmp, c.fsq_dim), B, { act: 'fsq', fsqScale: c.fsq_scale, label: 'fsq_in' });
+		ops.linear(prog, view(fsqTmp, c.fsq_dim), m.fsqOut, view(this.lmH, H), B, { label: 'fsq_out' });
+		ops.copy(prog, view(this.lmH, H), view(cat, 2 * H), B, H);
 
-		const rx = track(g.f32(H, 'rx'));
+		const rx = track(g.f32(B * H, 'rx'));
 		const resRope = b.residual_no_rope ? null : m.lmRope;
-		ops.linear(prog, view(cat, 2 * H), m.fusion, view(rx, H), 1, { label: 'fusion' });
+		ops.linear(prog, view(cat, 2 * H), m.fusion, view(rx, H), B, { label: 'fusion' });
 		m.recordStack(prog, m.residual, view(rx, H), view(this.resH, H), bsc, {
-			B: 1, L: 1, rope: resRope, ropePos: resRope ? 'buf' : 0, causal: false, past: 0,
+			B, L: 1, rope: resRope, ropePos: resRope ? 'buf' : 0, causal: false, past: 0,
 			kv: { caches: this.resCaches, len: this.cacheLen, pos: 'buf', S: this.cacheLen }
 		});
 		return [flowProg, prog];
@@ -685,8 +696,8 @@ export class Generator {
 					kv: { caches: this.resCaches, len: this.cacheLen, pos, S }
 				});
 				if (off + c === L) {
-					ops.copy(prog, rows(view(encOut, 2 * H), L - 1), view(this.lmH, H), 1, H);
-					ops.copy(prog, rows(view(resOut, H), L - 1), view(this.resH, H), 1, H);
+					ops.copy(prog, { buf: encOut, stride: 0, off: (L - 1) * 2 * H }, view(this.lmH, H), this.batchSize, H);
+					ops.copy(prog, { buf: resOut, stride: 0, off: (L - 1) * H }, view(this.resH, H), this.batchSize, H);
 				}
 			});
 			try {
@@ -698,8 +709,28 @@ export class Generator {
 				arena.destroy();
 			}
 		}
+		if (this.batchSize > 1) {
+			// Replicate batch slot 0's prefix KV into slots 1..batchSize-1 via a staging slice
+			// (WebGPU forbids copyBufferToBuffer with identical source and destination buffers).
+			const sliceBytes = kvh * this.cacheLen * 128 * 4;
+			const tmp = g.buffer(sliceBytes, 'kv_bcast');
+			const enc = g.device.createCommandEncoder();
+			for (const caches of [this.baseCaches, this.resCaches]) {
+				for (const cch of caches) {
+					for (const buf of [cch.k, cch.v]) {
+						enc.copyBufferToBuffer(buf, 0, tmp, 0, sliceBytes);
+						for (let bi = 1; bi < this.batchSize; bi++) {
+							enc.copyBufferToBuffer(tmp, 0, buf, bi * sliceBytes, sliceBytes);
+						}
+					}
+				}
+			}
+			g.device.queue.submit([enc.finish()]);
+			await g.device.queue.onSubmittedWorkDone();
+			g.release(tmp);
+		}
 		// prefix_cond starts as zeros.
-		g.write(this.prefixCond, 0, new Float32Array(m.cfg.patch_size * m.cfg.feat_dim));
+		g.write(this.prefixCond, 0, new Float32Array(this.batchSize * m.cfg.patch_size * m.cfg.feat_dim));
 		return { encOut, resOut, L };
 	}
 
