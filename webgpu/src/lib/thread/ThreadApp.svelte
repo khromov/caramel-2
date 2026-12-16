@@ -138,7 +138,7 @@
 		if (id !== lastChat) {
 			lastChat = id;
 			lastCount = n;
-			requestAnimationFrame(() => body && (body.scrollTop = chat.kind === 'library' ? 0 : body.scrollHeight));
+			requestAnimationFrame(() => body && (body.scrollTop = chat.kind === 'library' || !chat.bubbles.length ? 0 : body.scrollHeight));
 			return;
 		}
 		if (n > lastCount) requestAnimationFrame(() => body?.scrollTo({ top: body.scrollHeight, behavior: smooth() }));
@@ -192,7 +192,7 @@
 			if (closeTopFloating()) return e.preventDefault();
 			if (quickOpen) return void (quickOpen = false);
 			if (sheetOpen && !wide) return void (sheetOpen = false);
-			if (studio.busy || studio.playing || app.queue.length) {
+			if (studio.busy || studio.playing || app.queue.length || app.exampleLoading) {
 				app.stop();
 				app.say('Stopped.');
 			}

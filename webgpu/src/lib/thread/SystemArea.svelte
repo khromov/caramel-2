@@ -4,10 +4,13 @@
   variant: 'thread' (the Solo thread), 'pill' (top of other threads), 'bottom' (errors, any thread).
 -->
 <script lang="ts">
+	import { asset } from '$app/paths';
+	import { EXAMPLES } from '../app/examples';
 	import { FORMATS, type Format } from '../app/studio.svelte';
 	import type { EnginePhase, ThreadApp } from './thread.svelte';
 	import Icon from './Icon.svelte';
-	import { eta, formatBytes } from './util';
+	import ToneGlyph from './ToneGlyph.svelte';
+	import { eta, formatBytes, toneName, VOICE_LABEL } from './util';
 
 	let { app, phase, variant }: { app: ThreadApp; phase: EnginePhase; variant: 'thread' | 'pill' | 'bottom' } = $props();
 	const s = $derived(app.s);
@@ -52,6 +55,51 @@
 	</p>
 {/snippet}
 
+{#snippet examples()}
+	{@const activeId = app.playingExampleId()}
+	{@const activeEx = activeId ? EXAMPLES.find((e) => e.id === activeId) : null}
+	<div class="examples">
+		<span class="ex-head">Examples</span>
+		<div class="ex-pills" role="group" aria-label="Pre-rendered example phrases">
+			{#each EXAMPLES as ex (ex.id)}
+				{@const playing = activeId === ex.id}
+				{@const loading = app.exampleLoading === ex.id}
+				{@const prog = app.exampleProgress(ex.id) ?? 0}
+				{@const cleanText = ex.text.replace(/<p:\d+>/g, '…')}
+				<button
+					type="button"
+					class="ex-pill {ex.voice === 'female' ? 'she' : 'he'}"
+					class:playing
+					class:loading
+					style="--prog: {playing ? prog * 100 : 0}%"
+					aria-pressed={playing}
+					aria-label="{playing ? 'Stop' : 'Play'} example ({VOICE_LABEL[ex.voice]}, {toneName({ id: ex.tone })}): {cleanText}"
+					title="{cleanText} ({VOICE_LABEL[ex.voice]} · {toneName({ id: ex.tone })})"
+					onclick={() => app.playExample(ex, asset(ex.file))}
+				>
+					<span class="ex-fill" aria-hidden="true"></span>
+					<span class="ex-ico" aria-hidden="true">
+						{#if loading}
+							<span class="ex-spin"></span>
+						{:else}
+							<Icon name={playing ? 'stop' : 'play'} size={10} />
+						{/if}
+					</span>
+					<span class="ex-lbl">{ex.label}</span>
+					{#if ex.tone !== 'normal'}
+						<span class="ex-tone" style="--tc: var(--t-{ex.tone})" aria-hidden="true">
+							<ToneGlyph id={ex.tone} size={11} />
+						</span>
+					{/if}
+				</button>
+			{/each}
+		</div>
+		{#if activeEx}
+			<p class="ex-quote">“{activeEx.text.replace(/<p:\d+>/g, '…')}”</p>
+		{/if}
+	</div>
+{/snippet}
+
 {#if variant === 'thread'}
 	<div class="sys">
 		<div class="line">
@@ -63,8 +111,12 @@
 						I can't reach a GPU in this browser. Caramel-2 needs <strong>WebGPU</strong> (desktop Chrome or Edge).
 						<span class="sub">The Library chats and Script view still work, so you can write and read along.</span>
 					</div>
+					<div class="msg">{@render examples()}</div>
 				{:else if phase !== 'ready' || app.downloaded}
-					<div class="msg">This page lets you talk to the Caramel-2 model, right here in the browser with WebGPU. First I need to download the voice weights. It happens once.</div>
+					<div class="msg">
+						<span>This page lets you talk to the Caramel-2 model, right here in the browser with WebGPU. First I need to download the voice weights. It happens once.</span>
+						{@render examples()}
+					</div>
 				{/if}
 
 				{#if phase === 'first-run'}
@@ -458,12 +510,117 @@
 	}
 	@media (prefers-reduced-motion: reduce) {
 		.bar.indet > span,
-		.spin {
+		.spin,
+		.ex-spin {
 			animation: none;
 		}
-		.card {
+		.card,
+		.ex-pill {
 			transition: none;
 		}
+	}
+	.examples {
+		display: flex;
+		flex-direction: column;
+		align-items: flex-start;
+		gap: 6px;
+		width: 100%;
+		padding-top: 2px;
+	}
+	.ex-head {
+		font-size: 11px;
+		font-weight: 600;
+		letter-spacing: 0.04em;
+		text-transform: uppercase;
+		color: var(--text-3);
+		line-height: 1;
+	}
+	.ex-pills {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 6px;
+		width: 100%;
+	}
+	.ex-pill {
+		position: relative;
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		height: 28px;
+		padding: 0 10px 0 5px;
+		border-radius: 999px;
+		border: 1px solid var(--line);
+		background: var(--sidebar);
+		color: var(--text);
+		font-size: 12.5px;
+		font-weight: 500;
+		line-height: 1;
+		cursor: pointer;
+		overflow: hidden;
+		transition: border-color 0.15s, background 0.15s, transform 0.12s;
+	}
+	.ex-pill.she {
+		--ex-acc: var(--she-av);
+		--ex-tint: var(--she);
+	}
+	.ex-pill.he {
+		--ex-acc: var(--he-av);
+		--ex-tint: var(--he);
+	}
+	.ex-pill:hover {
+		border-color: var(--text-3);
+		background: var(--hover);
+	}
+	.ex-pill:active {
+		transform: scale(0.98);
+	}
+	.ex-pill.playing {
+		border-color: var(--ex-tint);
+		background: color-mix(in srgb, var(--ex-tint) 8%, var(--surface));
+	}
+	.ex-fill {
+		position: absolute;
+		inset: 0 auto 0 0;
+		width: var(--prog);
+		background: color-mix(in srgb, var(--ex-tint) 16%, transparent);
+		pointer-events: none;
+	}
+	.ex-ico {
+		position: relative;
+		display: grid;
+		place-items: center;
+		width: 18px;
+		height: 18px;
+		border-radius: 50%;
+		background: var(--ex-acc);
+		color: #fff;
+		flex: none;
+	}
+	.ex-lbl {
+		position: relative;
+		white-space: nowrap;
+	}
+	.ex-tone {
+		position: relative;
+		display: inline-flex;
+		align-items: center;
+		color: var(--tc);
+		margin-left: -1px;
+		opacity: 0.85;
+	}
+	.ex-spin {
+		width: 10px;
+		height: 10px;
+		border-radius: 50%;
+		border: 1.5px solid rgb(255 255 255 / 0.35);
+		border-top-color: #fff;
+		animation: spin 0.7s linear infinite;
+	}
+	.ex-quote {
+		margin: 2px 0 0;
+		font-size: 12px;
+		line-height: 17px;
+		color: var(--text-2);
 	}
 	.alt {
 		margin: 8px 2px 0;

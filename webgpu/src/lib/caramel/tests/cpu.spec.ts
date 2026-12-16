@@ -5,7 +5,7 @@ import { Helpers } from '../helpers';
 import { encodeText, promptIds, type Style } from '../text';
 import { guidanceSchedule } from '../math';
 import { masterAudio } from '../master';
-import { encodeWav } from '../wav';
+import { decodeWav, encodeWav } from '../wav';
 import { Ops } from '../ops';
 import { memorySource, openSafetensors } from '../safetensors';
 import { compare } from './harness';
@@ -89,6 +89,27 @@ describe('runtime utilities', () => {
 			return u >= 0x800000 ? u - 0x1000000 : u;
 		});
 		expect(vals24).toEqual([-8388608, -4194304, 0, 4194304, 8388607]);
+		const d16 = decodeWav(w16.buffer as ArrayBuffer);
+		expect(d16.sampleRate).toBe(48000);
+		d16.samples.forEach((s, i) => expect(Math.abs(s - x[i])).toBeLessThan(1e-4));
+		const d24 = decodeWav(w24.buffer as ArrayBuffer);
+		expect(d24.sampleRate).toBe(48000);
+		d24.samples.forEach((s, i) => expect(Math.abs(s - x[i])).toBeLessThan(1e-6));
+	});
+
+	it('decodes all pre-rendered static example WAVs at 48 kHz', async () => {
+		const { EXAMPLES } = await import('../../app/examples');
+		for (const ex of EXAMPLES) {
+			const raw = await readFile(path.resolve('static', ex.file));
+			const buf = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
+			const { samples, sampleRate } = decodeWav(buf);
+			expect(sampleRate, ex.file).toBe(48000);
+			expect(samples.length / sampleRate, ex.file).toBeGreaterThan(2);
+			let peak = 0;
+			for (const s of samples) peak = Math.max(peak, Math.abs(s));
+			expect(peak, ex.file).toBeGreaterThan(0.3);
+			expect(peak, ex.file).toBeLessThanOrEqual(0.9);
+		}
 	});
 
 	it('falls back from wide tile when maxComputeWorkgroupStorageSize is 16 KiB', () => {

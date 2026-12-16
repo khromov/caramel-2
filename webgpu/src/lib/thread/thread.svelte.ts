@@ -8,11 +8,13 @@
  * Play all and Export assemble the visible versions into one ConversationTake.
  */
 import { CONVERSATIONS, type LibraryConversation, type Phrase } from '../app/library';
+import type { ExamplePhrase } from '../app/examples';
 import type { ScriptLine, ParsedSpeaker, Voice } from '../app/script';
-import { STEPS, type ConversationTake, type LineTake, type LiveState, type RenderedLine, type Status, type Steps, type Studio } from '../app/studio.svelte';
+import { STEPS, type BestOf, type ConversationTake, type LineTake, type LiveState, type RenderedLine, type Status, type Steps, type Studio } from '../app/studio.svelte';
 import type { Tone } from '../app/tones';
 import type { HubProgress } from '../caramel/hub';
 import type { SpeakStats } from '../caramel/engine';
+import { decodeWav } from '../caramel/wav';
 import { concat, envelope, SAMPLE_RATE, type AudioFormat } from '../app/audio';
 import { randomSeed } from '../app/seed';
 import { estSeconds, flip, sameTone, summarise, toneName, VOICE_LABEL } from './util';
@@ -143,6 +145,8 @@ export class ThreadApp {
 	lastStats = $state.raw<SpeakStats | null>(null);
 	playMap = $state.raw<PlayMap | null>(null);
 	previews = $state.raw<Record<string, LineTake>>({});
+	exampleTakes = $state.raw<Record<string, LineTake>>({});
+	exampleLoading = $state<string | null>(null);
 	customTones = $state<string[]>([]);
 	announce = $state('');
 	errorKind = $state<'load' | 'lost' | null>(null);
@@ -161,6 +165,7 @@ export class ThreadApp {
 	private interrupted: string | null = null;
 	private lastPct = -1;
 	private mineCount = 0;
+	private exampleReq = 0;
 
 	constructor(studio: Studio) {
 		this.s = studio;
@@ -401,8 +406,8 @@ export class ThreadApp {
 				const conv = this.assemble(chat, steps);
 				const updated = await s.regenerateLine(conv, idx, { seed, text: b.text, tone: b.line().tone, speaker: b.speaker });
 				if (updated) {
-					take = this.wrap(updated.lines[idx], updated.steps, updated.format);
-					s.seed = seed;
+					take = this.wrap(updated.lines[idx], updated.steps, updated.format, updated.bestOf);
+					if (!s.seedLocked) s.seed = take.seed;
 				}
 			}
 		} finally {
@@ -446,7 +451,7 @@ export class ThreadApp {
 		const made = conv?.lines.length ?? 0;
 		conv?.lines.forEach((rl, i) => {
 			const b = targets[i];
-			b.versions = [...b.versions, this.wrap(rl, conv!.steps, conv!.format)];
+			b.versions = [...b.versions, this.wrap(rl, conv!.steps, conv!.format, conv!.bestOf)];
 			b.v = b.versions.length - 1;
 		});
 		if (conv?.lines.length) this.lastStats = conv.lines[conv.lines.length - 1].stats;
@@ -457,7 +462,7 @@ export class ThreadApp {
 		this.say(made === targets.length ? `Rendered ${made} lines.` : `Rendered ${made} of ${targets.length} lines.`);
 	}
 
-	private wrap(rl: RenderedLine, steps: Steps, format: LineTake['format']): LineTake {
+	private wrap(rl: RenderedLine, steps: Steps, format: LineTake['format'], bestOf?: BestOf): LineTake {
 		return {
 			kind: 'line',
 			id: nextSynth--,
@@ -466,6 +471,7 @@ export class ThreadApp {
 			tone: rl.line.tone,
 			seed: rl.seed,
 			steps,
+			bestOf: bestOf ?? (rl.stats.bestOf === 4 ? 4 : 1),
 			format,
 			audio: rl.audio,
 			peaks: rl.peaks,
@@ -526,6 +532,8 @@ export class ThreadApp {
 
 	stop() {
 		this.queue = [];
+		this.exampleReq++;
+		this.exampleLoading = null;
 		this.s.stop();
 	}
 
@@ -750,15 +758,16 @@ export class ThreadApp {
 		}
 	}
 
-	/** Restore a take's text, voice, tone, steps and seed (lock on). */
+	/** Restore a take's text, voice, tone, steps and seed (lock on, single take so it reproduces verbatim). */
 	recreate(chat: Chat, t: LineTake) {
 		const s = this.s;
 		if (chat.kind !== 'library') chat.draft = t.text;
 		s.voice = t.voice;
 		s.tone = t.tone;
 		s.steps = t.steps;
+		s.bestOf = 1;
 		s.lockSeed(t.seed);
-		this.say(`Recreate: text, voice, tone, ${STEPS[t.steps].label} quality and seed ${t.seed} restored. Press Speak.`);
+		this.say(`Recreate: text, voice, tone, ${STEPS[t.steps].label} quality (single take) and seed ${t.seed} restored. Press Speak.`);
 	}
 
 	rememberCustom(text: string) {
@@ -780,6 +789,78 @@ export class ThreadApp {
 			if (take) this.previews = { ...this.previews, [p.id]: take };
 		} finally {
 			this.gen = null;
+		}
+	}
+
+	// ── pre-rendered example clips (playable before downloading weights) ─────
+
+	playingExampleId(): string | null {
+		const id = this.s.playing?.takeId;
+		if (id === undefined) return null;
+		for (const [k, t] of Object.entries(this.exampleTakes)) if (t.id === id) return k;
+		return null;
+	}
+
+	exampleProgress(id: string): number | null {
+		const t = this.exampleTakes[id];
+		if (!t || this.s.playing?.takeId !== t.id) return null;
+		return Math.min(1, this.pos / Math.max(0.01, t.duration));
+	}
+
+	async playExample(ex: ExamplePhrase, url: string) {
+		const s = this.s;
+		const cached = this.exampleTakes[ex.id];
+		if (cached && s.playing?.takeId === cached.id) {
+			s.stopPlayback();
+			return;
+		}
+		if (this.exampleLoading === ex.id) {
+			this.exampleReq++;
+			this.exampleLoading = null;
+			return;
+		}
+		const req = ++this.exampleReq;
+		if (cached) {
+			this.exampleLoading = null;
+			this.say(`Playing example: ${ex.label}`);
+			void s.play(cached);
+			return;
+		}
+		this.exampleLoading = ex.id;
+		s.stopPlayback();
+		// Unlock Web Audio inside the user gesture before the async fetch.
+		const resume = s.player.resume();
+		try {
+			const res = await fetch(url);
+			if (!res.ok) throw new Error(`HTTP ${res.status}`);
+			const { samples } = decodeWav(await res.arrayBuffer());
+			await resume;
+			const take: LineTake = {
+				kind: 'line',
+				id: nextSynth--,
+				text: ex.text,
+				voice: ex.voice,
+				tone: { id: ex.tone },
+				seed: 697,
+				steps: 16,
+				format: 'bf16',
+				audio: samples,
+				peaks: envelope(samples, 60),
+				duration: samples.length / SAMPLE_RATE,
+				stats: { patches: 0, cap: 0, stopped: true, seconds: samples.length / SAMPLE_RATE, firstAudioMs: 0, totalMs: 0, prefillMs: 0, msPerPatch: 0 },
+				createdAt: Date.now()
+			};
+			this.exampleTakes = { ...this.exampleTakes, [ex.id]: take };
+			if (this.exampleReq === req) {
+				this.exampleLoading = null;
+				this.say(`Playing example: ${ex.label}`);
+				void s.play(take);
+			}
+		} catch {
+			if (this.exampleReq === req) {
+				this.exampleLoading = null;
+				this.say(`Could not load example: ${ex.label}.`);
+			}
 		}
 	}
 

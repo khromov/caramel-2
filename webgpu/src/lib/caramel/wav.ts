@@ -33,3 +33,69 @@ export function encodeWav(samples: Float32Array, sampleRate: number, bits: 16 | 
 	}
 	return new Uint8Array(buf);
 }
+
+/** Decode a PCM (16- or 24-bit) or IEEE float (32-bit) WAV into mono float samples in [-1, 1]. */
+export function decodeWav(buf: ArrayBuffer): { samples: Float32Array; sampleRate: number } {
+	const v = new DataView(buf);
+	const u8 = new Uint8Array(buf);
+	const tag = (o: number) => String.fromCharCode(u8[o], u8[o + 1], u8[o + 2], u8[o + 3]);
+	if (buf.byteLength < 44 || tag(0) !== 'RIFF' || tag(8) !== 'WAVE') throw new Error('Invalid WAV header');
+
+	let format = 0;
+	let channels = 0;
+	let sampleRate = 0;
+	let bits = 0;
+	let dataOff = -1;
+	let dataLen = 0;
+
+	let off = 12;
+	while (off + 8 <= buf.byteLength) {
+		const id = tag(off);
+		const size = v.getUint32(off + 4, true);
+		const body = off + 8;
+		if (body + size > buf.byteLength) break;
+		if (id === 'fmt ' && size >= 16) {
+			format = v.getUint16(body, true);
+			channels = v.getUint16(body + 2, true);
+			sampleRate = v.getUint32(body + 4, true);
+			bits = v.getUint16(body + 14, true);
+		} else if (id === 'data') {
+			dataOff = body;
+			dataLen = size;
+		}
+		off = body + size + (size & 1);
+	}
+
+	if (dataOff < 0 || !channels || !sampleRate) throw new Error('Incomplete WAV file');
+	const bps = bits / 8;
+	const frames = Math.floor(dataLen / (bps * channels));
+	const out = new Float32Array(frames);
+
+	if (format === 1 && bits === 16) {
+		for (let i = 0; i < frames; i++) {
+			let sum = 0;
+			for (let c = 0; c < channels; c++) sum += v.getInt16(dataOff + (i * channels + c) * 2, true) / 32768;
+			out[i] = sum / channels;
+		}
+	} else if (format === 1 && bits === 24) {
+		for (let i = 0; i < frames; i++) {
+			let sum = 0;
+			for (let c = 0; c < channels; c++) {
+				const o = dataOff + (i * channels + c) * 3;
+				const u = u8[o] | (u8[o + 1] << 8) | (u8[o + 2] << 16);
+				sum += (u >= 0x800000 ? u - 0x1000000 : u) / 8388608;
+			}
+			out[i] = sum / channels;
+		}
+	} else if (format === 3 && bits === 32) {
+		for (let i = 0; i < frames; i++) {
+			let sum = 0;
+			for (let c = 0; c < channels; c++) sum += v.getFloat32(dataOff + (i * channels + c) * 4, true);
+			out[i] = sum / channels;
+		}
+	} else {
+		throw new Error(`Unsupported WAV format: ${format} (${bits}-bit)`);
+	}
+
+	return { samples: out, sampleRate };
+}
