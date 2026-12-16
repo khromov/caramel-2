@@ -15,19 +15,25 @@ export class MockEngine {
 		const t0 = performance.now();
 		const bestOf = Math.max(1, Math.min(4, Math.floor(req.bestOf ?? 1)));
 		const seed = req.seed ?? 697;
+		const bestIndex = bestOf > 1 ? 1 : 0;
+		const usedSeed = seed + bestIndex;
 		const words = req.text.replace(/<p:\d+>/g, ' ').split(/\s+/).filter(Boolean).length;
 		const pauses = [...req.text.matchAll(/<p:(\d+)>/g)].reduce((a, m) => a + Number(m[1]) / 1000, 0);
-		const seconds = Math.max(1, words * 0.29 + pauses + 0.4) * (0.9 + (seed % 7) / 30);
+		const seconds = Math.max(1, words * 0.29 + pauses + 0.4) * (0.9 + (usedSeed % 7) / 30);
 		const patches = Math.max(4, Math.round(seconds / 0.16));
 		const delay = ((req.steps ?? 16) >= 12 ? 120 : 55) * (bestOf > 1 ? 1.5 : 1);
 		const f0 = req.voice === 'caramel-2-male' ? 118 : 205;
 		let firstAudio = 0;
 		let phase = 0;
+		let donePatches = 0;
 		const chunks: Float32Array[] = [];
 		for (let p = 0; p < patches; p += 2) {
 			if (req.signal?.aborted) break;
 			await new Promise((r) => setTimeout(r, delay * 2));
-			const n = Math.min(2, patches - p) * PATCH;
+			if (req.signal?.aborted) break;
+			const stepPatches = Math.min(2, patches - p);
+			donePatches = p + stepPatches;
+			const n = stepPatches * PATCH;
 			const out = new Float32Array(n);
 			for (let i = 0; i < n; i++) {
 				const t = (p * PATCH + i) / SAMPLE_RATE;
@@ -39,8 +45,8 @@ export class MockEngine {
 			}
 			if (bestOf > 1) {
 				chunks.push(out);
-				const doneCount = p + 2 >= patches ? bestOf : Math.min(bestOf - 1, Math.floor(((p + 2) / patches) * bestOf));
-				yield { type: 'progress', seconds: ((p + Math.min(2, patches - p)) * PATCH) / SAMPLE_RATE, finished: doneCount, total: bestOf };
+				const doneCount = donePatches >= patches ? bestOf : Math.min(bestOf - 1, Math.floor((donePatches / patches) * bestOf));
+				yield { type: 'progress', seconds: (donePatches * PATCH) / SAMPLE_RATE, finished: doneCount, total: bestOf };
 			} else {
 				if (!firstAudio) firstAudio = performance.now();
 				yield { type: 'audio', samples: out };
@@ -57,17 +63,18 @@ export class MockEngine {
 			yield { type: 'audio', samples: full };
 		}
 		const total = performance.now() - t0;
-		const bestIndex = bestOf > 1 ? 1 : 0;
+		const aborted = !!req.signal?.aborted;
+		const outPatches = aborted && bestOf > 1 ? 0 : donePatches;
 		const stats: SpeakStats = {
-			patches,
+			patches: outPatches,
 			cap: patches * 2,
-			stopped: true,
-			seconds: (patches * PATCH) / SAMPLE_RATE,
+			stopped: !aborted && donePatches === patches,
+			seconds: (outPatches * PATCH) / SAMPLE_RATE,
 			firstAudioMs: firstAudio ? firstAudio - t0 : 0,
 			totalMs: total,
 			prefillMs: 20,
-			msPerPatch: total / patches,
-			seed: seed + bestIndex,
+			msPerPatch: outPatches > 0 ? total / outPatches : 0,
+			seed: usedSeed,
 			bestOf,
 			bestIndex
 		};

@@ -395,7 +395,7 @@ export class ThreadApp {
 				// First take of a line: a random seed unless the seed is locked (core rule).
 				take = await s.speak(b.text, { voice: b.speaker, tone: b.line().tone, steps, seed: fresh ? randomSeed() : undefined });
 			} else if (chat.kind === 'solo') {
-				take = b.current && (b.steps === null || b.steps === prev.steps)
+				take = b.current && (b.steps === null || b.steps === prev.steps) && s.bestOf === (prev.bestOf ?? 1)
 					? await s.retake(prev)
 					: await s.speak(b.text, { voice: b.speaker, tone: b.line().tone, steps, seed: randomSeed() });
 			} else {
@@ -407,7 +407,6 @@ export class ThreadApp {
 				const updated = await s.regenerateLine(conv, idx, { seed, text: b.text, tone: b.line().tone, speaker: b.speaker });
 				if (updated) {
 					take = this.wrap(updated.lines[idx], updated.steps, updated.format, updated.bestOf);
-					if (!s.seedLocked) s.seed = take.seed;
 				}
 			}
 		} finally {
@@ -463,6 +462,7 @@ export class ThreadApp {
 	}
 
 	private wrap(rl: RenderedLine, steps: Steps, format: LineTake['format'], bestOf?: BestOf): LineTake {
+		const bo = rl.stats.bestOf;
 		return {
 			kind: 'line',
 			id: nextSynth--,
@@ -471,7 +471,7 @@ export class ThreadApp {
 			tone: rl.line.tone,
 			seed: rl.seed,
 			steps,
-			bestOf: bestOf ?? (rl.stats.bestOf === 4 ? 4 : 1),
+			bestOf: bo === 4 ? 4 : bo === 1 ? 1 : (bestOf ?? 1),
 			format,
 			audio: rl.audio,
 			peaks: rl.peaks,
@@ -502,6 +502,7 @@ export class ThreadApp {
 			lines,
 			gapMs: s.gapMs,
 			steps: steps ?? s.steps,
+			bestOf: s.bestOf,
 			format: s.loadedFormat ?? s.format,
 			audio,
 			peaks: envelope(audio),

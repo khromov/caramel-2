@@ -207,7 +207,7 @@
 								title={live.bestOf > 1
 									? 'Generating 4 takes in parallel and picking the cleanest. Plays once ready.'
 									: 'This GPU is slower than real time at this quality, so the line plays once it is finished instead of stuttering.'}
-							>{live.bestOf > 1 ? `Best of ${live.bestOf} · Plays when ready` : 'Plays when ready'}</span>
+							>{live.bestOf > 1 ? `Best of ${live.bestOf}${live.finishedTakes ? ` (${live.finishedTakes}/${live.bestOf})` : ''} · Plays when ready` : 'Plays when ready'}</span>
 						{/if}
 						<span class="sp"></span>
 						<span class="mono dim2">#{live.seed}</span>
@@ -307,7 +307,7 @@
 					<div><dt>Format</dt><dd>{t.format === 'bf16' ? 'Reference' : 'Fast'}</dd></div>
 					<div><dt>Length</dt><dd class="mono">{t.duration.toFixed(2)} s</dd></div>
 					<div><dt>First sound</dt><dd class="mono">{firstSound(t.stats)}</dd></div>
-					<div><dt>Speed</dt><dd class="mono" class:warn={speedX(t.stats) < 1}>{speedX(t.stats).toFixed(1)}× real time</dd></div>
+					<div><dt>Speed</dt><dd class="mono" class:warn={speedX(t.stats) < 1 && (t.bestOf ?? 1) === 1}>{speedX(t.stats).toFixed(1)}× real time</dd></div>
 				</dl>
 			{/if}
 		</div>

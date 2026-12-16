@@ -5,7 +5,7 @@ import { Helpers } from '../helpers';
 import { encodeText, promptIds, type Style } from '../text';
 import { guidanceSchedule } from '../math';
 import { masterAudio } from '../master';
-import { scoreCandidates } from '../score';
+import { medianDuration, normalizeRefVec, scoreCandidate, scoreCandidates } from '../score';
 import { decodeWav, encodeWav } from '../wav';
 import { Ops } from '../ops';
 import { memorySource, openSafetensors } from '../safetensors';
@@ -159,5 +159,33 @@ describe('runtime utilities', () => {
 		expect(res.bestIndex).toBe(2);
 		expect(res.scores[2]).toBeGreaterThan(res.scores[0]);
 		expect(res.scores[2]).toBeGreaterThan(res.scores[1]);
+
+		// NaN-corrupted audio or patches must be rejected (-Infinity), even against an unstopped valid take.
+		const nanWav = clean.slice();
+		nanWav[100] = NaN;
+		const nanPatches = goodPatches.slice();
+		nanPatches[5] = NaN;
+		const nanRes = scoreCandidates(
+			[
+				{ patches: goodPatches, wav: nanWav, stopped: true },
+				{ patches: nanPatches, wav: clean, stopped: true },
+				{ patches: goodPatches, wav: clean, stopped: false }
+			],
+			refVec,
+			sr
+		);
+		expect(nanRes.scores[0]).toBe(-Infinity);
+		expect(nanRes.scores[1]).toBe(-Infinity);
+		expect(nanRes.bestIndex).toBe(2);
+
+		// Incremental scoring matches batch scoreCandidates bit-for-bit.
+		const medDur = medianDuration([2, 2, 2], [true, false, true]);
+		const refUnit = normalizeRefVec(refVec);
+		const inc = [
+			scoreCandidate({ patches: badPatches, wav: noisy, stopped: true }, medDur, refUnit, sr),
+			scoreCandidate({ patches: goodPatches, wav: clean, stopped: false }, medDur, refUnit, sr),
+			scoreCandidate({ patches: goodPatches, wav: clean, stopped: true }, medDur, refUnit, sr)
+		];
+		expect(inc).toEqual(res.scores);
 	});
 });

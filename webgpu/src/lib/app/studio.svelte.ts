@@ -233,6 +233,7 @@ export class Studio {
 	private loadPromise: Promise<void> | null = null;
 	private playbackTimer: ReturnType<typeof setTimeout> | null = null;
 	private requestSeq = 0;
+	private playSeq = 0;
 	private nextId = 1;
 
 	constructor(opts: { mock?: boolean } = {}) {
@@ -378,10 +379,8 @@ export class Studio {
 		this.seedLocked = true;
 	}
 
-	private nextSeed(explicit?: number): number {
-		const s = explicit ?? (this.seedLocked ? this.seed : randomSeed());
-		this.seed = s;
-		return s;
+	private resolveSeed(explicit?: number): number {
+		return explicit ?? (this.seedLocked ? this.seed : randomSeed());
 	}
 
 	/** Stop generating and stop playback. */
@@ -459,10 +458,12 @@ export class Studio {
 		}
 		const wait = Math.max(0, this.player.streamEnd - this.player.currentTime);
 		const offset = policy.pushed;
+		const seq = this.playSeq;
 		this.clearPlaybackTimer();
 		this.playbackTimer = setTimeout(() => {
 			this.playbackTimer = null;
-			if (!this.busy && !this.playing && this.takes.some((t) => t.id === take.id)) {
+			const stillValid = take.id <= 0 || this.takes.some((t) => t.id === take.id);
+			if (seq === this.playSeq && !this.busy && !this.playing && stillValid) {
 				void this.play(take, lineIndex, offset);
 			}
 		}, wait * 1000);
@@ -517,7 +518,7 @@ export class Studio {
 		const tone = o.tone ?? this.tone;
 		const steps = o.steps ?? this.steps;
 		const bestOf = o.bestOf ?? this.bestOf;
-		const seed = this.nextSeed(o.seed);
+		const seed = this.resolveSeed(o.seed);
 		const policy = this.policy(steps, bestOf);
 		try {
 			const r = await this.run(
@@ -527,7 +528,7 @@ export class Studio {
 			);
 			if (!r || signal.aborted) return null;
 			const usedSeed = r.stats.seed ?? seed;
-			if (!this.seedLocked) this.seed = usedSeed;
+			if (!this.seedLocked || o.seed !== undefined) this.seed = usedSeed;
 			const audio = masterAudio(r.raw);
 			const take: LineTake = {
 				kind: 'line',
@@ -559,7 +560,7 @@ export class Studio {
 
 	/** Same line, settings and voice as `take`, with a new random seed. */
 	retake(take: LineTake): Promise<LineTake | null> {
-		return this.speak(take.text, { voice: take.voice, tone: take.tone, steps: take.steps, seed: randomSeed() });
+		return this.speak(take.text, { voice: take.voice, tone: take.tone, steps: take.steps, bestOf: take.bestOf, seed: randomSeed() });
 	}
 
 	/**
@@ -718,7 +719,6 @@ export class Studio {
 			return null;
 		}
 		const seed = o.seed ?? randomSeed();
-		if (!this.seedLocked) this.seed = seed;
 		const steps = o.steps ?? take.steps;
 		const bestOf = o.bestOf ?? this.bestOf;
 		const policy = this.policy(steps, bestOf);
@@ -730,11 +730,11 @@ export class Studio {
 			);
 			if (!r || signal.aborted) return null;
 			const usedSeed = r.stats.seed ?? seed;
-			if (!this.seedLocked) this.seed = usedSeed;
+			if (!this.seedLocked || o.seed !== undefined) this.seed = usedSeed;
 			const audio = masterAudio(r.raw);
 			const lines = take.lines.slice();
 			lines[index] = { line, seed: usedSeed, audio, peaks: envelope(audio, 100), duration: audio.length / SAMPLE_RATE, start: 0, stats: r.stats };
-			const updated = this.assemble({ ...take, lines });
+			const updated = this.assemble({ ...take, lines, bestOf });
 			this.takes = this.takes.map((t) => (t.id === take.id ? updated : t));
 			this.end();
 			this.finishPlayback(updated, policy, signal.aborted, index);
@@ -750,7 +750,9 @@ export class Studio {
 	/** Play a finished take (or one line of a conversation), optionally from `offset` seconds. */
 	async play(take: Take, lineIndex?: number, offset = 0): Promise<void> {
 		this.clearPlaybackTimer();
+		const seq = ++this.playSeq;
 		await this.player.resume();
+		if (seq !== this.playSeq) return;
 		const audio = lineIndex === undefined || take.kind === 'line' ? take.audio : take.lines[lineIndex].audio;
 		const duration = audio.length / SAMPLE_RATE;
 		const from = Math.max(0, Math.min(offset, duration));
@@ -769,6 +771,7 @@ export class Studio {
 	}
 
 	stopPlayback(): void {
+		this.playSeq++;
 		this.clearPlaybackTimer();
 		this.player.stop();
 		this.playing = null;

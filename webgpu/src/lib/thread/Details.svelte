@@ -181,10 +181,10 @@
 							<span class="sub">
 								<span class="tone" style="--tc: var(--t-{t.tone.id})"><ToneGlyph id={t.tone.id} size={11} />{toneName(t.tone)}</span>
 								<span class="mono">{clock(t.duration)}</span>
-								<span class="mono" title="first sound · speed">{firstSound(t.stats)} · <span class:warn={speedX(t.stats) < 1}>{speedX(t.stats).toFixed(1)}×</span></span>
+								<span class="mono" title="first sound · speed">{firstSound(t.stats)} · <span class:warn={speedX(t.stats) < 1 && (t.bestOf ?? 1) === 1}>{speedX(t.stats).toFixed(1)}×</span></span>
 							</span>
 							<span class="acts">
-								<button class="tb" onclick={() => (app.recreate(chat, t), onrecreate())} title="Restore text, voice, tone, quality and seed (locks the seed)"><Icon name="restore" size={13} />Recreate</button>
+								<button class="tb" onclick={() => (app.recreate(chat, t), onrecreate())} title="Restore text, voice, tone, quality and seed (locks seed, single take)"><Icon name="restore" size={13} />Recreate</button>
 								{#if s.ready || s.busy}<button class="tb" onclick={() => app.newTake(chat, b)} aria-label="Retake line {line + 1}" title="Retake (new seed)"><Icon name="retake" size={13} />Retake</button>{/if}
 								<button class="tb" onclick={() => app.downloadTake(t, 'wav')} aria-label="Download take as WAV">WAV</button>
 								<button class="tb" onclick={() => app.downloadTake(t, 'mp3')} aria-label="Download take as MP3">MP3</button>

@@ -34,37 +34,60 @@ const SOS_MID_48K: readonly SosSection[] = [
 	[1.0, -2.0, 1.0, 1.0, -1.9810974239501877, 0.9814944027499259]
 ];
 
-/** scipy.signal.sosfilt (direct form II transposed, float64 internal -> float32 output). */
-function sosfilt(sos: readonly SosSection[], x: Float32Array): Float32Array {
+/**
+ * scipy.signal.sosfilt for 3 cascaded biquad sections (direct form II transposed, float64
+ * internal state -> float32 output) fused in a single pass with no intermediate float64 array.
+ */
+function sosfilt3(sos: readonly SosSection[], x: Float32Array): Float32Array {
 	const n = x.length;
-	const cur = new Float64Array(n);
-	for (let i = 0; i < n; i++) cur[i] = x[i];
-	for (const [b0, b1, b2, , a1, a2] of sos) {
-		let z1 = 0;
-		let z2 = 0;
-		for (let i = 0; i < n; i++) {
-			const xn = cur[i];
-			const yn = b0 * xn + z1;
-			z1 = b1 * xn - a1 * yn + z2;
-			z2 = b2 * xn - a2 * yn;
-			cur[i] = yn;
-		}
-	}
 	const out = new Float32Array(n);
-	for (let i = 0; i < n; i++) out[i] = cur[i];
+	const [s0, s1, s2] = sos;
+	const [b00, b10, b20, , a10, a20] = s0;
+	const [b01, b11, b21, , a11, a21] = s1;
+	const [b02, b12, b22, , a12, a22] = s2;
+	let z10 = 0, z20 = 0;
+	let z11 = 0, z21 = 0;
+	let z12 = 0, z22 = 0;
+	for (let i = 0; i < n; i++) {
+		const x0 = x[i];
+		const y0 = b00 * x0 + z10;
+		z10 = b10 * x0 - a10 * y0 + z20;
+		z20 = b20 * x0 - a20 * y0;
+
+		const y1 = b01 * y0 + z11;
+		z11 = b11 * y0 - a11 * y1 + z21;
+		z21 = b21 * y0 - a21 * y1;
+
+		const y2 = b02 * y1 + z12;
+		z12 = b12 * y1 - a12 * y2 + z22;
+		z22 = b22 * y1 - a22 * y2;
+
+		out[i] = y2;
+	}
 	return out;
 }
 
-/** numpy.percentile (linear interpolation). Does not mutate `values`. */
+/** numpy.percentile (linear interpolation, NaN-propagating). Does not mutate `values`. */
 function percentile(values: ArrayLike<number>, q: number): number {
 	const n = values.length;
 	if (n === 0) return 0;
-	const sorted = Float64Array.from(values).sort();
+	const sorted = new Float64Array(n);
+	for (let i = 0; i < n; i++) {
+		const v = values[i];
+		if (Number.isNaN(v)) return NaN;
+		sorted[i] = v;
+	}
+	sorted.sort();
 	if (n === 1) return sorted[0];
 	const idx = (q / 100) * (n - 1);
 	const lo = Math.floor(idx);
 	const hi = Math.ceil(idx);
 	return lo === hi ? sorted[lo] : sorted[lo] + (sorted[hi] - sorted[lo]) * (idx - lo);
+}
+
+function allFinite(arr: ArrayLike<number>): boolean {
+	for (let i = 0; i < arr.length; i++) if (!Number.isFinite(arr[i])) return false;
+	return true;
 }
 
 const NFFT = 4096;
@@ -135,159 +158,181 @@ function fft4096(re: Float64Array, im: Float64Array, inverse: boolean): void {
 	}
 }
 
-/** Rank candidates identically to caramel._score_candidates (sr = 48000). */
-export function scoreCandidates(candidates: readonly Candidate[], refVec?: Float32Array, sr = 48000): ScoreResult {
-	if (candidates.length <= 1) return { bestIndex: 0, scores: candidates.map(() => 0) };
-	if (sr !== 48000) throw new Error(`scoreCandidates expects sr=48000, got ${sr}`);
+/** Unit-normalize a voice reference vector for speaker similarity scoring. */
+export function normalizeRefVec(refVec?: Float32Array): Float32Array | null {
+	if (!refVec || refVec.length === 0 || !allFinite(refVec)) return null;
+	let normSq = 0;
+	for (let i = 0; i < refVec.length; i++) normSq += refVec[i] * refVec[i];
+	const inv = 1 / (Math.sqrt(normSq) + 1e-8);
+	const out = new Float32Array(refVec.length);
+	for (let i = 0; i < refVec.length; i++) out[i] = refVec[i] * inv;
+	return out;
+}
 
-	let refUnit: Float32Array | null = null;
-	if (refVec && refVec.length > 0) {
-		let normSq = 0;
-		for (let i = 0; i < refVec.length; i++) normSq += refVec[i] * refVec[i];
-		const inv = 1 / (Math.sqrt(normSq) + 1e-8);
-		refUnit = new Float32Array(refVec.length);
-		for (let i = 0; i < refVec.length; i++) refUnit[i] = refVec[i] * inv;
-	}
+/** Median duration (seconds) across cleanly stopped candidates, or all candidates if none stopped. */
+export function medianDuration(durations: readonly number[], stopped: readonly boolean[]): number {
+	const clean: number[] = [];
+	for (let i = 0; i < durations.length; i++) if (stopped[i]) clean.push(durations[i]);
+	return percentile(clean.length ? clean : durations, 50);
+}
 
+/** Score a single candidate against a precomputed batch median duration and unit refVec. */
+export function scoreCandidate(
+	cand: Candidate,
+	medDur: number,
+	refUnit: Float32Array | null,
+	sr = 48000,
+	scratch?: { re: Float64Array; im: Float64Array }
+): number {
+	if (sr !== 48000) throw new Error(`scoreCandidate expects sr=48000, got ${sr}`);
+	const { patches, wav, stopped } = cand;
 	const win = Math.trunc(0.03 * sr);
 	const hop = Math.trunc(0.01 * sr);
 	const lagLo = Math.trunc(sr / 400);
 	const lagHi = Math.trunc(sr / 65);
 	const fryLag = Math.trunc(sr / 79);
 
-	const cleanDurs = candidates.filter((c) => c.stopped).map((c) => c.wav.length / sr);
-	const allDurs = candidates.map((c) => c.wav.length / sr);
-	const medDur = percentile(cleanDurs.length ? cleanDurs : allDurs, 50);
+	if (wav.length < win * 4 || !allFinite(wav) || !allFinite(patches)) return -Infinity;
 
-	const re = new Float64Array(NFFT);
-	const im = new Float64Array(NFFT);
+	const dur = wav.length / sr;
+	const re = scratch?.re ?? new Float64Array(NFFT);
+	const im = scratch?.im ?? new Float64Array(NFFT);
+
+	// 1. Single-voice harmonic clarity (HNR) & creaky vocal fry penalty
+	const band = sosfilt3(SOS_VOICE_48K, wav);
+	const nF = Math.floor((band.length - win) / hop) + 1;
+	const frms = new Float32Array(nF);
+	for (let f = 0; f < nF; f++) {
+		const off = f * hop;
+		let sq = 0;
+		for (let i = 0; i < win; i++) {
+			const v = band[off + i];
+			sq += v * v;
+		}
+		frms[f] = Math.sqrt(sq / win);
+	}
+	const p90 = percentile(frms, 90) + 1e-8;
+	const thresh = Math.max(0.012, 0.25 * p90);
+	const voicedIdx: number[] = [];
+	for (let f = 0; f < nF; f++) if (frms[f] > thresh) voicedIdx.push(f);
+
+	let hnr = 0;
+	let fryFrac = 1;
+	if (voicedIdx.length >= 4) {
+		const peaks = new Float64Array(voicedIdx.length);
+		let fryCount = 0;
+		for (let k = 0; k < voicedIdx.length; k++) {
+			const off = voicedIdx[k] * hop;
+			let mean = 0;
+			for (let i = 0; i < win; i++) mean += band[off + i];
+			mean /= win;
+			re.fill(0);
+			im.fill(0);
+			for (let i = 0; i < win; i++) re[i] = band[off + i] - mean;
+			fft4096(re, im, false);
+			for (let i = 0; i < NFFT; i++) {
+				re[i] = re[i] * re[i] + im[i] * im[i];
+				im[i] = 0;
+			}
+			fft4096(re, im, true);
+			const e0 = re[0] + 1e-8;
+			let maxVal = -Infinity;
+			let maxLag = lagLo;
+			for (let lag = lagLo; lag < lagHi; lag++) {
+				const r = re[lag] / e0;
+				if (r > maxVal) {
+					maxVal = r;
+					maxLag = lag;
+				}
+			}
+			peaks[k] = maxVal;
+			if (maxLag > fryLag) fryCount++;
+		}
+		hnr = percentile(peaks, 50);
+		fryFrac = fryCount / voicedIdx.length;
+	}
+
+	// 2. Pause-gap crosstalk / background murmur penalty
+	const mid = sosfilt3(SOS_MID_48K, wav);
+	const mrms = new Float32Array(nF);
+	for (let f = 0; f < nF; f++) {
+		const off = f * hop;
+		let sq = 0;
+		for (let i = 0; i < win; i++) {
+			const v = mid[off + i];
+			sq += v * v;
+		}
+		mrms[f] = Math.sqrt(sq / win);
+	}
+	const inner = mrms.length > 40 ? mrms.subarray(15, mrms.length - 15) : mrms;
+	const mp90 = percentile(inner, 90) + 1e-8;
+	const q35 = percentile(inner, 35);
+	const quiet: number[] = [];
+	for (let i = 0; i < inner.length; i++) if (inner[i] <= q35) quiet.push(inner[i]);
+	const bleed = quiet.length ? percentile(quiet, 75) / mp90 : 0;
+	const bleedPen = Math.max(0, bleed - 0.03);
+
+	// 3. Speaker timbre fidelity in latent patch space
+	let sim = 0;
+	if (refUnit && patches.length >= refUnit.length) {
+		const dim = refUnit.length;
+		const nFrames = Math.floor(patches.length / dim);
+		const norms = new Float32Array(nFrames);
+		for (let t = 0; t < nFrames; t++) {
+			let sq = 0;
+			const off = t * dim;
+			for (let d = 0; d < dim; d++) sq += patches[off + d] * patches[off + d];
+			norms[t] = Math.sqrt(sq);
+		}
+		const normCut = nFrames > 4 ? percentile(norms, 25) : -1;
+		const candVec = new Float64Array(dim);
+		let count = 0;
+		for (let t = 0; t < nFrames; t++) {
+			if (norms[t] >= normCut) {
+				const off = t * dim;
+				for (let d = 0; d < dim; d++) candVec[d] += patches[off + d];
+				count++;
+			}
+		}
+		if (count > 0) {
+			let dot = 0;
+			let candSq = 0;
+			for (let d = 0; d < dim; d++) {
+				const v = candVec[d] / count;
+				dot += v * refUnit[d];
+				candSq += v * v;
+			}
+			sim = dot / (Math.sqrt(candSq) + 1e-8);
+		}
+	}
+
+	// 4. Batch duration consensus & clean stop
+	const durDev = Math.abs(dur - medDur) / Math.max(medDur, 1.0);
+	const stopPen = stopped ? 0.0 : 3.5;
+
+	const score = 2.6 * hnr - 2.2 * fryFrac - 3.5 * bleedPen + 1.6 * sim - 2.2 * durDev - stopPen;
+	return Number.isFinite(score) ? score : -Infinity;
+}
+
+/** Rank candidates identically to caramel._score_candidates (sr = 48000). */
+export function scoreCandidates(candidates: readonly Candidate[], refVec?: Float32Array, sr = 48000): ScoreResult {
+	if (candidates.length <= 1) return { bestIndex: 0, scores: candidates.map(() => 0) };
+	if (sr !== 48000) throw new Error(`scoreCandidates expects sr=48000, got ${sr}`);
+
+	const refUnit = normalizeRefVec(refVec);
+	const medDur = medianDuration(
+		candidates.map((c) => c.wav.length / sr),
+		candidates.map((c) => c.stopped)
+	);
+	const scratch = { re: new Float64Array(NFFT), im: new Float64Array(NFFT) };
 	const scores: number[] = [];
 	let bestIndex = 0;
 	let bestScore = -1e9;
 
 	for (let idx = 0; idx < candidates.length; idx++) {
-		const { patches, wav, stopped } = candidates[idx];
-		const dur = wav.length / sr;
-		if (wav.length < win * 4) {
-			scores.push(-Infinity);
-			continue;
-		}
-
-		// 1. Single-voice harmonic clarity (HNR) & creaky vocal fry penalty
-		const band = sosfilt(SOS_VOICE_48K, wav);
-		const nF = Math.floor((band.length - win) / hop) + 1;
-		const frms = new Float32Array(nF);
-		for (let f = 0; f < nF; f++) {
-			const off = f * hop;
-			let sq = 0;
-			for (let i = 0; i < win; i++) {
-				const v = band[off + i];
-				sq += v * v;
-			}
-			frms[f] = Math.sqrt(sq / win);
-		}
-		const p90 = percentile(frms, 90) + 1e-8;
-		const thresh = Math.max(0.012, 0.25 * p90);
-		const voicedIdx: number[] = [];
-		for (let f = 0; f < nF; f++) if (frms[f] > thresh) voicedIdx.push(f);
-
-		let hnr = 0;
-		let fryFrac = 1;
-		if (voicedIdx.length >= 4) {
-			const peaks = new Float64Array(voicedIdx.length);
-			let fryCount = 0;
-			for (let k = 0; k < voicedIdx.length; k++) {
-				const off = voicedIdx[k] * hop;
-				let mean = 0;
-				for (let i = 0; i < win; i++) mean += band[off + i];
-				mean /= win;
-				re.fill(0);
-				im.fill(0);
-				for (let i = 0; i < win; i++) re[i] = band[off + i] - mean;
-				fft4096(re, im, false);
-				for (let i = 0; i < NFFT; i++) {
-					re[i] = re[i] * re[i] + im[i] * im[i];
-					im[i] = 0;
-				}
-				fft4096(re, im, true);
-				const e0 = re[0] + 1e-8;
-				let maxVal = -Infinity;
-				let maxLag = lagLo;
-				for (let lag = lagLo; lag < lagHi; lag++) {
-					const r = re[lag] / e0;
-					if (r > maxVal) {
-						maxVal = r;
-						maxLag = lag;
-					}
-				}
-				peaks[k] = maxVal;
-				if (maxLag > fryLag) fryCount++;
-			}
-			hnr = percentile(peaks, 50);
-			fryFrac = fryCount / voicedIdx.length;
-		}
-
-		// 2. Pause-gap crosstalk / background murmur penalty
-		const mid = sosfilt(SOS_MID_48K, wav);
-		const mrms = new Float32Array(nF);
-		for (let f = 0; f < nF; f++) {
-			const off = f * hop;
-			let sq = 0;
-			for (let i = 0; i < win; i++) {
-				const v = mid[off + i];
-				sq += v * v;
-			}
-			mrms[f] = Math.sqrt(sq / win);
-		}
-		const inner = mrms.length > 40 ? mrms.subarray(15, mrms.length - 15) : mrms;
-		const mp90 = percentile(inner, 90) + 1e-8;
-		const q35 = percentile(inner, 35);
-		const quiet: number[] = [];
-		for (let i = 0; i < inner.length; i++) if (inner[i] <= q35) quiet.push(inner[i]);
-		const bleed = quiet.length ? percentile(quiet, 75) / mp90 : 0;
-		const bleedPen = Math.max(0, bleed - 0.03);
-
-		// 3. Speaker timbre fidelity in latent patch space
-		let sim = 0;
-		if (refUnit && patches.length >= refUnit.length) {
-			const dim = refUnit.length;
-			const nFrames = Math.floor(patches.length / dim);
-			const norms = new Float32Array(nFrames);
-			for (let t = 0; t < nFrames; t++) {
-				let sq = 0;
-				const off = t * dim;
-				for (let d = 0; d < dim; d++) sq += patches[off + d] * patches[off + d];
-				norms[t] = Math.sqrt(sq);
-			}
-			const normCut = nFrames > 4 ? percentile(norms, 25) : -1;
-			const cand = new Float64Array(dim);
-			let count = 0;
-			for (let t = 0; t < nFrames; t++) {
-				if (norms[t] >= normCut) {
-					const off = t * dim;
-					for (let d = 0; d < dim; d++) cand[d] += patches[off + d];
-					count++;
-				}
-			}
-			if (count > 0) {
-				let dot = 0;
-				let candSq = 0;
-				for (let d = 0; d < dim; d++) {
-					const v = cand[d] / count;
-					dot += v * refUnit[d];
-					candSq += v * v;
-				}
-				sim = dot / (Math.sqrt(candSq) + 1e-8);
-			}
-		}
-
-		// 4. Batch duration consensus & clean stop
-		const durDev = Math.abs(dur - medDur) / Math.max(medDur, 1.0);
-		const stopPen = stopped ? 0.0 : 3.5;
-
-		const score = 2.6 * hnr - 2.2 * fryFrac - 3.5 * bleedPen + 1.6 * sim - 2.2 * durDev - stopPen;
+		const score = scoreCandidate(candidates[idx], medDur, refUnit, sr, scratch);
 		scores.push(score);
-		if (score > bestScore) {
+		if (Number.isFinite(score) && score > bestScore) {
 			bestScore = score;
 			bestIndex = idx;
 		}

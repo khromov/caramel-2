@@ -236,15 +236,17 @@ export class VocoderStream {
 	}
 
 	/** Decode latents [frames, 64] already on the CPU (tests, one-shot decode). */
-	async decode(latents: Float32Array): Promise<Float32Array> {
+	async decode(latents: Float32Array, signal?: AbortSignal): Promise<Float32Array> {
 		const g = this.voc.gpu;
 		const C = this.voc.latDim;
 		const frames = latents.length / C;
 		const out = new Float32Array(frames * this.voc.hop);
 		for (let f0 = 0; f0 < frames; f0 += this.maxFrames) {
+			if (signal?.aborted) return new Float32Array(0);
 			const n = Math.min(this.maxFrames, frames - f0);
 			g.write(this.lat, 0, latents.subarray(f0 * C, (f0 + n) * C));
 			await this.program(n).run(g);
+			if (signal?.aborted) return new Float32Array(0);
 			out.set(await g.readF32(this.audio, n * this.voc.hop), f0 * this.voc.hop);
 		}
 		return out;

@@ -134,14 +134,18 @@ export class Gpu {
 			size: Math.ceil(bytes / 4) * 4,
 			usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
 		});
-		const enc = this.device.createCommandEncoder();
-		enc.copyBufferToBuffer(buf, offset, staging, 0, staging.size);
-		this.device.queue.submit([enc.finish()]);
-		await staging.mapAsync(GPUMapMode.READ);
-		const out = staging.getMappedRange().slice(0, bytes);
-		staging.unmap();
-		staging.destroy();
-		return out;
+		let mapped = false;
+		try {
+			const enc = this.device.createCommandEncoder();
+			enc.copyBufferToBuffer(buf, offset, staging, 0, staging.size);
+			this.device.queue.submit([enc.finish()]);
+			await staging.mapAsync(GPUMapMode.READ);
+			mapped = true;
+			return staging.getMappedRange().slice(0, bytes);
+		} finally {
+			if (mapped) staging.unmap();
+			staging.destroy();
+		}
 	}
 
 	async readF32(buf: GPUBuffer, n: number, offset = 0): Promise<Float32Array> {

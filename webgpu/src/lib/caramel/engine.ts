@@ -4,7 +4,7 @@ import { bf16ToF32, type ScheduleName } from './math';
 import { AcousticModel, Generator, type CaramelConfig, type LoadProgress, type WeightFormat } from './model';
 import { Ops } from './ops';
 import { openSafetensors, type ByteSource } from './safetensors';
-import { scoreCandidates, type Candidate } from './score';
+import { medianDuration, normalizeRefVec, scoreCandidate } from './score';
 import { promptIds, type Style } from './text';
 import { Vocoder, type VocoderStream } from './vocoder';
 
@@ -132,6 +132,8 @@ export class CaramelEngine {
 	}
 
 	private static MAX_GENS = 2;
+	/** Cap cached generator KV slots (cacheLen * batchSize) to avoid VRAM spikes on long batched prompts. */
+	private static MAX_GEN_SLOTS = 4096;
 
 	generator(cacheLen: number, steps: number, schedule: ScheduleName = 'cosine125_180', batchSize = 1): Generator {
 		const key = `${cacheLen}:${steps}:${schedule}:${batchSize}`;
@@ -142,7 +144,13 @@ export class CaramelEngine {
 			this.gens.set(key, g);
 			return g;
 		}
-		while (this.gens.size >= CaramelEngine.MAX_GENS) {
+		const newSlots = cacheLen * batchSize;
+		const usedSlots = () => {
+			let s = 0;
+			for (const gen of this.gens.values()) s += gen.cacheLen * gen.batchSize;
+			return s;
+		};
+		while (this.gens.size > 0 && (this.gens.size >= CaramelEngine.MAX_GENS || usedSlots() + newSlots > CaramelEngine.MAX_GEN_SLOTS)) {
 			const oldestKey = this.gens.keys().next().value!;
 			this.gens.get(oldestKey)!.destroy();
 			this.gens.delete(oldestKey);
@@ -252,46 +260,69 @@ export class CaramelEngine {
 			return { cmd: enc.finish(), stopRead };
 		};
 		let next: { cmd: GPUCommandBuffer; stopRead: GPUBuffer } | null = encodePatch(0);
-		for (let i = 0; i < cap; i++) {
-			if (req.signal?.aborted) break;
-			this.ops.setPos(prefixLen + i, i);
-			const { cmd, stopRead } = next!;
-			next = null;
-			dev.queue.submit([cmd]);
-			if (i + 1 < cap) next = encodePatch(i + 1);
-			await stopRead.mapAsync(GPUMapMode.READ);
-			const stop = new Uint32Array(stopRead.getMappedRange())[0];
-			stopRead.unmap();
-			stopRead.destroy();
-			n = i + 1;
-			const last = i === cap - 1;
-			const done = (i > 2 && stop === 1) || last || !!req.signal?.aborted;
-			if (done) stopped = i > 2 && stop === 1;
-			// Vocode pairs of patches (320 ms), plus a final odd patch.
-			if (i % 2 === 1 || done) {
-				const frames = i % 2 === 1 ? 8 : 4;
-				const first = i % 2 === 1 ? i - 1 : i;
-				this.vstream.setSourcePatch(first);
-				const venc = dev.createCommandEncoder();
-				const vpass = venc.beginComputePass();
-				(frames === 8 ? vprog2 : vprog1).encode(vpass);
-				vpass.end();
-				const audioRead = dev.createBuffer({
-					size: frames * hop * 4,
-					usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
-				});
-				venc.copyBufferToBuffer(this.vstream.audio, 0, audioRead, 0, frames * hop * 4);
-				dev.queue.submit([venc.finish()]);
-				await audioRead.mapAsync(GPUMapMode.READ);
-				const samples = new Float32Array(audioRead.getMappedRange().slice(0));
-				audioRead.unmap();
-				audioRead.destroy();
-				if (!firstAudio) firstAudio = performance.now();
-				yield { type: 'audio', samples };
+		let curStopRead: GPUBuffer | null = null;
+		let curAudioRead: GPUBuffer | null = null;
+		try {
+			for (let i = 0; i < cap; i++) {
+				if (req.signal?.aborted) break;
+				this.ops.setPos(prefixLen + i, i);
+				const { cmd, stopRead } = next!;
+				next = null;
+				curStopRead = stopRead;
+				dev.queue.submit([cmd]);
+				if (i + 1 < cap) next = encodePatch(i + 1);
+				let stop: number;
+				let mapped = false;
+				try {
+					await stopRead.mapAsync(GPUMapMode.READ);
+					mapped = true;
+					stop = new Uint32Array(stopRead.getMappedRange())[0];
+				} finally {
+					if (mapped) stopRead.unmap();
+					stopRead.destroy();
+					curStopRead = null;
+				}
+				n = i + 1;
+				const last = i === cap - 1;
+				const done = (i > 2 && stop === 1) || last || !!req.signal?.aborted;
+				if (done) stopped = i > 2 && stop === 1;
+				// Vocode pairs of patches (320 ms), plus a final odd patch.
+				if (i % 2 === 1 || done) {
+					const frames = i % 2 === 1 ? 8 : 4;
+					const first = i % 2 === 1 ? i - 1 : i;
+					this.vstream.setSourcePatch(first);
+					const venc = dev.createCommandEncoder();
+					const vpass = venc.beginComputePass();
+					(frames === 8 ? vprog2 : vprog1).encode(vpass);
+					vpass.end();
+					const audioRead = dev.createBuffer({
+						size: frames * hop * 4,
+						usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
+					});
+					curAudioRead = audioRead;
+					venc.copyBufferToBuffer(this.vstream.audio, 0, audioRead, 0, frames * hop * 4);
+					dev.queue.submit([venc.finish()]);
+					let samples: Float32Array;
+					let aMapped = false;
+					try {
+						await audioRead.mapAsync(GPUMapMode.READ);
+						aMapped = true;
+						samples = new Float32Array(audioRead.getMappedRange().slice(0));
+					} finally {
+						if (aMapped) audioRead.unmap();
+						audioRead.destroy();
+						curAudioRead = null;
+					}
+					if (!firstAudio) firstAudio = performance.now();
+					yield { type: 'audio', samples };
+				}
+				if (done) break;
 			}
-			if (done) break;
+		} finally {
+			curStopRead?.destroy();
+			curAudioRead?.destroy();
+			next?.stopRead.destroy();
 		}
-		next?.stopRead.destroy();
 		const t1 = performance.now();
 		yield {
 			type: 'done',
@@ -379,53 +410,78 @@ export class CaramelEngine {
 			return { cmd: enc.finish(), stopRead };
 		};
 		let next: { cmd: GPUCommandBuffer; stopRead: GPUBuffer } | null = encodePatch(0);
-		for (let i = 0; i < cap; i++) {
-			if (req.signal?.aborted) break;
-			this.ops.setPos(prefixLen + i, i);
-			const { cmd, stopRead } = next!;
-			next = null;
-			dev.queue.submit([cmd]);
-			if (i + 1 < cap) next = encodePatch(i + 1);
-			await stopRead.mapAsync(GPUMapMode.READ);
-			const stops = new Uint32Array(stopRead.getMappedRange().slice(0));
-			stopRead.unmap();
-			stopRead.destroy();
-			n = i + 1;
+		let curStopRead: GPUBuffer | null = null;
+		try {
+			for (let i = 0; i < cap; i++) {
+				if (req.signal?.aborted) break;
+				this.ops.setPos(prefixLen + i, i);
+				const { cmd, stopRead } = next!;
+				next = null;
+				curStopRead = stopRead;
+				dev.queue.submit([cmd]);
+				if (i + 1 < cap) next = encodePatch(i + 1);
+				let stops: Uint32Array;
+				let mapped = false;
+				try {
+					await stopRead.mapAsync(GPUMapMode.READ);
+					mapped = true;
+					stops = new Uint32Array(stopRead.getMappedRange().slice(0));
+				} finally {
+					if (mapped) stopRead.unmap();
+					stopRead.destroy();
+					curStopRead = null;
+				}
+				n = i + 1;
 
-			for (let k = 0; k < B; k++) {
-				if (!done[k]) {
-					lengths[k] = n;
-					if (i > 2 && stops[k] === 1) {
-						done[k] = true;
-						finishLens.push(n);
+				for (let k = 0; k < B; k++) {
+					if (!done[k]) {
+						lengths[k] = n;
+						if (i > 2 && stops[k] === 1) {
+							done[k] = true;
+							finishLens.push(n);
+						}
 					}
 				}
-			}
-			yield {
-				type: 'progress',
-				seconds: (n * this.model.cfg.patch_size * hop) / SAMPLE_RATE,
-				finished: finishLens.length,
-				total: B
-			};
+				yield {
+					type: 'progress',
+					seconds: (n * this.model.cfg.patch_size * hop) / SAMPLE_RATE,
+					finished: finishLens.length,
+					total: B
+				};
 
-			if (done.every(Boolean)) break;
-			if (finishLens.length >= Math.floor((B + 1) / 2)) {
-				const sorted = [...finishLens].sort((a, b) => a - b);
-				const mid = sorted.length >> 1;
-				const med = sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
-				runawayCap = Math.min(cap, Math.floor(med * 1.35) + 4);
+				if (done.every(Boolean)) break;
+				if (finishLens.length >= Math.floor((B + 1) / 2)) {
+					const sorted = [...finishLens].sort((a, b) => a - b);
+					const mid = sorted.length >> 1;
+					const med = sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+					runawayCap = Math.min(cap, Math.floor(med * 1.35) + 4);
+				}
+				if (n >= runawayCap) break;
 			}
-			if (n >= runawayCap) break;
+		} finally {
+			curStopRead?.destroy();
+			next?.stopRead.destroy();
 		}
-		next?.stopRead.destroy();
 		if (req.signal?.aborted || n === 0) {
 			yield emptyDone(tPrefill - t0);
 			return;
 		}
 
-		// Read back generated patches, vocode each candidate, and rank with scoreCandidates.
+		// Read back generated patches, then vocode and score one candidate at a time so only the
+		// winning WAV is retained in JS memory (avoids holding B full-length WAVs at once).
 		const allPatches = await this.gpu.readF32(gen.patches, n * B * PF);
-		const candidates: Candidate[] = [];
+		const patchSec = (this.model.cfg.patch_size * hop) / SAMPLE_RATE;
+		const medDur = medianDuration(
+			lengths.map((len) => len * patchSec),
+			done
+		);
+		const refUnit = normalizeRefVec(this.model.voice(voice).vec);
+		const fftScratch = { re: new Float64Array(4096), im: new Float64Array(4096) };
+
+		let bestIndex = 0;
+		let bestScore = -1e9;
+		let bestWav: Float32Array | null = null;
+		let bestStopped = false;
 		for (let k = 0; k < B; k++) {
 			if (req.signal?.aborted) {
 				yield emptyDone(tPrefill - t0);
@@ -437,26 +493,34 @@ export class CaramelEngine {
 				patches.set(allPatches.subarray((p * B + k) * PF, (p * B + k + 1) * PF), p * PF);
 			}
 			this.vstream.reset();
-			const wav = await this.vstream.decode(patches);
-			candidates.push({ patches, wav, stopped: done[k] });
+			const wav = await this.vstream.decode(patches, req.signal);
+			if (req.signal?.aborted) {
+				yield emptyDone(tPrefill - t0);
+				return;
+			}
+			const score = scoreCandidate({ patches, wav, stopped: done[k] }, medDur, refUnit, SAMPLE_RATE, fftScratch);
+			if (bestWav === null || (Number.isFinite(score) && score > bestScore)) {
+				bestScore = Number.isFinite(score) ? score : bestScore;
+				bestIndex = k;
+				bestWav = wav;
+				bestStopped = done[k];
+			}
 		}
-		if (req.signal?.aborted) {
+		if (req.signal?.aborted || !bestWav) {
 			yield emptyDone(tPrefill - t0);
 			return;
 		}
-		const { bestIndex } = scoreCandidates(candidates, this.model.voice(voice).vec, SAMPLE_RATE);
-		const winner = candidates[bestIndex];
 		const winPatches = lengths[bestIndex];
 		const firstAudio = performance.now();
-		yield { type: 'audio', samples: winner.wav };
+		yield { type: 'audio', samples: bestWav };
 		const t1 = performance.now();
 		yield {
 			type: 'done',
 			stats: {
 				patches: winPatches,
 				cap,
-				stopped: winner.stopped,
-				seconds: winner.wav.length / SAMPLE_RATE,
+				stopped: bestStopped,
+				seconds: bestWav.length / SAMPLE_RATE,
 				firstAudioMs: firstAudio - t0,
 				totalMs: t1 - t0,
 				prefillMs: tPrefill - t0,

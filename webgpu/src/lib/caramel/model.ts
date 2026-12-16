@@ -470,32 +470,37 @@ export class Generator {
 		this.cacheLen = cacheLen;
 		this.steps = steps;
 		this.batchSize = B;
-		this.maxPatches = cacheLen;
+		this.maxPatches = Math.min(4096, cacheLen);
 		this.arena = new UniformArena(g);
 		const track = (buf: GPUBuffer) => {
 			this.ownedBufs.push(buf);
 			return buf;
 		};
-		const kvElems = B * b.num_kv_heads * cacheLen * 128;
-		const mk = (n: number, label: string) =>
-			Array.from({ length: n }, (_, i) => ({
-				k: track(g.f32(kvElems, `${label}k${i}`)),
-				v: track(g.f32(kvElems, `${label}v${i}`))
-			}));
-		this.baseCaches = mk(b.num_layers, 'base');
-		this.resCaches = mk(b.residual_layers, 'res');
-		const H = b.hidden_size;
-		const P = c.patch_size * c.feat_dim;
-		this.lmH = track(g.f32(B * H, 'lm_h'));
-		this.resH = track(g.f32(B * H, 'res_h'));
-		this.x = track(g.f32(B * P, 'x'));
-		this.prefixCond = track(g.f32(B * P, 'prefix_cond'));
-		this.patches = track(g.f32(this.maxPatches * B * P, 'patches'));
-		this.noise = track(g.f32(this.maxPatches * B * P, 'noise'));
-		this.stopFlags = track(g.f32(this.maxPatches * B, 'stop'));
-		this.tEmbs = track(g.f32(steps * c.flow.hidden_size, 't_embs'));
-		this.schedule = guidanceSchedule(steps, scheduleName);
-		[this.flowProgram, this.arProgram] = m.ops.withArena(this.arena, () => this.recordPatch(track));
+		try {
+			const kvElems = B * b.num_kv_heads * cacheLen * 128;
+			const mk = (n: number, label: string) =>
+				Array.from({ length: n }, (_, i) => ({
+					k: track(g.f32(kvElems, `${label}k${i}`)),
+					v: track(g.f32(kvElems, `${label}v${i}`))
+				}));
+			this.baseCaches = mk(b.num_layers, 'base');
+			this.resCaches = mk(b.residual_layers, 'res');
+			const H = b.hidden_size;
+			const P = c.patch_size * c.feat_dim;
+			this.lmH = track(g.f32(B * H, 'lm_h'));
+			this.resH = track(g.f32(B * H, 'res_h'));
+			this.x = track(g.f32(B * P, 'x'));
+			this.prefixCond = track(g.f32(B * P, 'prefix_cond'));
+			this.patches = track(g.f32(this.maxPatches * B * P, 'patches'));
+			this.noise = track(g.f32(this.maxPatches * B * P, 'noise'));
+			this.stopFlags = track(g.f32(this.maxPatches * B, 'stop'));
+			this.tEmbs = track(g.f32(steps * c.flow.hidden_size, 't_embs'));
+			this.schedule = guidanceSchedule(steps, scheduleName);
+			[this.flowProgram, this.arProgram] = m.ops.withArena(this.arena, () => this.recordPatch(track));
+		} catch (e) {
+			this.destroy();
+			throw e;
+		}
 	}
 
 	destroy(): void {
@@ -669,69 +674,78 @@ export class Generator {
 		const emb = await m.embed(textIds);
 		const encOut = g.f32(L * 2 * H, 'enc_out'); // [L, 2H]: enc_out | zeros (fusion input)
 		const resOut = g.f32(L * H, 'res_out');
-		// Chunk long prompts so attention scores stay well below maxStorageBufferBindingSize.
-		const maxStorage = g.device.limits.maxStorageBufferBindingSize;
-		const maxChunk = Math.max(1, Math.min(256, Math.floor((maxStorage * 0.75) / (m.base.heads * (ref + L) * 4))));
-		const resRope = b.residual_no_rope ? null : m.lmRope;
+		try {
+			// Chunk long prompts so attention scores stay well below maxStorageBufferBindingSize.
+			const maxStorage = g.device.limits.maxStorageBufferBindingSize;
+			const maxChunk = Math.max(1, Math.min(256, Math.floor((maxStorage * 0.75) / (m.base.heads * (ref + L) * 4))));
+			const resRope = b.residual_no_rope ? null : m.lmRope;
 
-		for (let off = 0; off < L; off += maxChunk) {
-			const c = Math.min(maxChunk, L - off);
-			const pos = ref + off;
-			const S = pos + c;
-			const px = g.upload(emb.subarray(off * H, (off + c) * H), 'prefill_x');
-			const resIn = g.f32(c * H, 'res_in');
-			const sc = m.scratch(m.base, c, m.base.heads * c * S);
-			const arena = new UniformArena(g);
-			const prog = new Program();
-			const encChunk = rows(view(encOut, 2 * H), off);
-			const resChunk = rows(view(resOut, H), off);
-			ops.withArena(arena, () => {
-				m.recordStack(prog, m.base, view(px, H), encChunk, sc, {
-					B: 1, L: c, rope: m.lmRope, ropePos: pos, causal: true, past: pos,
-					kv: { caches: this.baseCaches, len: this.cacheLen, pos, S }
+			for (let off = 0; off < L; off += maxChunk) {
+				const c = Math.min(maxChunk, L - off);
+				const pos = ref + off;
+				const S = pos + c;
+				const px = g.upload(emb.subarray(off * H, (off + c) * H), 'prefill_x');
+				const resIn = g.f32(c * H, 'res_in');
+				const sc = m.scratch(m.base, c, m.base.heads * c * S);
+				const arena = new UniformArena(g);
+				const prog = new Program();
+				const encChunk = rows(view(encOut, 2 * H), off);
+				const resChunk = rows(view(resOut, H), off);
+				ops.withArena(arena, () => {
+					m.recordStack(prog, m.base, view(px, H), encChunk, sc, {
+						B: 1, L: c, rope: m.lmRope, ropePos: pos, causal: true, past: pos,
+						kv: { caches: this.baseCaches, len: this.cacheLen, pos, S }
+					});
+					ops.linear(prog, encChunk, m.fusion, view(resIn, H), c, { label: 'fusion' });
+					m.recordStack(prog, m.residual, view(resIn, H), resChunk, sc, {
+						B: 1, L: c, rope: resRope, ropePos: resRope ? pos : 0, causal: true, past: pos,
+						kv: { caches: this.resCaches, len: this.cacheLen, pos, S }
+					});
+					if (off + c === L) {
+						ops.copy(prog, { buf: encOut, stride: 0, off: (L - 1) * 2 * H }, view(this.lmH, H), this.batchSize, H);
+						ops.copy(prog, { buf: resOut, stride: 0, off: (L - 1) * H }, view(this.resH, H), this.batchSize, H);
+					}
 				});
-				ops.linear(prog, encChunk, m.fusion, view(resIn, H), c, { label: 'fusion' });
-				m.recordStack(prog, m.residual, view(resIn, H), resChunk, sc, {
-					B: 1, L: c, rope: resRope, ropePos: resRope ? pos : 0, causal: true, past: pos,
-					kv: { caches: this.resCaches, len: this.cacheLen, pos, S }
-				});
-				if (off + c === L) {
-					ops.copy(prog, { buf: encOut, stride: 0, off: (L - 1) * 2 * H }, view(this.lmH, H), this.batchSize, H);
-					ops.copy(prog, { buf: resOut, stride: 0, off: (L - 1) * H }, view(this.resH, H), this.batchSize, H);
+				try {
+					await prog.run(g);
+				} finally {
+					for (const buf of Object.values(sc)) g.release(buf);
+					g.release(px);
+					g.release(resIn);
+					arena.destroy();
 				}
-			});
-			try {
-				await prog.run(g);
-			} finally {
-				for (const buf of Object.values(sc)) g.release(buf);
-				g.release(px);
-				g.release(resIn);
-				arena.destroy();
 			}
-		}
-		if (this.batchSize > 1) {
-			// Replicate batch slot 0's prefix KV into slots 1..batchSize-1 via a staging slice
-			// (WebGPU forbids copyBufferToBuffer with identical source and destination buffers).
-			const sliceBytes = kvh * this.cacheLen * 128 * 4;
-			const tmp = g.buffer(sliceBytes, 'kv_bcast');
-			const enc = g.device.createCommandEncoder();
-			for (const caches of [this.baseCaches, this.resCaches]) {
-				for (const cch of caches) {
-					for (const buf of [cch.k, cch.v]) {
-						enc.copyBufferToBuffer(buf, 0, tmp, 0, sliceBytes);
-						for (let bi = 1; bi < this.batchSize; bi++) {
-							enc.copyBufferToBuffer(tmp, 0, buf, bi * sliceBytes, sliceBytes);
+			if (this.batchSize > 1) {
+				// Replicate batch slot 0's prefix KV into slots 1..batchSize-1 via a staging slice
+				// (WebGPU forbids copyBufferToBuffer with identical source and destination buffers).
+				const sliceBytes = kvh * this.cacheLen * 128 * 4;
+				const tmp = g.buffer(sliceBytes, 'kv_bcast');
+				try {
+					const enc = g.device.createCommandEncoder();
+					for (const caches of [this.baseCaches, this.resCaches]) {
+						for (const cch of caches) {
+							for (const buf of [cch.k, cch.v]) {
+								enc.copyBufferToBuffer(buf, 0, tmp, 0, sliceBytes);
+								for (let bi = 1; bi < this.batchSize; bi++) {
+									enc.copyBufferToBuffer(tmp, 0, buf, bi * sliceBytes, sliceBytes);
+								}
+							}
 						}
 					}
+					g.device.queue.submit([enc.finish()]);
+					await g.device.queue.onSubmittedWorkDone();
+				} finally {
+					g.release(tmp);
 				}
 			}
-			g.device.queue.submit([enc.finish()]);
-			await g.device.queue.onSubmittedWorkDone();
-			g.release(tmp);
+			// prefix_cond starts as zeros.
+			g.write(this.prefixCond, 0, new Float32Array(this.batchSize * m.cfg.patch_size * m.cfg.feat_dim));
+			return { encOut, resOut, L };
+		} catch (e) {
+			g.release(encOut);
+			g.release(resOut);
+			throw e;
 		}
-		// prefix_cond starts as zeros.
-		g.write(this.prefixCond, 0, new Float32Array(this.batchSize * m.cfg.patch_size * m.cfg.feat_dim));
-		return { encOut, resOut, L };
 	}
 
 	setNoise(noise: Float32Array): void {
