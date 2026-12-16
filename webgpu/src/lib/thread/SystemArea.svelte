@@ -114,7 +114,7 @@
 					<div class="msg">{@render examples()}</div>
 				{:else if phase !== 'ready' || app.downloaded}
 					<div class="msg">
-						<span>This page lets you talk to the Caramel-2 model, right here in the browser with WebGPU. First I need to download the voice weights. It happens once.</span>
+						<span>This page lets you generate text to speech with the Caramel-2 model, right here in the browser with WebGPU. First I need to download the voice weights. It happens once.</span>
 						{@render examples()}
 					</div>
 				{/if}
