@@ -204,7 +204,7 @@ export class Studio {
 
 	voice = $state<Voice>('female');
 	tone = $state<Tone>({ id: 'normal' });
-	steps = $state<Steps>(7);
+	steps = $state<Steps>(16);
 	/** Seed of the last (or next, when locked) take. */
 	seed = $state(697);
 	/** When false, every generation draws a new random seed. */
