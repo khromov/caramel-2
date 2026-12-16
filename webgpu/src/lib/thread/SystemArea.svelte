@@ -64,7 +64,7 @@
 						<span class="sub">The Library chats and Script view still work, so you can write and read along.</span>
 					</div>
 				{:else if phase !== 'ready' || app.downloaded}
-					<div class="msg">Hi! I talk with your GPU, right here in the browser. First I need to download my voice. It happens once.</div>
+					<div class="msg">This page lets you talk to the Caramel-2 model, right here in the browser with WebGPU. First I need to download the voice weights. It happens once.</div>
 				{/if}
 
 				{#if phase === 'first-run'}
