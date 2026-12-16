@@ -11,8 +11,11 @@ export default defineConfig({
 					filename.split(/[/\\]/).includes('node_modules') ? undefined : true
 			},
 
-			// Client-only app (everything runs in the browser), so build static files.
-			adapter: adapter({ fallback: 'index.html' })
+			// Client-only app (everything runs in the browser), so build static files. GitHub Pages
+			// serves 404.html for unknown paths, which boots the app as an SPA.
+			adapter: adapter({ fallback: '404.html' }),
+			// Served from a sub-path on GitHub Pages (e.g. /caramel-2); empty for local dev.
+			paths: { base: (process.env.BASE_PATH ?? '') as '' | `/${string}` }
 		})
 	],
 	test: {

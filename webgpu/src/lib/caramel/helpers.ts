@@ -60,7 +60,13 @@ export class Helpers {
 		if (s < 0n || s >= 1n << 64n) throw new Error('seed must be a non-negative 64-bit integer');
 		const p = this.w.alloc(n * 2);
 		this.w.mlx_normal_bf16(Number(s >> 32n), Number(s & 0xffffffffn), n, p);
-		const out = new Uint16Array(this.w.memory.buffer, p, n).slice();
+		let out: Uint16Array;
+		if (p % 2 === 0) {
+			out = new Uint16Array(this.w.memory.buffer, p, n).slice();
+		} else {
+			const bytes = new Uint8Array(this.w.memory.buffer, p, n * 2).slice();
+			out = new Uint16Array(bytes.buffer);
+		}
 		this.w.dealloc(p, n * 2);
 		return out;
 	}

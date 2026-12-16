@@ -14,9 +14,12 @@ const sgEnable = (sg: boolean) => (sg ? 'enable subgroups;\n' : '');
 const TANH = /* wgsl */ `fn tanh_safe(x: f32) -> f32 { return tanh(clamp(x, -15.0, 15.0)); }`;
 const SILU = /* wgsl */ `fn silu(x: f32) -> f32 { return x * (1.0 / (1.0 + exp(-x))); }`;
 
-function actExpr(act: Act): string {
+function actExpr(act: Act, fsqScale = 9): string {
 	if (act === 'silu') return 'v = silu(v);';
-	if (act === 'fsq') return 'v = round(tanh_safe(v) * 9.0) / 9.0;';
+	if (act === 'fsq') {
+		const sc = Number.isInteger(fsqScale) ? `${fsqScale}.0` : String(fsqScale);
+		return `v = round(tanh_safe(v) * ${sc}) / ${sc};`;
+	}
 	return '';
 }
 
@@ -38,6 +41,7 @@ export interface LinearSpec {
 	sg: boolean;
 	/** Quantisation group size along K (q8/q4 only). */
 	G?: number;
+	fsqScale?: number;
 }
 
 /**
@@ -157,7 +161,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
     if (${writer} && m < mcount && n0 + r < p.N) {
       let n = n0 + r;
       var v = tot${s.bias ? ' + B[n]' : ''};
-      ${actExpr(s.act)}
+      ${actExpr(s.act, s.fsqScale)}
       let yi = (m0 + m) * p.ys + p.yo + n;
       ${s.acc ? 'Y[yi] = Y[yi] + v;' : 'Y[yi] = v;'}
     }
@@ -330,11 +334,11 @@ struct P {
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let s = gid.x;
-  let lh = gid.y;   // l + L * h
-  let b = gid.z;
-  if (s >= p.S) { return; }
-  let l = lh % p.L;
-  let h = lh / p.L;
+  let l = gid.y;
+  let bh = gid.z;   // b * H + h
+  if (s >= p.S || l >= p.L) { return; }
+  let h = bh % p.H;
+  let b = bh / p.H;
   var nkeys = p.S;
   if (p.usePos != 0u) { nkeys = POS[0] + 1u; }
   let out = ((b * p.H + h) * p.L + l) * p.S + s;
@@ -363,10 +367,9 @@ var<workgroup> red: array<f32, 128>;
 
 @compute @workgroup_size(128)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) d: u32) {
-  let lh = wid.x;
-  let b = wid.y;
-  let l = lh % p.L;
-  let h = lh / p.L;
+  let l = wid.x;
+  let h = wid.y;
+  let b = wid.z;
   var nkeys = p.S;
   if (p.usePos != 0u) { nkeys = POS[0] + 1u; }
   let sb = ((b * p.H + h) * p.L + l) * p.S;
@@ -606,6 +609,7 @@ export interface TiledSpec {
 	/** n-quads per thread (BN = 64 NO). */
 	NO: number;
 	G?: number;
+	fsqScale?: number;
 }
 
 /**
@@ -650,7 +654,7 @@ export function tiledWGSL(s: TiledSpec): string {
 	const store = s.split
 		? `PART[(wid.z * p.M + m) * p.N + n] = acc[i + 4u * o][j];`
 		: `var v = acc[i + 4u * o][j]${s.bias ? ' + B[n]' : ''};
-          ${actExpr(s.act)}
+          ${actExpr(s.act, s.fsqScale)}
           let yi = m * p.ys + p.yo + n;
           ${s.acc ? 'Y[yi] = Y[yi] + v;' : 'Y[yi] = v;'}`;
 	return /* wgsl */ `
@@ -723,7 +727,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
 }
 
 /** Sum split-K partials and apply the epilogue: Y[m, n] (+)= act(sum_s PART[s, m, n] + b[n]). */
-export function splitReduceWGSL(o: { bias: boolean; act: Act; acc: boolean }): string {
+export function splitReduceWGSL(o: { bias: boolean; act: Act; acc: boolean; fsqScale?: number }): string {
 	return /* wgsl */ `
 struct P { M: u32, N: u32, splits: u32, ys: u32, yo: u32, _a: u32, _b: u32, _c: u32 }
 @group(0) @binding(0) var<uniform> p: P;
@@ -740,7 +744,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   var v = 0.0;
   for (var s = 0u; s < p.splits; s++) { v += PART[(s * p.M + m) * p.N + n]; }
   ${o.bias ? 'v += B[n];' : ''}
-  ${actExpr(o.act)}
+  ${actExpr(o.act, o.fsqScale)}
   let yi = m * p.ys + p.yo + n;
   ${o.acc ? 'Y[yi] = Y[yi] + v;' : 'Y[yi] = v;'}
 }`;

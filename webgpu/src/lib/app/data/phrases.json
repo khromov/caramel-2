@@ -1,0 +1,1380 @@
+{
+  "phrases": [
+    {
+      "id": "en-everyday-001",
+      "lang": "en",
+      "category": "Everyday",
+      "text": "I'm just going to grab a coffee before the meeting. Do you want anything?",
+      "tone": "normal",
+      "voice": "female"
+    },
+    {
+      "id": "en-everyday-002",
+      "lang": "en",
+      "category": "Everyday",
+      "text": "Oh, nice, the sun's finally out. Let's take the long way home.",
+      "tone": "happy",
+      "voice": "male"
+    },
+    {
+      "id": "en-everyday-003",
+      "lang": "en",
+      "category": "Everyday",
+      "text": "Did you remember to lock the door? I can never tell if I actually did it.",
+      "tone": "normal",
+      "voice": "male"
+    },
+    {
+      "id": "en-everyday-004",
+      "lang": "en",
+      "category": "Everyday",
+      "text": "Hmm, what are we having for dinner tonight? <p:500> I honestly have no idea.",
+      "tone": "thinking",
+      "voice": "female"
+    },
+    {
+      "id": "en-everyday-005",
+      "lang": "en",
+      "category": "Everyday",
+      "text": "I think the bus is running about ten minutes late, so we've got time.",
+      "tone": "normal",
+      "voice": "female"
+    },
+    {
+      "id": "en-everyday-006",
+      "lang": "en",
+      "category": "Everyday",
+      "text": "Thanks for waiting, I know it took a while. Let me make it up to you with lunch.",
+      "tone": "happy",
+      "voice": "male"
+    },
+    {
+      "id": "en-everyday-007",
+      "lang": "en",
+      "category": "Everyday",
+      "text": "Please don't leave your keys on the counter again. We lost half an hour looking for them last time.",
+      "tone": "serious",
+      "voice": "male"
+    },
+    {
+      "id": "en-everyday-008",
+      "lang": "en",
+      "category": "Everyday",
+      "text": "Could you pass me that blue mug? No, the other one. Yes, that one.",
+      "tone": "normal",
+      "voice": "female"
+    },
+    {
+      "id": "en-everyday-009",
+      "lang": "en",
+      "category": "Everyday",
+      "text": "The delivery just arrived, and it's way bigger than I expected!",
+      "tone": "excited",
+      "voice": "female"
+    },
+    {
+      "id": "en-everyday-010",
+      "lang": "en",
+      "category": "Everyday",
+      "text": "I've got a feeling I forgot something at the store. Um, was it milk? <p:200> It was probably milk.",
+      "tone": "thinking",
+      "voice": "male"
+    },
+    {
+      "id": "en-everyday-011",
+      "lang": "en",
+      "category": "Everyday",
+      "text": "It's almost seven. I should really start getting ready, or we'll be late again.",
+      "tone": "normal",
+      "voice": "male"
+    },
+    {
+      "id": "en-everyday-012",
+      "lang": "en",
+      "category": "Everyday",
+      "text": "That was a really good day. Tired, but really good.",
+      "tone": "happy",
+      "voice": "female"
+    },
+    {
+      "id": "en-everyday-013",
+      "lang": "en",
+      "category": "Everyday",
+      "text": "Honestly, I think I'm going to stay in tonight, put on some soft music and do absolutely nothing.",
+      "tone": "normal",
+      "voice": "female"
+    },
+    {
+      "id": "en-greetings-goodbyes-001",
+      "lang": "en",
+      "category": "Greetings & Goodbyes",
+      "text": "Good morning! Did you sleep well? There's fresh coffee in the kitchen.",
+      "tone": "happy",
+      "voice": "female"
+    },
+    {
+      "id": "en-greetings-goodbyes-002",
+      "lang": "en",
+      "category": "Greetings & Goodbyes",
+      "text": "Hey, it's so good to see you! It's been way too long.",
+      "tone": "happy",
+      "voice": "male"
+    },
+    {
+      "id": "en-greetings-goodbyes-003",
+      "lang": "en",
+      "category": "Greetings & Goodbyes",
+      "text": "Welcome back. Come on in, make yourself at home.",
+      "tone": "normal",
+      "voice": "male"
+    },
+    {
+      "id": "en-greetings-goodbyes-004",
+      "lang": "en",
+      "category": "Greetings & Goodbyes",
+      "text": "Oh my gosh, look who it is! Come here, give me a hug!",
+      "tone": "excited",
+      "voice": "female"
+    },
+    {
+      "id": "en-greetings-goodbyes-005",
+      "lang": "en",
+      "category": "Greetings & Goodbyes",
+      "text": "Good evening, everyone. Thank you all for coming tonight.",
+      "tone": "normal",
+      "voice": "female"
+    },
+    {
+      "id": "en-greetings-goodbyes-006",
+      "lang": "en",
+      "category": "Greetings & Goodbyes",
+      "text": "It was a pleasure meeting you. Take care of yourself, and stay in touch.",
+      "tone": "serious",
+      "voice": "male"
+    },
+    {
+      "id": "en-greetings-goodbyes-007",
+      "lang": "en",
+      "category": "Greetings & Goodbyes",
+      "text": "Well, I should get going. <p:500> Thanks for having me, this was lovely.",
+      "tone": "happy",
+      "voice": "female"
+    },
+    {
+      "id": "en-greetings-goodbyes-008",
+      "lang": "en",
+      "category": "Greetings & Goodbyes",
+      "text": "See you tomorrow, then. Drive safe, and text me when you get home.",
+      "tone": "normal",
+      "voice": "male"
+    },
+    {
+      "id": "en-greetings-goodbyes-009",
+      "lang": "en",
+      "category": "Greetings & Goodbyes",
+      "text": "Um, hi, sorry, I think we've met before? <p:500> I'm terrible with names.",
+      "tone": "thinking",
+      "voice": "female"
+    },
+    {
+      "id": "en-greetings-goodbyes-010",
+      "lang": "en",
+      "category": "Greetings & Goodbyes",
+      "text": "Bye! Safe travels! Call us when you land!",
+      "tone": "shout",
+      "voice": "male"
+    },
+    {
+      "id": "en-greetings-goodbyes-011",
+      "lang": "en",
+      "category": "Greetings & Goodbyes",
+      "text": "Goodnight, you two. Sleep tight, and don't stay up too late.",
+      "tone": "happy",
+      "voice": "male"
+    },
+    {
+      "id": "en-greetings-goodbyes-012",
+      "lang": "en",
+      "category": "Greetings & Goodbyes",
+      "text": "Hello there. How can I help you today?",
+      "tone": "normal",
+      "voice": "female"
+    },
+    {
+      "id": "en-greetings-goodbyes-013",
+      "lang": "en",
+      "category": "Greetings & Goodbyes",
+      "text": "Hi, I'm so glad you made it! Let me take your coat.",
+      "tone": "happy",
+      "voice": "female"
+    },
+    {
+      "id": "en-storytelling-001",
+      "lang": "en",
+      "category": "Storytelling",
+      "text": "Long ago, in a village by the sea, there lived an old fisherman who talked to the tide.",
+      "tone": "normal",
+      "voice": "male"
+    },
+    {
+      "id": "en-storytelling-002",
+      "lang": "en",
+      "category": "Storytelling",
+      "text": "The night was dark and still, <p:500> and nobody in the house dared to breathe.",
+      "tone": "serious",
+      "voice": "female"
+    },
+    {
+      "id": "en-storytelling-003",
+      "lang": "en",
+      "category": "Storytelling",
+      "text": "I remember it clearly. We were nine years old, and the creek had just flooded the whole field.",
+      "tone": "thinking",
+      "voice": "female"
+    },
+    {
+      "id": "en-storytelling-004",
+      "lang": "en",
+      "category": "Storytelling",
+      "text": "And then, out of nowhere, <p:500> the door flew open, and there she was, soaking wet and grinning!",
+      "tone": "excited",
+      "voice": "male"
+    },
+    {
+      "id": "en-storytelling-005",
+      "lang": "en",
+      "category": "Storytelling",
+      "text": "Every morning, the old baker opened his shop before the sun came up, and the whole street smelled of warm bread.",
+      "tone": "normal",
+      "voice": "female"
+    },
+    {
+      "id": "en-storytelling-006",
+      "lang": "en",
+      "category": "Storytelling",
+      "text": "Nobody knew where the letter had come from. <p:500> But once they read it, nothing was ever the same.",
+      "tone": "serious",
+      "voice": "male"
+    },
+    {
+      "id": "en-storytelling-007",
+      "lang": "en",
+      "category": "Storytelling",
+      "text": "So there we were, stuck on a mountain road with a flat tire and a very confused goat.",
+      "tone": "happy",
+      "voice": "female"
+    },
+    {
+      "id": "en-storytelling-008",
+      "lang": "en",
+      "category": "Storytelling",
+      "text": "She packed a small bag, left a note on the table, and walked out into the morning fog.",
+      "tone": "normal",
+      "voice": "male"
+    },
+    {
+      "id": "en-storytelling-009",
+      "lang": "en",
+      "category": "Storytelling",
+      "text": "I'm not sure how to tell this part. It sounds crazy, but I swear it happened exactly like this.",
+      "tone": "thinking",
+      "voice": "male"
+    },
+    {
+      "id": "en-storytelling-010",
+      "lang": "en",
+      "category": "Storytelling",
+      "text": "Run! The bridge is going down!",
+      "tone": "shout",
+      "voice": "female"
+    },
+    {
+      "id": "en-storytelling-011",
+      "lang": "en",
+      "category": "Storytelling",
+      "text": "And they all lived happily ever after, or at least until the next adventure.",
+      "tone": "happy",
+      "voice": "male"
+    },
+    {
+      "id": "en-storytelling-012",
+      "lang": "en",
+      "category": "Storytelling",
+      "text": "The lighthouse had been dark for twenty years. <p:900> Then, one stormy night, a single light flickered on.",
+      "tone": "normal",
+      "voice": "female"
+    },
+    {
+      "id": "en-storytelling-013",
+      "lang": "en",
+      "category": "Storytelling",
+      "text": "He stood at the edge of the cliff, listening to the waves and wondering if he had made the right choice.",
+      "tone": "serious",
+      "voice": "female"
+    },
+    {
+      "id": "en-bedtime-001",
+      "lang": "en",
+      "category": "Bedtime",
+      "text": "It's time to close your eyes now. The day is done, and everything is quiet.",
+      "tone": "normal",
+      "voice": "female"
+    },
+    {
+      "id": "en-bedtime-002",
+      "lang": "en",
+      "category": "Bedtime",
+      "text": "Once upon a time, there was a little star who could not fall asleep.",
+      "tone": "normal",
+      "voice": "male"
+    },
+    {
+      "id": "en-bedtime-003",
+      "lang": "en",
+      "category": "Bedtime",
+      "text": "Goodnight, moon. Goodnight, stars. Goodnight to every sleepy thing.",
+      "tone": "happy",
+      "voice": "female"
+    },
+    {
+      "id": "en-bedtime-004",
+      "lang": "en",
+      "category": "Bedtime",
+      "text": "Take a slow, deep breath in. <p:900> And let it out. That's it. You're doing so well.",
+      "tone": "normal",
+      "voice": "male"
+    },
+    {
+      "id": "en-bedtime-005",
+      "lang": "en",
+      "category": "Bedtime",
+      "text": "Let's count the sheep together. One... two... oh, I think that one's waving at us.",
+      "tone": "thinking",
+      "voice": "female"
+    },
+    {
+      "id": "en-bedtime-006",
+      "lang": "en",
+      "category": "Bedtime",
+      "text": "The little bear curled up in his warm cave, and listened to the rain.",
+      "tone": "normal",
+      "voice": "female"
+    },
+    {
+      "id": "en-bedtime-007",
+      "lang": "en",
+      "category": "Bedtime",
+      "text": "Sweet dreams, my love. Tomorrow we'll go and find the rabbit again.",
+      "tone": "happy",
+      "voice": "male"
+    },
+    {
+      "id": "en-bedtime-008",
+      "lang": "en",
+      "category": "Bedtime",
+      "text": "The night wind hummed a soft song, and the whole forest began to drift off to sleep.",
+      "tone": "normal",
+      "voice": "male"
+    },
+    {
+      "id": "en-bedtime-009",
+      "lang": "en",
+      "category": "Bedtime",
+      "text": "Where do dreams come from, I wonder? <p:500> Maybe from the clouds, or maybe from the moon.",
+      "tone": "thinking",
+      "voice": "female"
+    },
+    {
+      "id": "en-bedtime-010",
+      "lang": "en",
+      "category": "Bedtime",
+      "text": "You are safe, you are warm, and you are loved. Now, rest.",
+      "tone": "normal",
+      "voice": "female"
+    },
+    {
+      "id": "en-bedtime-011",
+      "lang": "en",
+      "category": "Bedtime",
+      "text": "And the little train rolled slowly into the station, tired and happy, and went to bed.",
+      "tone": "normal",
+      "voice": "male"
+    },
+    {
+      "id": "en-bedtime-012",
+      "lang": "en",
+      "category": "Bedtime",
+      "text": "Don't forget, the night light stays on, and I'm right down the hall.",
+      "tone": "happy",
+      "voice": "female"
+    },
+    {
+      "id": "en-bedtime-013",
+      "lang": "en",
+      "category": "Bedtime",
+      "text": "Let your shoulders go soft. Let your hands go heavy. Let the day float away.",
+      "tone": "normal",
+      "voice": "male"
+    },
+    {
+      "id": "en-comedy-001",
+      "lang": "en",
+      "category": "Comedy",
+      "text": "I told my doctor I keep forgetting things. He asked how long that's been going on, and I said, how long what's been going on?",
+      "tone": "thinking",
+      "voice": "male"
+    },
+    {
+      "id": "en-comedy-002",
+      "lang": "en",
+      "category": "Comedy",
+      "text": "I'm on a seafood diet. <p:500> Whenever I see food, I eat it.",
+      "tone": "normal",
+      "voice": "female"
+    },
+    {
+      "id": "en-comedy-003",
+      "lang": "en",
+      "category": "Comedy",
+      "text": "Ladies and gentlemen, I just parallel parked on the first try, and nobody was there to see it!",
+      "tone": "excited",
+      "voice": "male"
+    },
+    {
+      "id": "en-comedy-004",
+      "lang": "en",
+      "category": "Comedy",
+      "text": "I want you to know that I have never once, in my entire life, finished a puzzle without losing a piece.",
+      "tone": "serious",
+      "voice": "female"
+    },
+    {
+      "id": "en-comedy-005",
+      "lang": "en",
+      "category": "Comedy",
+      "text": "My plants and I have an agreement. I forget to water them, and they die dramatically.",
+      "tone": "normal",
+      "voice": "male"
+    },
+    {
+      "id": "en-comedy-006",
+      "lang": "en",
+      "category": "Comedy",
+      "text": "I tried to be a morning person once. <p:500> It lasted nine minutes, and I was very rude to my alarm clock for eight of them.",
+      "tone": "happy",
+      "voice": "female"
+    },
+    {
+      "id": "en-comedy-007",
+      "lang": "en",
+      "category": "Comedy",
+      "text": "Why do they call it rush hour when nothing is moving? Um, genuinely, I'd like an answer.",
+      "tone": "thinking",
+      "voice": "male"
+    },
+    {
+      "id": "en-comedy-008",
+      "lang": "en",
+      "category": "Comedy",
+      "text": "I asked the barista for something strong, and now I can hear colors.",
+      "tone": "normal",
+      "voice": "female"
+    },
+    {
+      "id": "en-comedy-009",
+      "lang": "en",
+      "category": "Comedy",
+      "text": "They told me my cat isn't plotting against me. They are wrong. She has a whiteboard.",
+      "tone": "excited",
+      "voice": "female"
+    },
+    {
+      "id": "en-comedy-010",
+      "lang": "en",
+      "category": "Comedy",
+      "text": "Tonight I'd like to talk about something that affects us all: socks that disappear in the wash.",
+      "tone": "serious",
+      "voice": "male"
+    },
+    {
+      "id": "en-comedy-011",
+      "lang": "en",
+      "category": "Comedy",
+      "text": "I'm not saying I'm bad at directions, but my navigation app just said, you know what, I'll wait here.",
+      "tone": "happy",
+      "voice": "male"
+    },
+    {
+      "id": "en-comedy-012",
+      "lang": "en",
+      "category": "Comedy",
+      "text": "Who ate my leftovers?! I labeled them! I drew a skull on the lid!",
+      "tone": "shout",
+      "voice": "female"
+    },
+    {
+      "id": "en-comedy-013",
+      "lang": "en",
+      "category": "Comedy",
+      "text": "I'm very good at multitasking. I can waste time, be unproductive, and procrastinate all at once.",
+      "tone": "normal",
+      "voice": "male"
+    },
+    {
+      "id": "en-podcast-radio-001",
+      "lang": "en",
+      "category": "Podcast & Radio",
+      "text": "Welcome back to the show, everyone. I'm your host, and today we have a really special guest.",
+      "tone": "happy",
+      "voice": "female"
+    },
+    {
+      "id": "en-podcast-radio-002",
+      "lang": "en",
+      "category": "Podcast & Radio",
+      "text": "You're listening to the late night hour, where the music is mellow and the traffic is nonexistent.",
+      "tone": "normal",
+      "voice": "male"
+    },
+    {
+      "id": "en-podcast-radio-003",
+      "lang": "en",
+      "category": "Podcast & Radio",
+      "text": "Alright, folks, we've got a great show lined up, so don't touch that dial!",
+      "tone": "excited",
+      "voice": "male"
+    },
+    {
+      "id": "en-podcast-radio-004",
+      "lang": "en",
+      "category": "Podcast & Radio",
+      "text": "In the news this hour, the city council has voted to extend library hours through the winter.",
+      "tone": "serious",
+      "voice": "female"
+    },
+    {
+      "id": "en-podcast-radio-005",
+      "lang": "en",
+      "category": "Podcast & Radio",
+      "text": "So, um, here's the question I keep coming back to. Why do we remember the things we'd rather forget?",
+      "tone": "thinking",
+      "voice": "male"
+    },
+    {
+      "id": "en-podcast-radio-006",
+      "lang": "en",
+      "category": "Podcast & Radio",
+      "text": "That was a classic from the seventies, <p:500> and if that didn't get your foot tapping, check your pulse.",
+      "tone": "happy",
+      "voice": "male"
+    },
+    {
+      "id": "en-podcast-radio-007",
+      "lang": "en",
+      "category": "Podcast & Radio",
+      "text": "Before we jump in, a quick thank you to everyone who sent in questions this week.",
+      "tone": "normal",
+      "voice": "female"
+    },
+    {
+      "id": "en-podcast-radio-008",
+      "lang": "en",
+      "category": "Podcast & Radio",
+      "text": "The weather this afternoon looks mild, with clouds clearing by evening and a light breeze from the west.",
+      "tone": "normal",
+      "voice": "male"
+    },
+    {
+      "id": "en-podcast-radio-009",
+      "lang": "en",
+      "category": "Podcast & Radio",
+      "text": "Our phone lines are open, and the next caller is on the line from the coast. Hello, you're on the air!",
+      "tone": "excited",
+      "voice": "female"
+    },
+    {
+      "id": "en-podcast-radio-010",
+      "lang": "en",
+      "category": "Podcast & Radio",
+      "text": "This week's episode is a little different. <p:500> It's about the night everything changed for one small town.",
+      "tone": "serious",
+      "voice": "male"
+    },
+    {
+      "id": "en-podcast-radio-011",
+      "lang": "en",
+      "category": "Podcast & Radio",
+      "text": "I think what made her story so powerful was how quietly she told it. <p:500> Does that make sense?",
+      "tone": "thinking",
+      "voice": "female"
+    },
+    {
+      "id": "en-podcast-radio-012",
+      "lang": "en",
+      "category": "Podcast & Radio",
+      "text": "And that's a wrap for today. Thanks for listening, and I'll catch you next time.",
+      "tone": "happy",
+      "voice": "female"
+    },
+    {
+      "id": "en-podcast-radio-013",
+      "lang": "en",
+      "category": "Podcast & Radio",
+      "text": "Coming up after the break, we'll talk to a baker who's been up since three in the morning.",
+      "tone": "normal",
+      "voice": "male"
+    },
+    {
+      "id": "en-customer-service-001",
+      "lang": "en",
+      "category": "Customer Service",
+      "text": "Thank you for calling, you're speaking with Anna. How can I help you today?",
+      "tone": "normal",
+      "voice": "female"
+    },
+    {
+      "id": "en-customer-service-002",
+      "lang": "en",
+      "category": "Customer Service",
+      "text": "I understand how frustrating that must be, and I'm going to do everything I can to fix it.",
+      "tone": "serious",
+      "voice": "male"
+    },
+    {
+      "id": "en-customer-service-003",
+      "lang": "en",
+      "category": "Customer Service",
+      "text": "Could you please confirm the name on the order? I'll pull up your account right away.",
+      "tone": "normal",
+      "voice": "female"
+    },
+    {
+      "id": "en-customer-service-004",
+      "lang": "en",
+      "category": "Customer Service",
+      "text": "Let me just check that for you. One moment, please... <p:500> Okay, I can see the problem now.",
+      "tone": "thinking",
+      "voice": "male"
+    },
+    {
+      "id": "en-customer-service-005",
+      "lang": "en",
+      "category": "Customer Service",
+      "text": "Good news, your package has shipped and should arrive by Thursday.",
+      "tone": "happy",
+      "voice": "female"
+    },
+    {
+      "id": "en-customer-service-006",
+      "lang": "en",
+      "category": "Customer Service",
+      "text": "I'm sorry for the wait. Your table will be ready in about five minutes.",
+      "tone": "normal",
+      "voice": "male"
+    },
+    {
+      "id": "en-customer-service-007",
+      "lang": "en",
+      "category": "Customer Service",
+      "text": "Unfortunately, that item is out of stock, but I can offer you a replacement or a full refund.",
+      "tone": "serious",
+      "voice": "female"
+    },
+    {
+      "id": "en-customer-service-008",
+      "lang": "en",
+      "category": "Customer Service",
+      "text": "Welcome in! Let me know if you need help finding anything at all.",
+      "tone": "happy",
+      "voice": "male"
+    },
+    {
+      "id": "en-customer-service-009",
+      "lang": "en",
+      "category": "Customer Service",
+      "text": "Your refund has been processed, and it should show up in your account within three to five business days.",
+      "tone": "normal",
+      "voice": "female"
+    },
+    {
+      "id": "en-customer-service-010",
+      "lang": "en",
+      "category": "Customer Service",
+      "text": "Um, so it looks like the order went to your old address. Let me see what we can do.",
+      "tone": "thinking",
+      "voice": "female"
+    },
+    {
+      "id": "en-customer-service-011",
+      "lang": "en",
+      "category": "Customer Service",
+      "text": "Thank you for your patience. Is there anything else I can help you with today?",
+      "tone": "normal",
+      "voice": "male"
+    },
+    {
+      "id": "en-customer-service-012",
+      "lang": "en",
+      "category": "Customer Service",
+      "text": "It's been a pleasure helping you, and I hope the rest of your day is wonderful.",
+      "tone": "happy",
+      "voice": "female"
+    },
+    {
+      "id": "en-customer-service-013",
+      "lang": "en",
+      "category": "Customer Service",
+      "text": "Please hold for just a moment while I transfer you to the right department.",
+      "tone": "normal",
+      "voice": "male"
+    },
+    {
+      "id": "en-announcements-001",
+      "lang": "en",
+      "category": "Announcements",
+      "text": "Attention, passengers. The train to the central station will depart from platform three in five minutes.",
+      "tone": "normal",
+      "voice": "female"
+    },
+    {
+      "id": "en-announcements-002",
+      "lang": "en",
+      "category": "Announcements",
+      "text": "Good afternoon, shoppers. The store will be closing in fifteen minutes. Please bring your final purchases to the registers.",
+      "tone": "normal",
+      "voice": "male"
+    },
+    {
+      "id": "en-announcements-003",
+      "lang": "en",
+      "category": "Announcements",
+      "text": "Due to heavy snow, all evening classes have been cancelled. Please stay safe and stay indoors.",
+      "tone": "serious",
+      "voice": "female"
+    },
+    {
+      "id": "en-announcements-004",
+      "lang": "en",
+      "category": "Announcements",
+      "text": "Ladies and gentlemen, welcome aboard. We're expecting a smooth flight and clear skies all the way.",
+      "tone": "happy",
+      "voice": "male"
+    },
+    {
+      "id": "en-announcements-005",
+      "lang": "en",
+      "category": "Announcements",
+      "text": "We're thrilled to announce that tonight's grand prize goes to... <p:900> a very lucky person in row twelve!",
+      "tone": "excited",
+      "voice": "female"
+    },
+    {
+      "id": "en-announcements-006",
+      "lang": "en",
+      "category": "Announcements",
+      "text": "This is a test of the emergency alert system. This is only a test.",
+      "tone": "serious",
+      "voice": "male"
+    },
+    {
+      "id": "en-announcements-007",
+      "lang": "en",
+      "category": "Announcements",
+      "text": "The museum is now open. Guided tours begin every hour on the hour at the main entrance.",
+      "tone": "normal",
+      "voice": "female"
+    },
+    {
+      "id": "en-announcements-008",
+      "lang": "en",
+      "category": "Announcements",
+      "text": "Would the owner of a silver car parked near the front entrance please return to your vehicle?",
+      "tone": "normal",
+      "voice": "male"
+    },
+    {
+      "id": "en-announcements-009",
+      "lang": "en",
+      "category": "Announcements",
+      "text": "Good morning, students! Today's lunch special is vegetable soup and fresh, warm bread.",
+      "tone": "happy",
+      "voice": "female"
+    },
+    {
+      "id": "en-announcements-010",
+      "lang": "en",
+      "category": "Announcements",
+      "text": "Last call for boarding! Final call for the evening ferry!",
+      "tone": "shout",
+      "voice": "male"
+    },
+    {
+      "id": "en-announcements-011",
+      "lang": "en",
+      "category": "Announcements",
+      "text": "Please keep your belongings with you at all times, and report any unattended bags to a staff member.",
+      "tone": "serious",
+      "voice": "female"
+    },
+    {
+      "id": "en-announcements-012",
+      "lang": "en",
+      "category": "Announcements",
+      "text": "Doors open in just ten minutes, folks, so get ready for an unforgettable night!",
+      "tone": "excited",
+      "voice": "male"
+    },
+    {
+      "id": "en-announcements-013",
+      "lang": "en",
+      "category": "Announcements",
+      "text": "We apologize for the delay. Our crew is working to get you on your way as soon as possible.",
+      "tone": "normal",
+      "voice": "female"
+    },
+    {
+      "id": "en-motivation-001",
+      "lang": "en",
+      "category": "Motivation",
+      "text": "You don't have to be perfect. You just have to show up today, and then do it again tomorrow.",
+      "tone": "serious",
+      "voice": "male"
+    },
+    {
+      "id": "en-motivation-002",
+      "lang": "en",
+      "category": "Motivation",
+      "text": "You've come so far already, so don't you dare stop now! Keep going!",
+      "tone": "excited",
+      "voice": "female"
+    },
+    {
+      "id": "en-motivation-003",
+      "lang": "en",
+      "category": "Motivation",
+      "text": "Every big thing starts as a small step. Take the first one, and the rest will follow.",
+      "tone": "normal",
+      "voice": "female"
+    },
+    {
+      "id": "en-motivation-004",
+      "lang": "en",
+      "category": "Motivation",
+      "text": "What would you try if you knew you couldn't fail? <p:500> Think about that for a second.",
+      "tone": "thinking",
+      "voice": "male"
+    },
+    {
+      "id": "en-motivation-005",
+      "lang": "en",
+      "category": "Motivation",
+      "text": "Push! One more rep! You've got this, don't quit on me now!",
+      "tone": "shout",
+      "voice": "male"
+    },
+    {
+      "id": "en-motivation-006",
+      "lang": "en",
+      "category": "Motivation",
+      "text": "Look at that. A year ago, you couldn't even do this, and now you're flying.",
+      "tone": "happy",
+      "voice": "female"
+    },
+    {
+      "id": "en-motivation-007",
+      "lang": "en",
+      "category": "Motivation",
+      "text": "Doubt is normal. Courage is just doing it anyway, with shaky hands and a pounding heart.",
+      "tone": "serious",
+      "voice": "female"
+    },
+    {
+      "id": "en-motivation-008",
+      "lang": "en",
+      "category": "Motivation",
+      "text": "Rest if you must, but don't quit. The hill is steep, and the view is worth it.",
+      "tone": "normal",
+      "voice": "male"
+    },
+    {
+      "id": "en-motivation-009",
+      "lang": "en",
+      "category": "Motivation",
+      "text": "Today is a brand new page. Go and write something you're proud of.",
+      "tone": "happy",
+      "voice": "male"
+    },
+    {
+      "id": "en-motivation-010",
+      "lang": "en",
+      "category": "Motivation",
+      "text": "This is your moment! Take a deep breath, walk out there and show them who you are!",
+      "tone": "excited",
+      "voice": "male"
+    },
+    {
+      "id": "en-motivation-011",
+      "lang": "en",
+      "category": "Motivation",
+      "text": "Be kind to yourself. You're learning, and learning always looks a little messy.",
+      "tone": "normal",
+      "voice": "female"
+    },
+    {
+      "id": "en-motivation-012",
+      "lang": "en",
+      "category": "Motivation",
+      "text": "I used to think motivation came first, and then action. Turns out it's the other way around.",
+      "tone": "thinking",
+      "voice": "female"
+    },
+    {
+      "id": "en-motivation-013",
+      "lang": "en",
+      "category": "Motivation",
+      "text": "Nobody is coming to do it for you. And honestly, that might be the best news you hear all week.",
+      "tone": "serious",
+      "voice": "male"
+    },
+    {
+      "id": "en-apologies-feelings-001",
+      "lang": "en",
+      "category": "Apologies & Feelings",
+      "text": "I'm really sorry. <p:500> I was wrong, and I should have listened to you.",
+      "tone": "serious",
+      "voice": "female"
+    },
+    {
+      "id": "en-apologies-feelings-002",
+      "lang": "en",
+      "category": "Apologies & Feelings",
+      "text": "I, um... I didn't mean to hurt you. I just didn't know how to say it.",
+      "tone": "normal",
+      "voice": "male"
+    },
+    {
+      "id": "en-apologies-feelings-003",
+      "lang": "en",
+      "category": "Apologies & Feelings",
+      "text": "I owe you an apology. What I said last night was unfair, and I regret it.",
+      "tone": "serious",
+      "voice": "male"
+    },
+    {
+      "id": "en-apologies-feelings-004",
+      "lang": "en",
+      "category": "Apologies & Feelings",
+      "text": "Thank you for being there for me. It means more than I can say.",
+      "tone": "happy",
+      "voice": "female"
+    },
+    {
+      "id": "en-apologies-feelings-005",
+      "lang": "en",
+      "category": "Apologies & Feelings",
+      "text": "I think I'm feeling a bit overwhelmed. Everything just sort of piled up at once.",
+      "tone": "thinking",
+      "voice": "female"
+    },
+    {
+      "id": "en-apologies-feelings-006",
+      "lang": "en",
+      "category": "Apologies & Feelings",
+      "text": "It's okay to be sad sometimes. You don't have to explain it to anyone.",
+      "tone": "normal",
+      "voice": "female"
+    },
+    {
+      "id": "en-apologies-feelings-007",
+      "lang": "en",
+      "category": "Apologies & Feelings",
+      "text": "I'm so proud of you, you know that? I don't say it enough.",
+      "tone": "happy",
+      "voice": "male"
+    },
+    {
+      "id": "en-apologies-feelings-008",
+      "lang": "en",
+      "category": "Apologies & Feelings",
+      "text": "I miss you already, and you haven't even left yet.",
+      "tone": "normal",
+      "voice": "male"
+    },
+    {
+      "id": "en-apologies-feelings-009",
+      "lang": "en",
+      "category": "Apologies & Feelings",
+      "text": "I can't stop smiling! This is honestly the happiest I've been in a long time.",
+      "tone": "excited",
+      "voice": "female"
+    },
+    {
+      "id": "en-apologies-feelings-010",
+      "lang": "en",
+      "category": "Apologies & Feelings",
+      "text": "I forgive you. <p:500> It's going to take a little time, but I do.",
+      "tone": "serious",
+      "voice": "female"
+    },
+    {
+      "id": "en-apologies-feelings-011",
+      "lang": "en",
+      "category": "Apologies & Feelings",
+      "text": "I'm not angry, I'm just... I'm tired. And I'm not sure how to explain that.",
+      "tone": "thinking",
+      "voice": "male"
+    },
+    {
+      "id": "en-apologies-feelings-012",
+      "lang": "en",
+      "category": "Apologies & Feelings",
+      "text": "Sorry I'm late. I know that's the third time, and there's no excuse.",
+      "tone": "normal",
+      "voice": "female"
+    },
+    {
+      "id": "en-apologies-feelings-013",
+      "lang": "en",
+      "category": "Apologies & Feelings",
+      "text": "Can we start over? I'd really like to do this right.",
+      "tone": "normal",
+      "voice": "male"
+    },
+    {
+      "id": "en-apologies-feelings-014",
+      "lang": "en",
+      "category": "Apologies & Feelings",
+      "text": "Thank you for putting up with me. Truly, you're a saint.",
+      "tone": "happy",
+      "voice": "male"
+    },
+    {
+      "id": "en-games-characters-001",
+      "lang": "en",
+      "category": "Games & Characters",
+      "text": "Halt, traveler. None may pass this bridge without answering my three riddles.",
+      "tone": "serious",
+      "voice": "male"
+    },
+    {
+      "id": "en-games-characters-002",
+      "lang": "en",
+      "category": "Games & Characters",
+      "text": "Level complete! You've earned three golden stars and a very shiny sword!",
+      "tone": "excited",
+      "voice": "female"
+    },
+    {
+      "id": "en-games-characters-003",
+      "lang": "en",
+      "category": "Games & Characters",
+      "text": "Welcome to the tavern, adventurer. The stew is hot, and the rumors are even hotter.",
+      "tone": "normal",
+      "voice": "female"
+    },
+    {
+      "id": "en-games-characters-004",
+      "lang": "en",
+      "category": "Games & Characters",
+      "text": "You shall not take another step into my kingdom, you scoundrels!",
+      "tone": "shout",
+      "voice": "male"
+    },
+    {
+      "id": "en-games-characters-005",
+      "lang": "en",
+      "category": "Games & Characters",
+      "text": "Hmm, the door is locked, but there's a little keyhole shaped like a moon. I wonder where the key is.",
+      "tone": "thinking",
+      "voice": "female"
+    },
+    {
+      "id": "en-games-characters-006",
+      "lang": "en",
+      "category": "Games & Characters",
+      "text": "Oh, you found the secret passage! I'm impressed, and a little bit annoyed.",
+      "tone": "happy",
+      "voice": "male"
+    },
+    {
+      "id": "en-games-characters-007",
+      "lang": "en",
+      "category": "Games & Characters",
+      "text": "The ancient dragon sleeps beneath the mountain. <p:500> Wake her, and the whole valley will burn.",
+      "tone": "serious",
+      "voice": "female"
+    },
+    {
+      "id": "en-games-characters-008",
+      "lang": "en",
+      "category": "Games & Characters",
+      "text": "Everybody ready? Three, two, one... go!",
+      "tone": "excited",
+      "voice": "male"
+    },
+    {
+      "id": "en-games-characters-009",
+      "lang": "en",
+      "category": "Games & Characters",
+      "text": "I am the guardian of the forest, and I have been waiting for you for a very long time.",
+      "tone": "normal",
+      "voice": "male"
+    },
+    {
+      "id": "en-games-characters-010",
+      "lang": "en",
+      "category": "Games & Characters",
+      "text": "Beep boop! I'm your friendly little robot, and I'm here to help you save the galaxy!",
+      "tone": "happy",
+      "voice": "female"
+    },
+    {
+      "id": "en-games-characters-011",
+      "lang": "en",
+      "category": "Games & Characters",
+      "text": "Okay, so the potion needs a feather, a stone and... um, what was the third thing?",
+      "tone": "thinking",
+      "voice": "male"
+    },
+    {
+      "id": "en-games-characters-012",
+      "lang": "en",
+      "category": "Games & Characters",
+      "text": "Your quest has begun. Choose wisely, brave one, for the path ahead is long.",
+      "tone": "normal",
+      "voice": "female"
+    },
+    {
+      "id": "en-games-characters-013",
+      "lang": "en",
+      "category": "Games & Characters",
+      "text": "Fire the cannons! All hands on deck, we're under attack!",
+      "tone": "shout",
+      "voice": "female"
+    },
+    {
+      "id": "en-games-characters-014",
+      "lang": "en",
+      "category": "Games & Characters",
+      "text": "Game over. <p:500> But every great hero gets a second chance. Will you take it?",
+      "tone": "serious",
+      "voice": "male"
+    },
+    {
+      "id": "en-excitement-surprise-001",
+      "lang": "en",
+      "category": "Excitement & Surprise",
+      "text": "Oh my gosh, you got us tickets? No way, you're the best!",
+      "tone": "excited",
+      "voice": "female"
+    },
+    {
+      "id": "en-excitement-surprise-002",
+      "lang": "en",
+      "category": "Excitement & Surprise",
+      "text": "We won! We actually won! I can't believe it!",
+      "tone": "excited",
+      "voice": "male"
+    },
+    {
+      "id": "en-excitement-surprise-003",
+      "lang": "en",
+      "category": "Excitement & Surprise",
+      "text": "Surprise! Happy birthday!",
+      "tone": "shout",
+      "voice": "female"
+    },
+    {
+      "id": "en-excitement-surprise-004",
+      "lang": "en",
+      "category": "Excitement & Surprise",
+      "text": "Wait, you did all of this for me? I'm speechless. Really.",
+      "tone": "happy",
+      "voice": "male"
+    },
+    {
+      "id": "en-excitement-surprise-005",
+      "lang": "en",
+      "category": "Excitement & Surprise",
+      "text": "Guess what! I got the job! They called me ten minutes ago!",
+      "tone": "excited",
+      "voice": "female"
+    },
+    {
+      "id": "en-excitement-surprise-006",
+      "lang": "en",
+      "category": "Excitement & Surprise",
+      "text": "Hold on. Is that... is that actually a whale? Out there, in the bay?",
+      "tone": "thinking",
+      "voice": "male"
+    },
+    {
+      "id": "en-excitement-surprise-007",
+      "lang": "en",
+      "category": "Excitement & Surprise",
+      "text": "It's snowing! It's actually snowing, and it's the first snow of the year!",
+      "tone": "excited",
+      "voice": "male"
+    },
+    {
+      "id": "en-excitement-surprise-008",
+      "lang": "en",
+      "category": "Excitement & Surprise",
+      "text": "Wow. Okay. <p:500> I did not see that coming at all.",
+      "tone": "normal",
+      "voice": "female"
+    },
+    {
+      "id": "en-excitement-surprise-009",
+      "lang": "en",
+      "category": "Excitement & Surprise",
+      "text": "A puppy! You got us a puppy! Oh, look at those ears!",
+      "tone": "happy",
+      "voice": "female"
+    },
+    {
+      "id": "en-excitement-surprise-010",
+      "lang": "en",
+      "category": "Excitement & Surprise",
+      "text": "Three hundred people showed up, and the whole place is packed! Can you believe it?",
+      "tone": "excited",
+      "voice": "male"
+    },
+    {
+      "id": "en-excitement-surprise-011",
+      "lang": "en",
+      "category": "Excitement & Surprise",
+      "text": "Wait, wait, wait. Say that again. You're moving here? For real?",
+      "tone": "thinking",
+      "voice": "female"
+    },
+    {
+      "id": "en-excitement-surprise-012",
+      "lang": "en",
+      "category": "Excitement & Surprise",
+      "text": "Goal! Oh, what a goal! Did you see that?",
+      "tone": "shout",
+      "voice": "male"
+    },
+    {
+      "id": "en-excitement-surprise-013",
+      "lang": "en",
+      "category": "Excitement & Surprise",
+      "text": "I can't wait, I can't wait, I can't wait! Is it tomorrow yet?",
+      "tone": "excited",
+      "voice": "female"
+    },
+    {
+      "id": "en-excitement-surprise-014",
+      "lang": "en",
+      "category": "Excitement & Surprise",
+      "text": "That is the best news I've heard all year!",
+      "tone": "happy",
+      "voice": "male"
+    },
+    {
+      "id": "en-thinking-out-loud-001",
+      "lang": "en",
+      "category": "Thinking Out Loud",
+      "text": "Let me think. If we leave at six, we should miss the traffic. <p:500> Probably.",
+      "tone": "thinking",
+      "voice": "female"
+    },
+    {
+      "id": "en-thinking-out-loud-002",
+      "lang": "en",
+      "category": "Thinking Out Loud",
+      "text": "Hmm, so if the red one goes there, then the blue one must go... no, wait, that's not right.",
+      "tone": "thinking",
+      "voice": "male"
+    },
+    {
+      "id": "en-thinking-out-loud-003",
+      "lang": "en",
+      "category": "Thinking Out Loud",
+      "text": "Okay, um, where did I put my glasses? I had them a minute ago. I always do this.",
+      "tone": "thinking",
+      "voice": "female"
+    },
+    {
+      "id": "en-thinking-out-loud-004",
+      "lang": "en",
+      "category": "Thinking Out Loud",
+      "text": "I'm trying to decide between the soup and the sandwich. Both sound good, which is the problem.",
+      "tone": "normal",
+      "voice": "male"
+    },
+    {
+      "id": "en-thinking-out-loud-005",
+      "lang": "en",
+      "category": "Thinking Out Loud",
+      "text": "What if we moved the desk over by the window? Then we'd get more light. <p:500> Yeah, that might work.",
+      "tone": "thinking",
+      "voice": "male"
+    },
+    {
+      "id": "en-thinking-out-loud-006",
+      "lang": "en",
+      "category": "Thinking Out Loud",
+      "text": "I wonder how long it takes light from the sun to get here. Eight minutes, maybe? Something like that.",
+      "tone": "thinking",
+      "voice": "female"
+    },
+    {
+      "id": "en-thinking-out-loud-007",
+      "lang": "en",
+      "category": "Thinking Out Loud",
+      "text": "So, the plan is... flour, eggs, sugar. Then, um, butter. Right, definitely butter.",
+      "tone": "normal",
+      "voice": "female"
+    },
+    {
+      "id": "en-thinking-out-loud-008",
+      "lang": "en",
+      "category": "Thinking Out Loud",
+      "text": "That's strange. I was sure I closed that window. Or did I? Maybe I'm misremembering.",
+      "tone": "thinking",
+      "voice": "male"
+    },
+    {
+      "id": "en-thinking-out-loud-009",
+      "lang": "en",
+      "category": "Thinking Out Loud",
+      "text": "If it takes an hour to get there, and the show starts at eight, we need to leave by... hmm, seven?",
+      "tone": "thinking",
+      "voice": "female"
+    },
+    {
+      "id": "en-thinking-out-loud-010",
+      "lang": "en",
+      "category": "Thinking Out Loud",
+      "text": "Let's be honest with ourselves for a second. Is this really what we want, or is it just what we're used to?",
+      "tone": "serious",
+      "voice": "male"
+    },
+    {
+      "id": "en-thinking-out-loud-011",
+      "lang": "en",
+      "category": "Thinking Out Loud",
+      "text": "Okay, okay. Let me go over this one more time. First the keys, then the wallet, then the phone.",
+      "tone": "thinking",
+      "voice": "male"
+    },
+    {
+      "id": "en-thinking-out-loud-012",
+      "lang": "en",
+      "category": "Thinking Out Loud",
+      "text": "Oh, wait, I just realized something. It was in my pocket the whole time!",
+      "tone": "happy",
+      "voice": "female"
+    },
+    {
+      "id": "en-thinking-out-loud-013",
+      "lang": "en",
+      "category": "Thinking Out Loud",
+      "text": "I'm not sure whether it's a good idea or a terrible idea. Honestly, it could be both.",
+      "tone": "thinking",
+      "voice": "female"
+    }
+  ]
+}

@@ -18,9 +18,11 @@ export function encodeWav(samples: Float32Array, sampleRate: number, bits: 16 | 
 	v.setUint16(34, bits, true);
 	str(36, 'data');
 	v.setUint32(40, n * bytes, true);
-	const max = bits === 16 ? 32767 : 8388607;
+	const half = 1 << (bits - 1);
+	const max = half - 1;
 	for (let i = 0; i < n; i++) {
-		const q = Math.round(Math.max(-1, Math.min(1, samples[i])) * max);
+		const s = Math.max(-1, Math.min(1, samples[i]));
+		const q = Math.max(-half, Math.min(max, Math.round(s * half)));
 		const o = 44 + i * bytes;
 		if (bits === 16) v.setInt16(o, q, true);
 		else {

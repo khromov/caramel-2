@@ -1,6 +1,6 @@
 import { Gpu, type GpuOptions } from './gpu';
 import { Helpers } from './helpers';
-import { bf16ToF32 } from './math';
+import { bf16ToF32, type ScheduleName } from './math';
 import { AcousticModel, Generator, type CaramelConfig, type LoadProgress, type WeightFormat } from './model';
 import { Ops } from './ops';
 import { openSafetensors, type ByteSource } from './safetensors';
@@ -19,15 +19,20 @@ export interface EngineSources {
 export interface LoadOptions extends GpuOptions {
 	format?: WeightFormat;
 	progress?: LoadProgress;
+	signal?: AbortSignal;
 }
 
 export interface SpeakRequest {
 	text: string;
 	voice?: string;
 	style?: Style;
+	/** Free-text tone description (experimental); replaces the preset's text when set. */
+	toneText?: string;
 	seed?: number;
 	/** Flow steps. caramel.py uses 16 for files and 7 for streaming. */
 	steps?: number;
+	/** Guidance schedule (defaults to caramel.py's cosine125_180). */
+	schedule?: ScheduleName;
 	/** Stops generation after the current patch. */
 	signal?: AbortSignal;
 }
@@ -69,39 +74,69 @@ export class CaramelEngine {
 
 	static async load(gpuApi: GPU, src: EngineSources, opts: LoadOptions = {}): Promise<CaramelEngine> {
 		const gpu = await Gpu.create(gpuApi, opts);
-		const ops = new Ops(gpu);
-		const helpers = await Helpers.load(src.wasm);
-		helpers.loadTokenizer(src.tokenizer);
-		const [model, vocoder, voices] = await Promise.all([
-			openSafetensors(src.model),
-			openSafetensors(src.vocoder),
-			openSafetensors(src.voices)
-		]);
-		const vocBytes = [...vocoder.tensors.values()].reduce((a, t) => a + t.end - t.begin, 0);
-		let modelTotal = 0;
-		const p = opts.progress;
-		const am = await AcousticModel.load(gpu, ops, src.config, model, voices, opts.format ?? 'bf16', (l, t, label) => {
-			modelTotal = t;
-			p?.(l, t + vocBytes, label);
-		});
-		const voc = await Vocoder.load(gpu, ops, vocoder, src.config.vocoder_rates, (l) =>
-			p?.(modelTotal + l, modelTotal + vocBytes, 'vocoder')
-		);
-		await gpu.device.queue.onSubmittedWorkDone();
-		return new CaramelEngine(gpu, ops, helpers, am, voc);
+		try {
+			const ops = new Ops(gpu);
+			const helpers = await Helpers.load(src.wasm);
+			helpers.loadTokenizer(src.tokenizer);
+			const [model, vocoder, voices] = await Promise.all([
+				openSafetensors(src.model),
+				openSafetensors(src.vocoder),
+				openSafetensors(src.voices)
+			]);
+			const vocBytes = [...vocoder.tensors.values()].reduce((a, t) => a + t.end - t.begin, 0);
+			let modelTotal = 0;
+			const p = opts.progress;
+			const am = await AcousticModel.load(
+				gpu,
+				ops,
+				src.config,
+				model,
+				voices,
+				opts.format ?? 'bf16',
+				(l, t, label) => {
+					modelTotal = t;
+					p?.(l, t + vocBytes, label);
+				},
+				opts.signal
+			);
+			const voc = await Vocoder.load(
+				gpu,
+				ops,
+				vocoder,
+				src.config.vocoder_rates,
+				(l) => p?.(modelTotal + l, modelTotal + vocBytes, 'vocoder'),
+				opts.signal
+			);
+			await gpu.device.queue.onSubmittedWorkDone();
+			return new CaramelEngine(gpu, ops, helpers, am, voc);
+		} catch (e) {
+			gpu.destroy();
+			throw e;
+		}
 	}
 
 	get voices(): string[] {
 		return [...this.model.voices.keys()];
 	}
 
-	generator(cacheLen: number, steps: number): Generator {
-		const key = `${cacheLen}:${steps}`;
+	private static MAX_GENS = 2;
+
+	generator(cacheLen: number, steps: number, schedule: ScheduleName = 'cosine125_180'): Generator {
+		const key = `${cacheLen}:${steps}:${schedule}`;
 		let g = this.gens.get(key);
-		if (!g) {
-			g = new Generator(this.model, cacheLen, steps);
+		if (g) {
+			// Refresh LRU position.
+			this.gens.delete(key);
 			this.gens.set(key, g);
+			return g;
 		}
+		while (this.gens.size >= CaramelEngine.MAX_GENS) {
+			const oldestKey = this.gens.keys().next().value!;
+			this.gens.get(oldestKey)!.destroy();
+			this.gens.delete(oldestKey);
+		}
+		g = new Generator(this.model, cacheLen, steps, schedule);
+		this.gens.set(key, g);
 		return g;
 	}
 
@@ -130,17 +165,42 @@ export class CaramelEngine {
 		const style = req.style ?? 'normal';
 		const seed = req.seed ?? 697;
 		const steps = req.steps ?? 16;
+		const schedule = req.schedule ?? 'cosine125_180';
 		if (steps < 2) throw new Error('steps must be at least 2');
 		const t0 = performance.now();
-		const ids = promptIds(this.helpers, req.text, style);
+		const ids = promptIds(this.helpers, req.text, style, req.toneText);
 		const { prefixLen, cap, cacheLen } = this.model.limits(ids.length, voice);
-		const gen = this.generator(cacheLen, steps);
+		if (req.signal?.aborted) {
+			const t1 = performance.now();
+			yield {
+				type: 'done',
+				stats: { patches: 0, cap, stopped: false, seconds: 0, firstAudioMs: 0, totalMs: t1 - t0, prefillMs: 0, msPerPatch: 0 }
+			};
+			return;
+		}
+		const gen = this.generator(cacheLen, steps, schedule);
 		await gen.buildTables();
+		if (req.signal?.aborted) {
+			const t1 = performance.now();
+			yield {
+				type: 'done',
+				stats: { patches: 0, cap, stopped: false, seconds: 0, firstAudioMs: 0, totalMs: t1 - t0, prefillMs: 0, msPerPatch: 0 }
+			};
+			return;
+		}
 		gen.setNoise(this.noise(seed, cap));
 		const pre = await gen.prefill(ids, voice);
-		pre.encOut.destroy();
-		pre.resOut.destroy();
+		this.gpu.release(pre.encOut);
+		this.gpu.release(pre.resOut);
 		const tPrefill = performance.now();
+		if (req.signal?.aborted) {
+			const t1 = performance.now();
+			yield {
+				type: 'done',
+				stats: { patches: 0, cap, stopped: false, seconds: 0, firstAudioMs: 0, totalMs: t1 - t0, prefillMs: tPrefill - t0, msPerPatch: 0 }
+			};
+			return;
+		}
 		this.vstream.reset();
 		const vprog2 = this.vstream.program(8, gen.patches);
 		const vprog1 = this.vstream.program(4, gen.patches);
@@ -163,11 +223,12 @@ export class CaramelEngine {
 			pass.end();
 			return { cmd: enc.finish(), stopRead };
 		};
-		let next = encodePatch(0);
+		let next: { cmd: GPUCommandBuffer; stopRead: GPUBuffer } | null = encodePatch(0);
 		for (let i = 0; i < cap; i++) {
 			if (req.signal?.aborted) break;
 			this.ops.setPos(prefixLen + i, i);
-			const { cmd, stopRead } = next;
+			const { cmd, stopRead } = next!;
+			next = null;
 			dev.queue.submit([cmd]);
 			if (i + 1 < cap) next = encodePatch(i + 1);
 			await stopRead.mapAsync(GPUMapMode.READ);
@@ -202,7 +263,7 @@ export class CaramelEngine {
 			}
 			if (done) break;
 		}
-		next.stopRead.destroy();
+		next?.stopRead.destroy();
 		const t1 = performance.now();
 		yield {
 			type: 'done',
@@ -211,10 +272,10 @@ export class CaramelEngine {
 				cap,
 				stopped,
 				seconds: (n * this.model.cfg.patch_size * hop) / SAMPLE_RATE,
-				firstAudioMs: firstAudio - t0,
+				firstAudioMs: firstAudio ? firstAudio - t0 : 0,
 				totalMs: t1 - t0,
 				prefillMs: tPrefill - t0,
-				msPerPatch: (t1 - tPrefill) / n
+				msPerPatch: n > 0 ? (t1 - tPrefill) / n : 0
 			}
 		};
 	}
@@ -237,6 +298,9 @@ export class CaramelEngine {
 	}
 
 	destroy(): void {
+		for (const g of this.gens.values()) g.destroy();
+		this.gens.clear();
+		this.ops.arena.destroy();
 		this.gpu.destroy();
 	}
 }

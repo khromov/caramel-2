@@ -36,7 +36,7 @@ export async function engineSources() {
 		config: JSON.parse(await readFile(path.join(WEIGHTS, 'config.json'), 'utf8')) as CaramelConfig,
 		tokenizer: new Uint8Array(await readFile(path.join(WEIGHTS, 'tokenizer.json'))),
 		wasm: new Uint8Array(await readFile(WASM)),
-		model: await fileSource(path.join(WEIGHTS, 'model.safetensors')),
+		model: await fileSource(process.env.CARAMEL_MODEL ?? path.join(WEIGHTS, 'model.safetensors')),
 		vocoder: await fileSource(path.join(WEIGHTS, 'vocoder.safetensors')),
 		voices: await fileSource(path.join(WEIGHTS, 'voices.safetensors'))
 	};

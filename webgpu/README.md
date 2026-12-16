@@ -17,10 +17,12 @@ Open it in a desktop browser with WebGPU (Chrome or Edge). Press **Load**: the f
 
 Two weight formats, chosen in the UI:
 
-| | GPU memory | what you get |
-| --- | --- | --- |
-| **Reference (bf16)** | ~2.0 GB | the original weights, f32 math: the same take as `caramel.py` |
-| **Fast (int8)** | ~1.1 GB | weights quantised to 8 bits on the GPU at load; a little faster, very close takes |
+| | download | GPU memory | what you get |
+| --- | ---: | ---: | --- |
+| **Fast (int8)** | 1.5 GB | ~1.1 GB | 8-bit weights from [skhromov/caramel-2-int8](https://huggingface.co/skhromov/caramel-2-int8); a little faster, very close takes |
+| **Reference (bf16)** | 2.4 GB | ~2.0 GB | the original weights, f32 math: the same take as `caramel.py` |
+
+The int8 repo holds only re-encoded weights (made by `scripts/export-int8.ts` with the same GPU kernel the runtime uses to quantise on load, so the takes are identical either way); the other files come from the original repo and are shared between both formats in the browser cache.
 
 ## How it maps to caramel.py
 
@@ -42,6 +44,8 @@ Everything on the GPU computes in f32. bf16 weights stay bf16 in memory and are 
 - `ops.ts`: op recorder (linear layers, attention, RoPE, norms, vocoder convolutions).
 - `kernels.ts`: WGSL. The main linear kernels are a subgroup GEMV for one row and a register-tiled GEMM for 2+ rows (with split-K), each for bf16, f32, int8 and int4 weights.
 - `hub.ts`: Hugging Face download and OPFS cache. `engine.ts` is the public API.
+
+`src/lib/app/` is the UI-independent app layer on top: random takes and seed locking, tones (presets and custom descriptions), conversations (pasted scripts or line by line), the phrase library, WAV/MP3 export, and a mock engine (`?mock`) for working on UIs without a GPU. See its [README](src/lib/app/README.md).
 
 ## Snapshots
 

@@ -1,5 +1,5 @@
-import { Gpu, Program, cols, rows, view, type View } from './gpu';
-import { guidanceSchedule, ropeTables, sinEmb, bf16ToF32 } from './math';
+import { Gpu, Program, UniformArena, cols, rows, view, type View } from './gpu';
+import { guidanceSchedule, ropeTables, sinEmb, bf16ToF32, type ScheduleName } from './math';
 import { Ops, type Linear, type Pos, type Rope } from './ops';
 import { info, rawBytes, readF32, type SafeTensors } from './safetensors';
 import type { WFmt } from './kernels';
@@ -74,6 +74,17 @@ export interface LoadProgress {
 
 const MB = 1024 * 1024;
 
+const QUANT_SUFFIXES = [
+	'.self_attn.q_proj.weight', '.self_attn.k_proj.weight', '.self_attn.v_proj.weight', '.self_attn.o_proj.weight',
+	'.mlp.gate_proj.weight', '.mlp.up_proj.weight', '.mlp.down_proj.weight'
+];
+const QUANT_NAMES = new Set(['enc_to_lm_proj.weight', 'fusion_concat_proj.weight', 'stop_proj.weight']);
+
+/** Linear weights the quantised formats store in int8 (everything else stays bf16). */
+export function isQuantizedLinear(name: string): boolean {
+	return QUANT_NAMES.has(name) || QUANT_SUFFIXES.some((s) => name.endsWith(s));
+}
+
 /** Loads checkpoint tensors into GPU buffers, fusing q/k/v and gate/up like load_checkpoint. */
 class Loader {
 	private gpu: Gpu;
@@ -84,16 +95,22 @@ class Loader {
 	private st: SafeTensors;
 	private fmt: WeightFormat;
 	private progress?: LoadProgress;
+	private signal?: AbortSignal;
 	loaded = 0;
 	total = 0;
 
-	constructor(gpu: Gpu, ops: Ops, st: SafeTensors, fmt: WeightFormat, progress?: LoadProgress) {
+	constructor(gpu: Gpu, ops: Ops, st: SafeTensors, fmt: WeightFormat, progress?: LoadProgress, signal?: AbortSignal) {
 		this.gpu = gpu;
 		this.ops = ops;
 		this.st = st;
 		this.fmt = fmt;
 		this.progress = progress;
+		this.signal = signal;
 		for (const [name, t] of st.tensors) if (!name.startsWith('base_lm.embed_tokens')) this.total += t.end - t.begin;
+	}
+
+	private checkAbort() {
+		if (this.signal?.aborted) throw new DOMException('Loading cancelled', 'AbortError');
 	}
 
 	private tick(bytes: number, label: string) {
@@ -102,6 +119,7 @@ class Loader {
 	}
 
 	async f32(name: string): Promise<GPUBuffer> {
+		this.checkAbort();
 		const data = await readF32(this.st, name);
 		this.tick(info(this.st, name).end - info(this.st, name).begin, name);
 		return this.gpu.upload(data, name);
@@ -109,11 +127,32 @@ class Loader {
 
 	/** Linear from one or more [Ni, K] bf16 tensors stacked along N, optional bias. */
 	async linear(names: string[], bias?: string, fmt: WeightFormat = this.fmt): Promise<Linear> {
+		this.checkAbort();
 		const infos = names.map((n) => info(this.st, n));
 		const K = infos[0].shape[1];
 		const N = infos.reduce((a, t) => a + t.shape[0], 0);
 		let lin: Linear;
-		if (fmt === 'bf16') {
+		if (infos[0].dtype === 'I8') {
+			// Pre-quantised checkpoint (skhromov/caramel-2-int8): bytes go to the GPU as they are.
+			if (fmt !== 'q8') throw new Error(`${names[0]} is int8 in this checkpoint; load it with format "q8"`);
+			const G = GROUP.q8;
+			const w = this.gpu.buffer(N * K, names[0] + '.q');
+			const sc = this.gpu.buffer((N * K * 4) / G, names[0] + '.s');
+			let wo = 0;
+			let so = 0;
+			for (const n of names) {
+				const sInfo = info(this.st, `${n}_scale`);
+				if (sInfo.shape[1] * G !== K) throw new Error(`${n}_scale: group size is not ${G}`);
+				const wb = await rawBytes(this.st, n);
+				const sb = await rawBytes(this.st, `${n}_scale`);
+				this.gpu.write(w, wo, wb);
+				this.gpu.write(sc, so, sb);
+				wo += wb.byteLength;
+				so += sb.byteLength;
+				this.tick(wb.byteLength + sb.byteLength, n);
+			}
+			lin = { fmt: 'q8', N, K, G, w, scales: sc };
+		} else if (fmt === 'bf16') {
 			const w = this.gpu.buffer(N * K * 2, names[0]);
 			let off = 0;
 			for (let i = 0; i < names.length; i++) {
@@ -233,10 +272,11 @@ export class AcousticModel {
 		model: SafeTensors,
 		voices: SafeTensors,
 		format: WeightFormat = 'bf16',
-		progress?: LoadProgress
+		progress?: LoadProgress,
+		signal?: AbortSignal
 	): Promise<AcousticModel> {
 		const m = new AcousticModel(gpu, ops, cfg, model, format);
-		const L = new Loader(gpu, ops, model, format, progress);
+		const L = new Loader(gpu, ops, model, format, progress, signal);
 		const b = cfg.backbone;
 		const kvh = b.num_kv_heads;
 		m.base = await L.stack('base_lm', b, kvh, b.rms_eps);
@@ -413,9 +453,11 @@ export class Generator {
 	readonly flowProgram: Program;
 	/** AR step: encode x, advance both LMs, update lm_h / res_h. */
 	readonly arProgram: Program;
+	private arena: UniformArena;
+	private ownedBufs: GPUBuffer[] = [];
 	private tablesReady = false;
 
-	constructor(m: AcousticModel, cacheLen: number, steps: number) {
+	constructor(m: AcousticModel, cacheLen: number, steps: number, scheduleName: ScheduleName = 'cosine125_180') {
 		const g = m.gpu;
 		const c = m.cfg;
 		const b = c.backbone;
@@ -423,23 +465,37 @@ export class Generator {
 		this.cacheLen = cacheLen;
 		this.steps = steps;
 		this.maxPatches = cacheLen;
+		this.arena = new UniformArena(g);
+		const track = (buf: GPUBuffer) => {
+			this.ownedBufs.push(buf);
+			return buf;
+		};
 		const kvBytes = b.num_kv_heads * cacheLen * 128;
 		const mk = (n: number, label: string) =>
-			Array.from({ length: n }, (_, i) => ({ k: g.f32(kvBytes, `${label}k${i}`), v: g.f32(kvBytes, `${label}v${i}`) }));
+			Array.from({ length: n }, (_, i) => ({
+				k: track(g.f32(kvBytes, `${label}k${i}`)),
+				v: track(g.f32(kvBytes, `${label}v${i}`))
+			}));
 		this.baseCaches = mk(b.num_layers, 'base');
 		this.resCaches = mk(b.residual_layers, 'res');
 		const H = b.hidden_size;
 		const P = c.patch_size * c.feat_dim;
-		this.lmH = g.f32(H, 'lm_h');
-		this.resH = g.f32(H, 'res_h');
-		this.x = g.f32(P, 'x');
-		this.prefixCond = g.f32(P, 'prefix_cond');
-		this.patches = g.f32(this.maxPatches * P, 'patches');
-		this.noise = g.f32(this.maxPatches * P, 'noise');
-		this.stopFlags = g.f32(this.maxPatches, 'stop');
-		this.tEmbs = g.f32(steps * c.flow.hidden_size, 't_embs');
-		this.schedule = guidanceSchedule(steps);
-		[this.flowProgram, this.arProgram] = this.recordPatch();
+		this.lmH = track(g.f32(H, 'lm_h'));
+		this.resH = track(g.f32(H, 'res_h'));
+		this.x = track(g.f32(P, 'x'));
+		this.prefixCond = track(g.f32(P, 'prefix_cond'));
+		this.patches = track(g.f32(this.maxPatches * P, 'patches'));
+		this.noise = track(g.f32(this.maxPatches * P, 'noise'));
+		this.stopFlags = track(g.f32(this.maxPatches, 'stop'));
+		this.tEmbs = track(g.f32(steps * c.flow.hidden_size, 't_embs'));
+		this.schedule = guidanceSchedule(steps, scheduleName);
+		[this.flowProgram, this.arProgram] = m.ops.withArena(this.arena, () => this.recordPatch(track));
+	}
+
+	destroy(): void {
+		for (const b of this.ownedBufs) this.m.gpu.release(b);
+		this.ownedBufs = [];
+		this.arena.destroy();
 	}
 
 	/** Time-embedding table (time_mlp(sin_emb(t_j)) + delta_time_mlp(sin_emb(0))). */
@@ -455,18 +511,28 @@ export class Generator {
 		const sinBuf = g.upload(sin, 'sin_emb');
 		const h = g.f32((n + 1) * D, 'temb_h');
 		const dt0 = g.f32(D, 'dt0');
+		const arena = new UniformArena(g);
 		const prog = new Program();
 		const ops = m.ops;
-		ops.linear(prog, rows(view(sinBuf, D), n), m.est.dt1, rows(view(h, D), n), 1, { act: 'silu' });
-		ops.linear(prog, rows(view(h, D), n), m.est.dt2, view(dt0, D), 1);
-		ops.copy(prog, view(dt0, 0), view(this.tEmbs, D), n, D); // broadcast dt0 to every row
-		ops.linear(prog, view(sinBuf, D), m.est.t1, view(h, D), n, { act: 'silu' });
-		ops.linear(prog, view(h, D), m.est.t2, view(this.tEmbs, D), n, { acc: true });
-		await prog.run(g);
+		ops.withArena(arena, () => {
+			ops.linear(prog, rows(view(sinBuf, D), n), m.est.dt1, rows(view(h, D), n), 1, { act: 'silu' });
+			ops.linear(prog, rows(view(h, D), n), m.est.dt2, view(dt0, D), 1);
+			ops.copy(prog, view(dt0, 0), view(this.tEmbs, D), n, D); // broadcast dt0 to every row
+			ops.linear(prog, view(sinBuf, D), m.est.t1, view(h, D), n, { act: 'silu' });
+			ops.linear(prog, view(h, D), m.est.t2, view(this.tEmbs, D), n, { acc: true });
+		});
+		try {
+			await prog.run(g);
+		} finally {
+			g.release(sinBuf);
+			g.release(h);
+			g.release(dt0);
+			arena.destroy();
+		}
 		this.tablesReady = true;
 	}
 
-	private recordPatch(): [Program, Program] {
+	private recordPatch(track: (b: GPUBuffer) => GPUBuffer): [Program, Program] {
 		const m = this.m;
 		const ops = m.ops;
 		const g = m.gpu;
@@ -477,21 +543,25 @@ export class Generator {
 		const F = c.feat_dim;
 		const P = c.patch_size; // rows of a patch
 		let prog = new Program();
+		const trackScratch = (sc: StackScratch) => {
+			for (const buf of Object.values(sc)) track(buf);
+			return sc;
+		};
 
 		// ---- 1. stop flag from the lm_h that conditions this patch ----
-		const stopTmp = g.f32(H, 'stop_tmp');
-		const logits = g.f32(4, 'stop_logits');
+		const stopTmp = track(g.f32(H, 'stop_tmp'));
+		const logits = track(g.f32(4, 'stop_logits'));
 		ops.linear(prog, view(this.lmH, H), m.stopProj, view(stopTmp, H), 1, { act: 'silu', label: 'stop_proj' });
 		ops.linear(prog, view(stopTmp, H), m.stopHead, view(logits, 2), 1, { label: 'stop_head' });
 		ops.stop(prog, logits, this.stopFlags);
 
 		// ---- 2. flow matching: 11 tokens per sequence, cond + uncond batch ----
 		const SEQ = 2 + 1 + P + P; // mu(2), t, cond(4), x(4)
-		const ctx = g.f32(2 * SEQ * D, 'flow_ctx');
-		const seq = g.f32(2 * SEQ * D, 'flow_seq');
-		const normed = g.f32(2 * SEQ * D, 'flow_norm');
-		const vel = g.f32(2 * SEQ * F, 'vel');
-		const fsc = m.scratch(m.decoder, 2 * SEQ, 2 * m.decoder.heads * SEQ * SEQ);
+		const ctx = track(g.f32(2 * SEQ * D, 'flow_ctx'));
+		const seq = track(g.f32(2 * SEQ * D, 'flow_seq'));
+		const normed = track(g.f32(2 * SEQ * D, 'flow_norm'));
+		const vel = track(g.f32(2 * SEQ * F, 'vel'));
+		const fsc = trackScratch(m.scratch(m.decoder, 2 * SEQ, 2 * m.decoder.heads * SEQ * SEQ));
 		const ctxV = view(ctx, D);
 		ops.linear(prog, view(this.lmH, H), m.lmToDit, rows(ctxV, 0), 1, { label: 'lm_to_dit' });
 		ops.linear(prog, view(this.resH, H), m.resToDit, rows(ctxV, 1), 1, { label: 'res_to_dit' });
@@ -521,34 +591,35 @@ export class Generator {
 
 		// ---- 3. AR step: encode the patch, advance base LM, FSQ, fuse, advance residual LM ----
 		const E = c.encoder.hidden_size;
-		const encSeq = g.f32((P + 1) * E, 'enc_seq');
-		const encNorm = g.f32((P + 1) * E, 'enc_norm');
-		const esc = m.scratch(m.encoder, P + 1, m.encoder.heads * (P + 1) * (P + 1));
+		const encSeq = track(g.f32((P + 1) * E, 'enc_seq'));
+		const encNorm = track(g.f32((P + 1) * E, 'enc_norm'));
+		const esc = trackScratch(m.scratch(m.encoder, P + 1, m.encoder.heads * (P + 1) * (P + 1)));
 		ops.copy(prog, view(m.enc.special, 0), view(encSeq, E), 1, E);
 		ops.linear(prog, view(this.x, F), m.enc.inProj, rows(view(encSeq, E), 1), P, { label: 'enc_in' });
 		m.recordStack(prog, m.encoder, view(encSeq, E), view(encNorm, E), esc, {
 			B: 1, L: P + 1, rope: m.localRope, ropePos: 0, causal: false, past: 0, normRows: 1
 		});
-		const cat = g.f32(2 * H, 'cat');
+		const cat = track(g.f32(2 * H, 'cat'));
 		ops.linear(prog, view(encNorm, E), m.encToLm, cols(view(cat, 2 * H), H), 1, { label: 'enc_to_lm' });
 
-		const bx = g.f32(H, 'bx');
-		const bnorm = g.f32(H, 'bnorm');
-		const bsc = m.scratch(m.base, 1, m.base.heads * this.cacheLen);
+		const bx = track(g.f32(H, 'bx'));
+		const bnorm = track(g.f32(H, 'bnorm'));
+		const bsc = trackScratch(m.scratch(m.base, 1, m.base.heads * this.cacheLen));
 		ops.copy(prog, cols(view(cat, 2 * H), H), view(bx, H), 1, H);
 		m.recordStack(prog, m.base, view(bx, H), view(bnorm, H), bsc, {
 			B: 1, L: 1, rope: m.lmRope, ropePos: 'buf', causal: false, past: 0,
 			kv: { caches: this.baseCaches, len: this.cacheLen, pos: 'buf', S: this.cacheLen }
 		});
-		const fsqTmp = g.f32(c.fsq_dim, 'fsq');
-		ops.linear(prog, view(bnorm, H), m.fsqIn, view(fsqTmp, c.fsq_dim), 1, { act: 'fsq', label: 'fsq_in' });
+		const fsqTmp = track(g.f32(c.fsq_dim, 'fsq'));
+		ops.linear(prog, view(bnorm, H), m.fsqIn, view(fsqTmp, c.fsq_dim), 1, { act: 'fsq', fsqScale: c.fsq_scale, label: 'fsq_in' });
 		ops.linear(prog, view(fsqTmp, c.fsq_dim), m.fsqOut, view(this.lmH, H), 1, { label: 'fsq_out' });
 		ops.copy(prog, view(this.lmH, H), view(cat, 2 * H), 1, H);
 
-		const rx = g.f32(H, 'rx');
+		const rx = track(g.f32(H, 'rx'));
+		const resRope = b.residual_no_rope ? null : m.lmRope;
 		ops.linear(prog, view(cat, 2 * H), m.fusion, view(rx, H), 1, { label: 'fusion' });
 		m.recordStack(prog, m.residual, view(rx, H), view(this.resH, H), bsc, {
-			B: 1, L: 1, rope: null, ropePos: 0, causal: false, past: 0,
+			B: 1, L: 1, rope: resRope, ropePos: resRope ? 'buf' : 0, causal: false, past: 0,
 			kv: { caches: this.resCaches, len: this.cacheLen, pos: 'buf', S: this.cacheLen }
 		});
 		return [flowProg, prog];
@@ -585,30 +656,50 @@ export class Generator {
 		put(this.resCaches, v.rk, v.rv);
 
 		const emb = await m.embed(textIds);
-		const px = g.upload(emb, 'prefill_x');
 		const encOut = g.f32(L * 2 * H, 'enc_out'); // [L, 2H]: enc_out | zeros (fusion input)
-		const resIn = g.f32(L * H, 'res_in');
 		const resOut = g.f32(L * H, 'res_out');
-		const S = ref + L;
-		const sc = m.scratch(m.base, L, m.base.heads * L * S);
-		const prog = new Program();
-		m.recordStack(prog, m.base, view(px, H), view(encOut, 2 * H), sc, {
-			B: 1, L, rope: m.lmRope, ropePos: ref, causal: true, past: ref,
-			kv: { caches: this.baseCaches, len: this.cacheLen, pos: ref, S }
-		});
-		ops.linear(prog, view(encOut, 2 * H), m.fusion, view(resIn, H), L, { label: 'fusion' });
-		m.recordStack(prog, m.residual, view(resIn, H), view(resOut, H), sc, {
-			B: 1, L, rope: null, ropePos: 0, causal: true, past: ref,
-			kv: { caches: this.resCaches, len: this.cacheLen, pos: ref, S }
-		});
-		ops.copy(prog, rows(view(encOut, 2 * H), L - 1), view(this.lmH, H), 1, H);
-		ops.copy(prog, rows(view(resOut, H), L - 1), view(this.resH, H), 1, H);
+		// Chunk long prompts so attention scores stay well below maxStorageBufferBindingSize.
+		const maxStorage = g.device.limits.maxStorageBufferBindingSize;
+		const maxChunk = Math.max(1, Math.min(256, Math.floor((maxStorage * 0.75) / (m.base.heads * (ref + L) * 4))));
+		const resRope = b.residual_no_rope ? null : m.lmRope;
+
+		for (let off = 0; off < L; off += maxChunk) {
+			const c = Math.min(maxChunk, L - off);
+			const pos = ref + off;
+			const S = pos + c;
+			const px = g.upload(emb.subarray(off * H, (off + c) * H), 'prefill_x');
+			const resIn = g.f32(c * H, 'res_in');
+			const sc = m.scratch(m.base, c, m.base.heads * c * S);
+			const arena = new UniformArena(g);
+			const prog = new Program();
+			const encChunk = rows(view(encOut, 2 * H), off);
+			const resChunk = rows(view(resOut, H), off);
+			ops.withArena(arena, () => {
+				m.recordStack(prog, m.base, view(px, H), encChunk, sc, {
+					B: 1, L: c, rope: m.lmRope, ropePos: pos, causal: true, past: pos,
+					kv: { caches: this.baseCaches, len: this.cacheLen, pos, S }
+				});
+				ops.linear(prog, encChunk, m.fusion, view(resIn, H), c, { label: 'fusion' });
+				m.recordStack(prog, m.residual, view(resIn, H), resChunk, sc, {
+					B: 1, L: c, rope: resRope, ropePos: resRope ? pos : 0, causal: true, past: pos,
+					kv: { caches: this.resCaches, len: this.cacheLen, pos, S }
+				});
+				if (off + c === L) {
+					ops.copy(prog, rows(view(encOut, 2 * H), L - 1), view(this.lmH, H), 1, H);
+					ops.copy(prog, rows(view(resOut, H), L - 1), view(this.resH, H), 1, H);
+				}
+			});
+			try {
+				await prog.run(g);
+			} finally {
+				for (const buf of Object.values(sc)) g.release(buf);
+				g.release(px);
+				g.release(resIn);
+				arena.destroy();
+			}
+		}
 		// prefix_cond starts as zeros.
 		g.write(this.prefixCond, 0, new Float32Array(m.cfg.patch_size * m.cfg.feat_dim));
-		await prog.run(g);
-		for (const buf of Object.values(sc)) buf.destroy();
-		px.destroy();
-		resIn.destroy();
 		return { encOut, resOut, L };
 	}
 

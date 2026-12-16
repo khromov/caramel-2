@@ -1,0 +1,441 @@
+/* Crate: tokens and shared primitives. Every selector is scoped under .crate. */
+
+.crate {
+	--bg: #101114;
+	--surface: #191b20;
+	--surface-2: #22252c;
+	--surface-3: #2a2e36;
+	--line: #2d3038;
+	--text: #f2f2f3;
+	--text-2: #a6a9b2;
+	--text-3: #7d818c;
+	--primary: #f4b860;
+	--primary-fill: #f4b860;
+	--primary-text: #f4b860;
+	--on-primary: #17130c;
+	--primary-tint: rgba(244, 184, 96, 0.14);
+	--she: #ff8fa3;
+	--he: #7cc4ff;
+	--on-voice: #121318;
+	--error: #ff5c5c;
+	--error-tint: rgba(255, 92, 92, 0.14);
+	--warning: #ffb547;
+	--ok: #6fd39a;
+	--exp-bg: #3a2f12;
+	--exp-text: #f4b860;
+	--cover: #22252c;
+	--scrim: rgba(6, 7, 9, 0.66);
+	--shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+	--shadow-sm: 0 4px 14px rgba(0, 0, 0, 0.35);
+	--font-display: 'Bricolage Grotesque', 'Inter', system-ui, sans-serif;
+	--font-ui: 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif;
+	--font-mono: 'IBM Plex Mono', ui-monospace, 'SF Mono', Menlo, monospace;
+	--ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+
+	color-scheme: dark;
+	position: fixed;
+	inset: 0;
+	background: var(--bg);
+	color: var(--text);
+	font: 400 14px/1.45 var(--font-ui);
+	-webkit-font-smoothing: antialiased;
+	-moz-osx-font-smoothing: grayscale;
+	text-rendering: optimizeLegibility;
+}
+
+.crate[data-theme='light'] {
+	--bg: #f7f6f3;
+	--surface: #ffffff;
+	--surface-2: #f0eee9;
+	--surface-3: #e7e4dd;
+	--line: #e4e2dc;
+	--text: #15161a;
+	--text-2: #5c606b;
+	--text-3: #6e727c;
+	--primary: #b86e12;
+	--primary-fill: #9c5a0b;
+	--primary-text: #8f5408;
+	--on-primary: #ffffff;
+	--primary-tint: rgba(184, 110, 18, 0.1);
+	--she: #d63a5e;
+	--he: #1f78c8;
+	--on-voice: #ffffff;
+	--error: #c5281c;
+	--error-tint: rgba(197, 40, 28, 0.08);
+	--warning: #9a5a00;
+	--ok: #1f7a46;
+	--exp-bg: #fdf0d9;
+	--exp-text: #8a5200;
+	--cover: #22252c;
+	--scrim: rgba(20, 20, 24, 0.42);
+	--shadow: 0 12px 32px rgba(30, 25, 15, 0.14);
+	--shadow-sm: 0 4px 14px rgba(30, 25, 15, 0.1);
+	color-scheme: light;
+}
+
+.crate *,
+.crate *::before,
+.crate *::after {
+	box-sizing: border-box;
+}
+
+.crate button,
+.crate input,
+.crate textarea,
+.crate select {
+	font: inherit;
+	color: inherit;
+}
+
+.crate button {
+	cursor: pointer;
+	background: none;
+	border: 0;
+	padding: 0;
+	-webkit-tap-highlight-color: transparent;
+}
+.crate button:disabled {
+	cursor: not-allowed;
+}
+
+.crate a {
+	color: var(--primary-text);
+	text-underline-offset: 2px;
+}
+
+.crate :focus-visible {
+	outline: 2px solid var(--primary);
+	outline-offset: 2px;
+}
+
+.crate h1,
+.crate h2,
+.crate h3,
+.crate p {
+	margin: 0;
+}
+
+.crate .sr-only {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	padding: 0;
+	margin: -1px;
+	overflow: hidden;
+	clip: rect(0, 0, 0, 0);
+	white-space: nowrap;
+	border: 0;
+}
+
+.crate .mono {
+	font-family: var(--font-mono);
+	font-variant-numeric: tabular-nums;
+}
+
+.crate .eyebrow {
+	font: 600 11px/1.2 var(--font-ui);
+	letter-spacing: 0.09em;
+	text-transform: uppercase;
+	color: var(--text-2);
+}
+
+/* ---------- buttons ---------- */
+
+.crate .btn {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: 8px;
+	height: 40px;
+	padding: 0 18px;
+	border-radius: 999px;
+	font-weight: 600;
+	font-size: 14px;
+	white-space: nowrap;
+	transition:
+		background 140ms,
+		color 140ms,
+		box-shadow 140ms,
+		transform 140ms;
+}
+.crate .btn:active:not(:disabled) {
+	transform: scale(0.98);
+}
+.crate .btn-primary {
+	background: var(--primary-fill);
+	color: var(--on-primary);
+}
+.crate .btn-primary:hover:not(:disabled) {
+	box-shadow: 0 0 0 4px var(--primary-tint);
+}
+.crate .btn-ghost {
+	background: var(--surface-2);
+	color: var(--text);
+	box-shadow: inset 0 0 0 1px var(--line);
+}
+.crate .btn-ghost:hover:not(:disabled) {
+	background: var(--surface-3);
+}
+.crate .btn-quiet {
+	color: var(--text-2);
+	padding: 0 12px;
+}
+.crate .btn-quiet:hover:not(:disabled) {
+	color: var(--text);
+	background: var(--surface-2);
+}
+.crate .btn-danger {
+	background: var(--error);
+	color: #fff;
+}
+.crate .btn-sm {
+	height: 32px;
+	padding: 0 12px;
+	font-size: 13px;
+	gap: 6px;
+}
+.crate .btn:disabled {
+	opacity: 0.45;
+}
+
+.crate .icon-btn {
+	display: inline-grid;
+	place-items: center;
+	width: 36px;
+	height: 36px;
+	flex: none;
+	border-radius: 999px;
+	color: var(--text-2);
+	transition:
+		background 140ms,
+		color 140ms;
+}
+.crate .icon-btn:hover:not(:disabled) {
+	background: var(--surface-2);
+	color: var(--text);
+}
+.crate .icon-btn.sm {
+	width: 30px;
+	height: 30px;
+}
+.crate .icon-btn[aria-pressed='true'] {
+	color: var(--primary-text);
+}
+.crate .icon-btn:disabled {
+	opacity: 0.4;
+}
+
+/* round play button used on cards, rows and the player */
+.crate .play {
+	display: inline-grid;
+	place-items: center;
+	flex: none;
+	width: 44px;
+	height: 44px;
+	border-radius: 999px;
+	background: var(--text);
+	color: var(--bg);
+	transition:
+		transform 140ms var(--ease),
+		background 140ms;
+}
+.crate .play:hover:not(:disabled) {
+	transform: scale(1.06);
+	background: var(--primary-fill);
+	color: var(--on-primary);
+}
+.crate .play.active {
+	background: var(--primary-fill);
+	color: var(--on-primary);
+}
+.crate .play.sm {
+	width: 34px;
+	height: 34px;
+}
+.crate .play.muted {
+	background: var(--surface-2);
+	color: var(--text-3);
+	cursor: help;
+	transform: none;
+}
+
+/* ---------- badges, chips ---------- */
+
+.crate .exp {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	height: 20px;
+	padding: 0 7px;
+	border-radius: 999px;
+	background: var(--exp-bg);
+	color: var(--exp-text);
+	font: 600 10.5px/1 var(--font-ui);
+	letter-spacing: 0.06em;
+	text-transform: uppercase;
+	white-space: nowrap;
+	cursor: help;
+}
+
+.crate .chip {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	height: 32px;
+	padding: 0 14px;
+	border-radius: 999px;
+	background: var(--surface-2);
+	color: var(--text-2);
+	font-weight: 500;
+	font-size: 13px;
+	white-space: nowrap;
+	box-shadow: inset 0 0 0 1px var(--line);
+	transition:
+		background 140ms,
+		color 140ms;
+}
+.crate .chip:hover {
+	color: var(--text);
+}
+.crate .chip[aria-pressed='true'],
+.crate .chip[aria-checked='true'],
+.crate .chip[aria-current='true'] {
+	background: var(--text);
+	color: var(--bg);
+	box-shadow: none;
+}
+
+.crate .dot {
+	display: inline-block;
+	width: 8px;
+	height: 8px;
+	border-radius: 999px;
+	background: currentColor;
+	flex: none;
+}
+
+/* segmented control */
+.crate .seg {
+	display: inline-flex;
+	padding: 3px;
+	gap: 2px;
+	border-radius: 999px;
+	background: var(--surface-2);
+	box-shadow: inset 0 0 0 1px var(--line);
+}
+.crate .seg button {
+	height: 30px;
+	padding: 0 14px;
+	border-radius: 999px;
+	color: var(--text-2);
+	font-weight: 600;
+	font-size: 13px;
+	white-space: nowrap;
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+}
+.crate .seg button[aria-checked='true'],
+.crate .seg button[aria-pressed='true'] {
+	background: var(--text);
+	color: var(--bg);
+}
+
+/* inputs */
+.crate .field {
+	height: 40px;
+	padding: 0 14px;
+	border-radius: 12px;
+	border: 1px solid var(--line);
+	background: var(--surface);
+	color: var(--text);
+	outline: none;
+}
+.crate .field:focus-visible,
+.crate .field:focus {
+	outline: none;
+	border-color: var(--primary);
+	box-shadow: 0 0 0 3px var(--primary-tint);
+}
+.crate .field::placeholder,
+.crate textarea::placeholder {
+	color: var(--text-3);
+}
+
+/* popover menus (top layer) */
+.crate .menu {
+	position: fixed;
+	inset: auto;
+	margin: 0;
+	min-width: 200px;
+	max-width: min(340px, calc(100vw - 16px));
+	padding: 6px;
+	border: 1px solid var(--line);
+	border-radius: 14px;
+	background: var(--surface);
+	color: var(--text);
+	box-shadow: var(--shadow);
+	font: 400 14px/1.4 var(--font-ui);
+}
+.crate .menu-item {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	width: 100%;
+	min-height: 36px;
+	padding: 6px 10px;
+	border-radius: 9px;
+	text-align: left;
+	color: var(--text);
+}
+.crate .menu-item:hover:not(:disabled),
+.crate .menu-item:focus-visible {
+	background: var(--surface-2);
+	outline: none;
+}
+.crate .menu-item:disabled {
+	opacity: 0.45;
+}
+.crate .menu-item .meta {
+	margin-left: auto;
+	color: var(--text-2);
+	font: 400 12px/1 var(--font-mono);
+}
+.crate .menu-sep {
+	height: 1px;
+	margin: 6px 4px;
+	background: var(--line);
+}
+.crate .menu-label {
+	padding: 8px 10px 4px;
+}
+
+/* thin scrollbars */
+.crate .scroll {
+	scrollbar-width: thin;
+	scrollbar-color: var(--line) transparent;
+}
+
+/* pause chips in display text */
+.crate .pchip {
+	display: inline-block;
+	padding: 0.28em 0.55em;
+	margin: 0 0.1em;
+	border-radius: 999px;
+	background: var(--primary-tint);
+	color: var(--primary-text);
+	font: 600 0.62em/1 var(--font-mono);
+	vertical-align: 0.2em;
+	white-space: nowrap;
+	letter-spacing: 0.02em;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.crate *,
+	.crate *::before,
+	.crate *::after {
+		transition-duration: 0ms !important;
+		animation-duration: 0ms !important;
+		animation-iteration-count: 1 !important;
+	}
+}

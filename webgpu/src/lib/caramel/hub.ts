@@ -9,39 +9,54 @@ import wasmUrl from './caramel_helpers.wasm?url';
 
 export const REPO = 'naklecha/caramel-2';
 export const REVISION = 'c9d3330b16626cbbf49339387c67386326aed792';
-/** Byte sizes at REVISION; a cached file of any other size is downloaded again. */
-export const FILES = {
-	'config.json': 4171,
-	'tokenizer.json': 3676772,
-	'voices.safetensors': 1789343,
-	'vocoder.safetensors': 182957428,
-	'model.safetensors': 2201743416
-} as const;
-type FileName = keyof typeof FILES;
-export const TOTAL_BYTES = Object.values(FILES).reduce((a, b) => a + b, 0);
+/** Pre-quantised int8 weights (same format the runtime makes on load; see webgpu/README.md). */
+export const INT8_REPO = 'skhromov/caramel-2-int8';
+export const INT8_REVISION = '2624262071cd74e159ed652c9077440228de2179';
 
-const url = (name: string) => `https://huggingface.co/${REPO}/resolve/${REVISION}/${name}`;
+interface HubFile {
+	repo: string;
+	revision: string;
+	name: string;
+	/** Bytes at that revision; a cached file of any other size is downloaded again. */
+	size: number;
+}
+const base = (name: string, size: number): HubFile => ({ repo: REPO, revision: REVISION, name, size });
+const SHARED = {
+	config: base('config.json', 4171),
+	tokenizer: base('tokenizer.json', 3676772),
+	voices: base('voices.safetensors', 1789343),
+	vocoder: base('vocoder.safetensors', 182957428)
+};
+export type HubFormat = 'bf16' | 'q8';
+/** Files per weight format. The int8 model shares everything but the weights with the original. */
+export const FILES: Record<HubFormat, Record<keyof typeof SHARED | 'model', HubFile>> = {
+	bf16: { ...SHARED, model: base('model.safetensors', 2201743416) },
+	q8: { ...SHARED, model: { repo: INT8_REPO, revision: INT8_REVISION, name: 'model.safetensors', size: 1320977360 } }
+};
+export const totalBytes = (format: HubFormat) => Object.values(FILES[format]).reduce((a, f) => a + f.size, 0);
 
-async function cacheDir(): Promise<FileSystemDirectoryHandle> {
+const url = (f: HubFile) => `https://huggingface.co/${f.repo}/resolve/${f.revision}/${f.name}`;
+
+async function cacheDir(f: HubFile): Promise<FileSystemDirectoryHandle> {
 	const root = await navigator.storage.getDirectory();
-	return root.getDirectoryHandle(`caramel-2-${REVISION.slice(0, 12)}`, { create: true });
+	return root.getDirectoryHandle(`${f.repo.split('/')[1]}-${f.revision.slice(0, 12)}`, { create: true });
 }
 
 /** Return the cached file, downloading it first if it is missing or incomplete. */
-async function cachedFile(name: FileName, onBytes: (n: number) => void, signal?: AbortSignal): Promise<File> {
-	const dir = await cacheDir();
+async function cachedFile(f: HubFile, onBytes: (n: number) => void, signal?: AbortSignal): Promise<File> {
+	const dir = await cacheDir(f);
 	try {
-		const f = await (await dir.getFileHandle(name)).getFile();
-		if (f.size === FILES[name]) {
-			onBytes(f.size);
-			return f;
+		const file = await (await dir.getFileHandle(f.name)).getFile();
+		if (file.size === f.size) {
+			onBytes(file.size);
+			return file;
 		}
 	} catch {
 		/* not cached yet */
 	}
-	const res = await fetch(url(name), { signal });
-	if (!res.ok || !res.body) throw new Error(`Download of ${name} failed: HTTP ${res.status}`);
-	const handle = await dir.getFileHandle(name, { create: true });
+	const res = await fetch(url(f), { signal });
+	if (!res.ok || !res.body) throw new Error(`Download of ${f.name} failed: HTTP ${res.status}`);
+	const handle = await dir.getFileHandle(f.name, { create: true });
 	// createWritable writes to a swap file and commits on close, so an interrupted download
 	// never leaves a truncated file under the real name.
 	const out = await handle.createWritable();
@@ -55,37 +70,50 @@ async function cachedFile(name: FileName, onBytes: (n: number) => void, signal?:
 		}
 		await out.close();
 	} catch (e) {
+		await reader.cancel().catch(() => {});
 		await out.abort().catch(() => {});
 		throw e;
 	}
-	const f = await handle.getFile();
-	if (f.size !== FILES[name]) throw new Error(`${name}: expected ${FILES[name]} bytes, got ${f.size}`);
-	return f;
+	const file = await handle.getFile();
+	if (file.size !== f.size) throw new Error(`${f.name}: expected ${f.size} bytes, got ${file.size}`);
+	return file;
 }
 
 export function fileSource(file: Blob): ByteSource {
 	return {
 		size: file.size,
-		read: async (offset, length) => new Uint8Array(await file.slice(offset, offset + length).arrayBuffer())
+		read: async (offset, length) => {
+			if (offset < 0 || length < 0 || offset + length > file.size) {
+				throw new RangeError(`fileSource read [${offset}, ${offset + length}) out of bounds (size ${file.size})`);
+			}
+			return new Uint8Array(await file.slice(offset, offset + length).arrayBuffer());
+		}
 	};
 }
 
-export async function isCached(): Promise<boolean> {
-	try {
-		const dir = await cacheDir();
-		for (const [name, size] of Object.entries(FILES)) {
-			const f = await (await dir.getFileHandle(name)).getFile();
-			if (f.size !== size) return false;
+/** Bytes of `format` already in this browser's storage. */
+export async function cachedBytes(format: HubFormat): Promise<number> {
+	let n = 0;
+	for (const f of Object.values(FILES[format])) {
+		try {
+			const file = await (await (await cacheDir(f)).getFileHandle(f.name)).getFile();
+			if (file.size === f.size) n += f.size;
+		} catch {
+			/* missing */
 		}
-		return true;
-	} catch {
-		return false;
 	}
+	return n;
 }
 
+export async function isCached(format: HubFormat = 'bf16'): Promise<boolean> {
+	return (await cachedBytes(format)) === totalBytes(format);
+}
+
+/** Remove every cached Caramel-2 file from this browser. */
 export async function clearCache(): Promise<void> {
 	const root = await navigator.storage.getDirectory();
-	await root.removeEntry(`caramel-2-${REVISION.slice(0, 12)}`, { recursive: true }).catch(() => {});
+	const dirs = new Set(Object.values(FILES).flatMap((fs) => Object.values(fs).map((f) => `${f.repo.split('/')[1]}-${f.revision.slice(0, 12)}`)));
+	for (const d of dirs) await root.removeEntry(d, { recursive: true }).catch(() => {});
 }
 
 export interface HubProgress {
@@ -99,33 +127,56 @@ export async function loadEngine(
 ): Promise<CaramelEngine> {
 	if (!('gpu' in navigator)) throw new Error('This browser has no WebGPU. Try a recent Chrome or Edge on desktop.');
 	await navigator.storage.persist?.().catch(() => false);
+	const format: HubFormat = opts.format === 'q8' ? 'q8' : 'bf16';
+	const total = totalBytes(format);
 	let got = 0;
 	const tick = (n: number) => {
 		got += n;
-		opts.onProgress?.({ phase: 'download', loaded: got, total: TOTAL_BYTES });
+		opts.onProgress?.({ phase: 'download', loaded: got, total });
 	};
-	const names = Object.keys(FILES) as FileName[];
-	const files = Object.fromEntries(
-		await Promise.all(names.map(async (n) => [n, await cachedFile(n, tick, opts.signal)] as const))
-	) as Record<FileName, File>;
-	const [config, tokenizer, wasm] = await Promise.all([
-		files['config.json'].text().then((t) => JSON.parse(t) as CaramelConfig),
-		files['tokenizer.json'].arrayBuffer().then((b) => new Uint8Array(b)),
-		fetch(wasmUrl).then((r) => r.arrayBuffer())
-	]);
-	return CaramelEngine.load(
-		navigator.gpu,
-		{
-			config,
-			tokenizer,
-			wasm,
-			model: fileSource(files['model.safetensors']),
-			vocoder: fileSource(files['vocoder.safetensors']),
-			voices: fileSource(files['voices.safetensors'])
-		},
-		{
-			...opts,
-			progress: (loaded, total) => opts.onProgress?.({ phase: 'gpu', loaded, total })
-		}
-	);
+	const manifest = FILES[format];
+	const keys = Object.keys(manifest) as (keyof typeof manifest)[];
+	const linked = new AbortController();
+	const onExternalAbort = () => linked.abort();
+	if (opts.signal?.aborted) linked.abort();
+	else opts.signal?.addEventListener('abort', onExternalAbort, { once: true });
+	const tasks = keys.map(async (k) => [k, await cachedFile(manifest[k], tick, linked.signal)] as const);
+	let files: Record<keyof typeof manifest, File>;
+	try {
+		files = Object.fromEntries(await Promise.all(tasks)) as Record<keyof typeof manifest, File>;
+	} catch (e) {
+		linked.abort();
+		// Wait for sibling writers to abort cleanly so an immediate retry never races OPFS locks.
+		await Promise.allSettled(tasks);
+		opts.signal?.removeEventListener('abort', onExternalAbort);
+		throw e;
+	}
+	try {
+		const [config, tokenizer, wasm] = await Promise.all([
+			files.config.text().then((t) => JSON.parse(t) as CaramelConfig),
+			files.tokenizer.arrayBuffer().then((b) => new Uint8Array(b)),
+			fetch(wasmUrl, { signal: linked.signal }).then((r) => {
+				if (!r.ok) throw new Error(`Failed to load WASM helpers: HTTP ${r.status}`);
+				return r.arrayBuffer();
+			})
+		]);
+		return await CaramelEngine.load(
+			navigator.gpu,
+			{
+				config,
+				tokenizer,
+				wasm,
+				model: fileSource(files.model),
+				vocoder: fileSource(files.vocoder),
+				voices: fileSource(files.voices)
+			},
+			{
+				...opts,
+				signal: linked.signal,
+				progress: (loaded, total) => opts.onProgress?.({ phase: 'gpu', loaded, total })
+			}
+		);
+	} finally {
+		opts.signal?.removeEventListener('abort', onExternalAbort);
+	}
 }

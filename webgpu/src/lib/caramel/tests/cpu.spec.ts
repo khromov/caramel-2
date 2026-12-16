@@ -2,9 +2,12 @@ import { describe, expect, it } from 'vitest';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { Helpers } from '../helpers';
-import { promptIds, type Style } from '../text';
+import { encodeText, promptIds, type Style } from '../text';
 import { guidanceSchedule } from '../math';
 import { masterAudio } from '../master';
+import { encodeWav } from '../wav';
+import { Ops } from '../ops';
+import { memorySource, openSafetensors } from '../safetensors';
 import { compare } from './harness';
 import { CASES, FIXTURES, Fixture, WASM, WEIGHTS, haveWeights } from './harness';
 
@@ -60,5 +63,46 @@ describe.skipIf(!haveWeights)('CPU helpers vs caramel.py', () => {
 		const c = compare(got, await fx.f32('wav_master'));
 		expect(got.length).toBe(c.lenB);
 		expect(c.relL2).toBeLessThan(1e-6);
+	});
+
+	it('handles Object.prototype words and Python whitespace (NEL/BOM) in encodeText', async () => {
+		const h = await helpers();
+		for (const word of ['constructor', 'toString', 'valueOf']) {
+			const ids = encodeText(h, word);
+			expect(ids.every((id) => typeof id === 'number' && Number.isInteger(id))).toBe(true);
+		}
+		expect(encodeText(h, 'a\u0085b')).toEqual(encodeText(h, 'a b'));
+		expect(encodeText(h, '\uFEFFabc\uFEFF')).not.toEqual(encodeText(h, 'abc'));
+	});
+});
+
+describe('runtime utilities', () => {
+	it('encodes 16-bit and 24-bit WAV PCM matching soundfile scaling', () => {
+		const x = new Float32Array([-1.0, -0.5, 0.0, 0.5, 1.0]);
+		const w16 = encodeWav(x, 48000, 16);
+		const v16 = new DataView(w16.buffer, w16.byteOffset + 44);
+		expect(Array.from({ length: 5 }, (_, i) => v16.getInt16(i * 2, true))).toEqual([-32768, -16384, 0, 16384, 32767]);
+		const w24 = encodeWav(x, 48000, 24);
+		const vals24 = Array.from({ length: 5 }, (_, i) => {
+			const o = 44 + i * 3;
+			const u = w24[o] | (w24[o + 1] << 8) | (w24[o + 2] << 16);
+			return u >= 0x800000 ? u - 0x1000000 : u;
+		});
+		expect(vals24).toEqual([-8388608, -4194304, 0, 4194304, 8388607]);
+	});
+
+	it('falls back from wide tile when maxComputeWorkgroupStorageSize is 16 KiB', () => {
+		expect(Ops.tileShape(22, 8192, 1024, 80, 32768)).toMatchObject({ MQ: 6, NO: 2 });
+		expect(Ops.tileShape(22, 8192, 1024, 80, 16384)).toMatchObject({ MQ: 8, NO: 1 });
+	});
+
+	it('validates safetensors bounds and normalizes null __metadata__', async () => {
+		const header = new TextEncoder().encode(JSON.stringify({ __metadata__: null, a: { dtype: 'F32', shape: [1], data_offsets: [0, 4] } }));
+		const buf = new Uint8Array(8 + header.length + 4);
+		new DataView(buf.buffer).setBigUint64(0, BigInt(header.length), true);
+		buf.set(header, 8);
+		const st = await openSafetensors(memorySource(buf));
+		expect(st.metadata).toEqual({});
+		await expect(openSafetensors(memorySource(buf.subarray(0, 8 + header.length + 2)))).rejects.toThrow();
 	});
 });

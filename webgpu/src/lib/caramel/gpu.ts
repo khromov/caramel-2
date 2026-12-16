@@ -26,7 +26,7 @@ export class Gpu {
 	readonly timestamps: boolean;
 	readonly info: GPUAdapterInfo;
 	private pipelines = new Map<string, GPUComputePipeline>();
-	private owned: GPUBuffer[] = [];
+	private owned = new Set<GPUBuffer>();
 	/**
 	 * Keep the GPU instance and adapter reachable for the device's lifetime: with Dawn's Node
 	 * bindings, collecting their wrappers tears down the native instance under a live device.
@@ -97,8 +97,14 @@ export class Gpu {
 			usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST | extra,
 			label
 		});
-		this.owned.push(b);
+		this.owned.add(b);
 		return b;
+	}
+
+	/** Destroy an owned buffer immediately and drop it from the tracking set. */
+	release(b: GPUBuffer): void {
+		this.owned.delete(b);
+		b.destroy();
 	}
 
 	/** f32 storage buffer with room for `n` floats. */
@@ -155,7 +161,7 @@ export class Gpu {
 
 	destroy(): void {
 		for (const b of this.owned) b.destroy();
-		this.owned = [];
+		this.owned.clear();
 		this.device.destroy();
 	}
 }

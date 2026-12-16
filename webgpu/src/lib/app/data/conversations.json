@@ -1,0 +1,1229 @@
+{
+  "conversations": [
+    {
+      "id": "en-apartment",
+      "title": "The apartment",
+      "lang": "en",
+      "category": "Friends",
+      "lines": [
+        {
+          "speaker": "female",
+          "tone": "excited",
+          "text": "Wait, hold on... you actually got the apartment?"
+        },
+        {
+          "speaker": "male",
+          "tone": "happy",
+          "text": "I did. <p:500> I, um... I still can't believe it."
+        },
+        {
+          "speaker": "female",
+          "tone": "excited",
+          "text": "Okay, I need details. Is it the one with the big window?"
+        },
+        {
+          "speaker": "male",
+          "tone": "happy",
+          "text": "That's the one. And the landlord said I can even paint the walls."
+        },
+        {
+          "speaker": "female",
+          "tone": "thinking",
+          "text": "Please tell me you're not going with beige again."
+        },
+        {
+          "speaker": "male",
+          "tone": "thinking",
+          "text": "Well, I was thinking... maybe a very, very dark green?"
+        },
+        {
+          "speaker": "female",
+          "tone": "normal",
+          "text": "Oh. Okay, that's actually good. Fine, I'm coming over to help you paint."
+        },
+        {
+          "speaker": "male",
+          "tone": "happy",
+          "text": "Deal. But you're buying the pizza."
+        }
+      ]
+    },
+    {
+      "id": "en-surprise-party",
+      "title": "Hide, he's coming",
+      "lang": "en",
+      "category": "Friends",
+      "lines": [
+        {
+          "speaker": "female",
+          "tone": "serious",
+          "text": "Okay, he'll be here in ten minutes. Is everyone hidden?"
+        },
+        {
+          "speaker": "male",
+          "tone": "thinking",
+          "text": "Um, Sam is sitting on the cake. I think. It's hard to tell in the dark."
+        },
+        {
+          "speaker": "female",
+          "tone": "serious",
+          "text": "Get him off the cake. Right now."
+        },
+        {
+          "speaker": "male",
+          "tone": "normal",
+          "text": "Too late. <p:500> Okay, he's standing, and the cake's... mostly fine."
+        },
+        {
+          "speaker": "female",
+          "tone": "normal",
+          "text": "Shh, I hear the key in the door. Everybody be quiet."
+        },
+        {
+          "speaker": "male",
+          "tone": "shout",
+          "text": "Surprise! Happy birthday!"
+        },
+        {
+          "speaker": "female",
+          "tone": "happy",
+          "text": "Look at his face! He's totally speechless!"
+        },
+        {
+          "speaker": "male",
+          "tone": "happy",
+          "text": "That's the best part. Now, who wants cake?"
+        }
+      ]
+    },
+    {
+      "id": "en-wrong-exit",
+      "title": "Exploring, not lost",
+      "lang": "en",
+      "category": "Travel",
+      "lines": [
+        {
+          "speaker": "male",
+          "tone": "normal",
+          "text": "I think we missed the exit."
+        },
+        {
+          "speaker": "female",
+          "tone": "thinking",
+          "text": "You think? The sign said it was the next one, and that was twenty minutes ago."
+        },
+        {
+          "speaker": "male",
+          "tone": "serious",
+          "text": "I'm telling you, the map said straight on for another mile."
+        },
+        {
+          "speaker": "female",
+          "tone": "normal",
+          "text": "You're holding the map upside down."
+        },
+        {
+          "speaker": "male",
+          "tone": "thinking",
+          "text": "Oh. <p:500> Well, that explains why the ocean is on the wrong side."
+        },
+        {
+          "speaker": "female",
+          "tone": "happy",
+          "text": "Okay, we're not lost. We're just exploring."
+        },
+        {
+          "speaker": "male",
+          "tone": "happy",
+          "text": "I like that. Exploring. I'll write it in the travel journal."
+        },
+        {
+          "speaker": "female",
+          "tone": "excited",
+          "text": "Wait, look! Is that a pie shop? Pull over, pull over!"
+        }
+      ]
+    },
+    {
+      "id": "en-airport-gate",
+      "title": "Hold the door",
+      "lang": "en",
+      "category": "Travel",
+      "lines": [
+        {
+          "speaker": "female",
+          "tone": "excited",
+          "text": "We have eight minutes! Which way is the gate?"
+        },
+        {
+          "speaker": "male",
+          "tone": "thinking",
+          "text": "Um, I think it's left. Or right. The sign is blocked by a very large plant."
+        },
+        {
+          "speaker": "female",
+          "tone": "serious",
+          "text": "Why do airports do this to us?"
+        },
+        {
+          "speaker": "male",
+          "tone": "excited",
+          "text": "Wait, there! I see the gate! And the plane is still there!"
+        },
+        {
+          "speaker": "female",
+          "tone": "shout",
+          "text": "Hold the door! Please, hold the door!"
+        },
+        {
+          "speaker": "male",
+          "tone": "happy",
+          "text": "They're waving us in! We made it!"
+        },
+        {
+          "speaker": "female",
+          "tone": "happy",
+          "text": "I've never been so happy to be sweaty in my whole life."
+        }
+      ]
+    },
+    {
+      "id": "en-the-dog-ate-it",
+      "title": "The dog ate it",
+      "lang": "en",
+      "category": "Family",
+      "lines": [
+        {
+          "speaker": "female",
+          "tone": "serious",
+          "text": "Mom's going to ask about the cake. What are we going to say?"
+        },
+        {
+          "speaker": "male",
+          "tone": "thinking",
+          "text": "We could say... the dog ate it."
+        },
+        {
+          "speaker": "female",
+          "tone": "normal",
+          "text": "We don't have a dog."
+        },
+        {
+          "speaker": "male",
+          "tone": "normal",
+          "text": "Then we say the neighbor's dog ate it."
+        },
+        {
+          "speaker": "female",
+          "tone": "thinking",
+          "text": "Hm. That's... honestly almost believable."
+        },
+        {
+          "speaker": "male",
+          "tone": "excited",
+          "text": "Right? And then we say we tried to stop him!"
+        },
+        {
+          "speaker": "female",
+          "tone": "serious",
+          "text": "Or we could tell the truth, which is that you ate it at midnight."
+        },
+        {
+          "speaker": "male",
+          "tone": "normal",
+          "text": "Both of those options are bad. I prefer the dog."
+        },
+        {
+          "speaker": "female",
+          "tone": "happy",
+          "text": "Fine. But if she asks, I was asleep."
+        }
+      ]
+    },
+    {
+      "id": "en-grandmas-soup",
+      "title": "Grandma's soup",
+      "lang": "en",
+      "category": "Family",
+      "lines": [
+        {
+          "speaker": "male",
+          "tone": "normal",
+          "text": "Mom, how did Grandma make her soup? Mine tastes like hot water."
+        },
+        {
+          "speaker": "female",
+          "tone": "happy",
+          "text": "Oh, honey. Did you start with the onions? She always cooked them very, very slowly."
+        },
+        {
+          "speaker": "male",
+          "tone": "thinking",
+          "text": "I... I might have skipped that part. <p:500> Just a little."
+        },
+        {
+          "speaker": "female",
+          "tone": "normal",
+          "text": "That's the secret. Slow onions, a bay leaf, and patience."
+        },
+        {
+          "speaker": "male",
+          "tone": "serious",
+          "text": "Patience isn't really on my ingredient list."
+        },
+        {
+          "speaker": "female",
+          "tone": "happy",
+          "text": "Then call me, and I'll talk you through it. We'll make it together."
+        },
+        {
+          "speaker": "male",
+          "tone": "happy",
+          "text": "I'd like that. Thanks, Mom."
+        },
+        {
+          "speaker": "female",
+          "tone": "happy",
+          "text": "Anytime, sweetheart. Now, go and chop an onion."
+        }
+      ]
+    },
+    {
+      "id": "en-thermostat",
+      "title": "The thermostat treaty",
+      "lang": "en",
+      "category": "Family",
+      "lines": [
+        {
+          "speaker": "male",
+          "tone": "normal",
+          "text": "Are you cold? I can turn the heat up."
+        },
+        {
+          "speaker": "female",
+          "tone": "serious",
+          "text": "I'm not cold. I'm just wearing three sweaters for fun."
+        },
+        {
+          "speaker": "male",
+          "tone": "thinking",
+          "text": "Hm. I thought it was a fashion choice."
+        },
+        {
+          "speaker": "female",
+          "tone": "normal",
+          "text": "It's barely sixty degrees in here."
+        },
+        {
+          "speaker": "male",
+          "tone": "normal",
+          "text": "It's called saving money."
+        },
+        {
+          "speaker": "female",
+          "tone": "excited",
+          "text": "I will pay you money to turn it up!"
+        },
+        {
+          "speaker": "male",
+          "tone": "happy",
+          "text": "Okay, okay. Seventy. But that's my final offer."
+        },
+        {
+          "speaker": "female",
+          "tone": "happy",
+          "text": "Deal. You're an excellent negotiator."
+        }
+      ]
+    },
+    {
+      "id": "en-the-slides",
+      "title": "Wrong inbox",
+      "lang": "en",
+      "category": "Work",
+      "lines": [
+        {
+          "speaker": "female",
+          "tone": "normal",
+          "text": "Do you have the slides? The meeting starts in five minutes."
+        },
+        {
+          "speaker": "male",
+          "tone": "thinking",
+          "text": "Um, yes. Well, no. I mean, I have most of them."
+        },
+        {
+          "speaker": "female",
+          "tone": "serious",
+          "text": "Most of them?"
+        },
+        {
+          "speaker": "male",
+          "tone": "normal",
+          "text": "I may have, uh, emailed them to the wrong person. <p:500> A very nice woman in accounting."
+        },
+        {
+          "speaker": "female",
+          "tone": "thinking",
+          "text": "Okay. Okay, don't panic. I think I have a backup on my laptop."
+        },
+        {
+          "speaker": "male",
+          "tone": "excited",
+          "text": "You have a backup? You're a hero!"
+        },
+        {
+          "speaker": "female",
+          "tone": "happy",
+          "text": "Don't thank me yet. Just remember to breathe, and smile."
+        },
+        {
+          "speaker": "male",
+          "tone": "happy",
+          "text": "Breathe, smile, don't mention accounting. Got it."
+        }
+      ]
+    },
+    {
+      "id": "en-the-raise",
+      "title": "The big ask",
+      "lang": "en",
+      "category": "Work",
+      "lines": [
+        {
+          "speaker": "male",
+          "tone": "serious",
+          "text": "Thanks for meeting with me. I'd like to talk about my role here."
+        },
+        {
+          "speaker": "female",
+          "tone": "normal",
+          "text": "Of course. Please, go ahead."
+        },
+        {
+          "speaker": "male",
+          "tone": "thinking",
+          "text": "So, um... over the last year I've taken on a lot more. And I was hoping we could talk about a raise."
+        },
+        {
+          "speaker": "female",
+          "tone": "thinking",
+          "text": "<p:500> That's fair. I've noticed the extra work."
+        },
+        {
+          "speaker": "male",
+          "tone": "excited",
+          "text": "You have?"
+        },
+        {
+          "speaker": "female",
+          "tone": "happy",
+          "text": "I have. Let me talk to the director this week. I think we can make this happen."
+        },
+        {
+          "speaker": "male",
+          "tone": "happy",
+          "text": "Thank you. Honestly, I was so nervous."
+        },
+        {
+          "speaker": "female",
+          "tone": "normal",
+          "text": "It didn't show. Well, a little."
+        }
+      ]
+    },
+    {
+      "id": "en-lost-luggage",
+      "title": "Wedding suit, missing",
+      "lang": "en",
+      "category": "Customer Call",
+      "lines": [
+        {
+          "speaker": "female",
+          "tone": "normal",
+          "text": "Thank you for calling. How can I help you today?"
+        },
+        {
+          "speaker": "male",
+          "tone": "serious",
+          "text": "Hi, yes. My suitcase didn't arrive, and my wedding is tomorrow. My suit is in that bag."
+        },
+        {
+          "speaker": "female",
+          "tone": "serious",
+          "text": "Oh no, I'm so sorry. Let me look that up right away. Can I have your last name?"
+        },
+        {
+          "speaker": "male",
+          "tone": "normal",
+          "text": "Sure. It's Reyes."
+        },
+        {
+          "speaker": "female",
+          "tone": "thinking",
+          "text": "Okay, one moment... <p:500> I see it. It went to the wrong city, but it's on the next flight."
+        },
+        {
+          "speaker": "male",
+          "tone": "excited",
+          "text": "Really? When will it land?"
+        },
+        {
+          "speaker": "female",
+          "tone": "happy",
+          "text": "It lands at noon, and we'll deliver it straight to your hotel by two."
+        },
+        {
+          "speaker": "male",
+          "tone": "happy",
+          "text": "Oh, thank you. Thank you so much. You just saved my wedding."
+        },
+        {
+          "speaker": "female",
+          "tone": "happy",
+          "text": "That's what I'm here for. Congratulations!"
+        }
+      ]
+    },
+    {
+      "id": "en-wrong-pizza",
+      "title": "The adventurous pizza",
+      "lang": "en",
+      "category": "Customer Call",
+      "lines": [
+        {
+          "speaker": "male",
+          "tone": "normal",
+          "text": "Thanks for calling the pizza place. What can I get started for you?"
+        },
+        {
+          "speaker": "female",
+          "tone": "serious",
+          "text": "Hi. I'm calling about my order. I asked for a plain cheese pizza, and I got one with pineapple, olives and anchovies."
+        },
+        {
+          "speaker": "male",
+          "tone": "thinking",
+          "text": "Hmm, that's... that is a lot of toppings. <p:500> Let me check. Oh no."
+        },
+        {
+          "speaker": "female",
+          "tone": "normal",
+          "text": "Oh no, what?"
+        },
+        {
+          "speaker": "male",
+          "tone": "serious",
+          "text": "It looks like your order got swapped with a very adventurous customer down the street."
+        },
+        {
+          "speaker": "female",
+          "tone": "happy",
+          "text": "Is that what happened? Well, I hope they're enjoying my cheese."
+        },
+        {
+          "speaker": "male",
+          "tone": "happy",
+          "text": "I'll send a fresh pizza right now, free of charge, and you can keep the adventurous one."
+        },
+        {
+          "speaker": "female",
+          "tone": "excited",
+          "text": "Wait, really? Okay, that's honestly a great deal."
+        }
+      ]
+    },
+    {
+      "id": "en-bee-vote",
+      "title": "A vote with a dance",
+      "lang": "en",
+      "category": "Podcast",
+      "lines": [
+        {
+          "speaker": "female",
+          "tone": "happy",
+          "text": "Welcome back, everyone. Today I'm joined by a man who has spent ten years studying how bees make decisions."
+        },
+        {
+          "speaker": "male",
+          "tone": "happy",
+          "text": "Thanks for having me. And, um, just to be clear, the bees are a lot better at it than I am."
+        },
+        {
+          "speaker": "female",
+          "tone": "thinking",
+          "text": "Okay, I have to ask. How does a hive decide where to move?"
+        },
+        {
+          "speaker": "male",
+          "tone": "excited",
+          "text": "They hold a vote! Scouts fly out, come back and dance to show where they've been."
+        },
+        {
+          "speaker": "female",
+          "tone": "excited",
+          "text": "A dance vote? That's incredible!"
+        },
+        {
+          "speaker": "male",
+          "tone": "normal",
+          "text": "And the best dancer usually wins. The hive just follows the strongest signal."
+        },
+        {
+          "speaker": "female",
+          "tone": "happy",
+          "text": "So you're saying democracy, but with choreography."
+        },
+        {
+          "speaker": "male",
+          "tone": "happy",
+          "text": "Exactly. It would make our meetings a lot more fun."
+        }
+      ]
+    },
+    {
+      "id": "en-late-night-caller",
+      "title": "Long time listener",
+      "lang": "en",
+      "category": "Podcast",
+      "lines": [
+        {
+          "speaker": "male",
+          "tone": "normal",
+          "text": "It's one in the morning, and you're on the air. Who's out there tonight?"
+        },
+        {
+          "speaker": "female",
+          "tone": "normal",
+          "text": "Hi, um, hello. Long time listener, first time caller."
+        },
+        {
+          "speaker": "male",
+          "tone": "happy",
+          "text": "Welcome! What's keeping you up?"
+        },
+        {
+          "speaker": "female",
+          "tone": "thinking",
+          "text": "I just found my old cassette tapes in the attic. And I can't stop listening to them."
+        },
+        {
+          "speaker": "male",
+          "tone": "thinking",
+          "text": "What's on them?"
+        },
+        {
+          "speaker": "female",
+          "tone": "happy",
+          "text": "Me, at sixteen, singing very badly. <p:500> And my best friend, telling me to be quiet."
+        },
+        {
+          "speaker": "male",
+          "tone": "happy",
+          "text": "That's beautiful. Let's play something for her. What song should it be?"
+        },
+        {
+          "speaker": "female",
+          "tone": "excited",
+          "text": "Oh, definitely anything from that summer. She'd know."
+        }
+      ]
+    },
+    {
+      "id": "en-moon-rabbit",
+      "title": "The rabbit and the moon",
+      "lang": "en",
+      "category": "Bedtime Story",
+      "lines": [
+        {
+          "speaker": "female",
+          "tone": "normal",
+          "text": "Once upon a time, a little rabbit looked up and saw the moon. And the rabbit thought, I would like to visit."
+        },
+        {
+          "speaker": "male",
+          "tone": "thinking",
+          "text": "But how did he get up there?"
+        },
+        {
+          "speaker": "female",
+          "tone": "normal",
+          "text": "He asked the owl, who said, you must climb the tallest hill in the forest."
+        },
+        {
+          "speaker": "male",
+          "tone": "normal",
+          "text": "Was the hill very big?"
+        },
+        {
+          "speaker": "female",
+          "tone": "normal",
+          "text": "It was enormous. But the rabbit took one hop at a time, and never gave up."
+        },
+        {
+          "speaker": "male",
+          "tone": "happy",
+          "text": "And did he reach the moon?"
+        },
+        {
+          "speaker": "female",
+          "tone": "happy",
+          "text": "Almost. He reached the top of the hill, <p:500> and the moon was shining right on his nose. And that was enough."
+        },
+        {
+          "speaker": "male",
+          "tone": "normal",
+          "text": "I like that. Can we hear another one tomorrow?"
+        },
+        {
+          "speaker": "female",
+          "tone": "normal",
+          "text": "Of course. Now close your eyes. Goodnight."
+        }
+      ]
+    },
+    {
+      "id": "en-sleepy-dragon",
+      "title": "The dragon who couldn't sleep",
+      "lang": "en",
+      "category": "Bedtime Story",
+      "lines": [
+        {
+          "speaker": "male",
+          "tone": "normal",
+          "text": "Deep in a cave, there lived a dragon who could not sleep."
+        },
+        {
+          "speaker": "female",
+          "tone": "thinking",
+          "text": "Why couldn't he sleep?"
+        },
+        {
+          "speaker": "male",
+          "tone": "normal",
+          "text": "Because every time he closed his eyes, he heard a tiny noise. <p:500> Tap, tap, tap."
+        },
+        {
+          "speaker": "female",
+          "tone": "serious",
+          "text": "Was it a monster?"
+        },
+        {
+          "speaker": "male",
+          "tone": "happy",
+          "text": "No. It was a little mouse, knocking on the door to say goodnight."
+        },
+        {
+          "speaker": "female",
+          "tone": "happy",
+          "text": "Aw. What did the dragon say?"
+        },
+        {
+          "speaker": "male",
+          "tone": "normal",
+          "text": "He said, goodnight, little mouse. And he fell asleep, just like that."
+        },
+        {
+          "speaker": "female",
+          "tone": "normal",
+          "text": "That's a good ending. I'm almost asleep too."
+        },
+        {
+          "speaker": "male",
+          "tone": "normal",
+          "text": "Then close your eyes. Sweet dreams."
+        }
+      ]
+    },
+    {
+      "id": "en-sad-dolphin",
+      "title": "The sad dolphin",
+      "lang": "en",
+      "category": "Comedy",
+      "lines": [
+        {
+          "speaker": "female",
+          "tone": "serious",
+          "text": "I need to tell you something. I broke the office coffee machine."
+        },
+        {
+          "speaker": "male",
+          "tone": "excited",
+          "text": "No. No, no, no. Not the good one!"
+        },
+        {
+          "speaker": "female",
+          "tone": "thinking",
+          "text": "It's... it's the only one. I pressed the button, and it made a sound I've never heard before."
+        },
+        {
+          "speaker": "male",
+          "tone": "serious",
+          "text": "What kind of sound?"
+        },
+        {
+          "speaker": "female",
+          "tone": "normal",
+          "text": "Like... <p:500> a very sad dolphin."
+        },
+        {
+          "speaker": "male",
+          "tone": "thinking",
+          "text": "Okay. We have two options. We call the repair guy, or we leave a note saying the dolphin did it."
+        },
+        {
+          "speaker": "female",
+          "tone": "happy",
+          "text": "I vote for the dolphin."
+        },
+        {
+          "speaker": "male",
+          "tone": "happy",
+          "text": "Me too. Honestly, nobody will question it."
+        }
+      ]
+    },
+    {
+      "id": "en-farewell-tour",
+      "title": "Pizza's farewell tour",
+      "lang": "en",
+      "category": "Comedy",
+      "lines": [
+        {
+          "speaker": "female",
+          "tone": "happy",
+          "text": "Starting tomorrow, I'm eating healthy. Salads, smoothies, the whole thing."
+        },
+        {
+          "speaker": "male",
+          "tone": "thinking",
+          "text": "Tomorrow, huh. And what about tonight?"
+        },
+        {
+          "speaker": "female",
+          "tone": "normal",
+          "text": "Tonight is the farewell tour for pizza."
+        },
+        {
+          "speaker": "male",
+          "tone": "excited",
+          "text": "A farewell tour! Do I get a ticket?"
+        },
+        {
+          "speaker": "female",
+          "tone": "happy",
+          "text": "Front row. Extra cheese."
+        },
+        {
+          "speaker": "male",
+          "tone": "normal",
+          "text": "I'll be honest, this is the same speech you gave last Monday."
+        },
+        {
+          "speaker": "female",
+          "tone": "serious",
+          "text": "That was a different farewell tour. This one is real."
+        },
+        {
+          "speaker": "male",
+          "tone": "happy",
+          "text": "I'll bring the napkins."
+        }
+      ]
+    },
+    {
+      "id": "en-final-minute",
+      "title": "The final minute",
+      "lang": "en",
+      "category": "Sports",
+      "lines": [
+        {
+          "speaker": "male",
+          "tone": "excited",
+          "text": "And we're in the final minute of this championship game, folks, and the score is tied!"
+        },
+        {
+          "speaker": "female",
+          "tone": "excited",
+          "text": "The crowd is on their feet! This is why we love this sport!"
+        },
+        {
+          "speaker": "male",
+          "tone": "shout",
+          "text": "She's got the ball! She drives left, she's past the defender..."
+        },
+        {
+          "speaker": "female",
+          "tone": "shout",
+          "text": "Shoot it! Shoot it now!"
+        },
+        {
+          "speaker": "male",
+          "tone": "shout",
+          "text": "It's up, and it's good! It's good! They win the championship!"
+        },
+        {
+          "speaker": "female",
+          "tone": "excited",
+          "text": "I don't believe it! Look at the celebration on that bench!"
+        },
+        {
+          "speaker": "male",
+          "tone": "happy",
+          "text": "What a game. We'll remember that one for a long time."
+        },
+        {
+          "speaker": "female",
+          "tone": "happy",
+          "text": "Absolutely. From all of us here, thanks for watching."
+        }
+      ]
+    },
+    {
+      "id": "en-morning-run",
+      "title": "Race you to the bakery",
+      "lang": "en",
+      "category": "Sports",
+      "lines": [
+        {
+          "speaker": "female",
+          "tone": "normal",
+          "text": "Come on, only two more blocks. You can do it."
+        },
+        {
+          "speaker": "male",
+          "tone": "serious",
+          "text": "I can't feel my legs. Is that normal?"
+        },
+        {
+          "speaker": "female",
+          "tone": "happy",
+          "text": "That means it's working!"
+        },
+        {
+          "speaker": "male",
+          "tone": "thinking",
+          "text": "Hm. I thought it meant I should... stop."
+        },
+        {
+          "speaker": "female",
+          "tone": "excited",
+          "text": "No stopping! Look, the finish line, right there by the bakery!"
+        },
+        {
+          "speaker": "male",
+          "tone": "excited",
+          "text": "The bakery? Why didn't you say so earlier?"
+        },
+        {
+          "speaker": "female",
+          "tone": "happy",
+          "text": "Race you!"
+        },
+        {
+          "speaker": "male",
+          "tone": "shout",
+          "text": "Wait for me!"
+        }
+      ]
+    },
+    {
+      "id": "en-burnt-toast",
+      "title": "Charcoal bread",
+      "lang": "en",
+      "category": "Cooking",
+      "lines": [
+        {
+          "speaker": "female",
+          "tone": "serious",
+          "text": "Do you smell something burning?"
+        },
+        {
+          "speaker": "male",
+          "tone": "excited",
+          "text": "The bread! The bread's on fire!"
+        },
+        {
+          "speaker": "female",
+          "tone": "shout",
+          "text": "Open the window! Open all the windows!"
+        },
+        {
+          "speaker": "male",
+          "tone": "shout",
+          "text": "I'm trying! The smoke alarm is screaming at me!"
+        },
+        {
+          "speaker": "female",
+          "tone": "normal",
+          "text": "Okay. Okay. It's out. Nobody panic."
+        },
+        {
+          "speaker": "male",
+          "tone": "thinking",
+          "text": "That was supposed to be garlic bread."
+        },
+        {
+          "speaker": "female",
+          "tone": "happy",
+          "text": "It's charcoal bread now. A bold new recipe."
+        },
+        {
+          "speaker": "male",
+          "tone": "happy",
+          "text": "Well, I'm calling the pizza place."
+        }
+      ]
+    },
+    {
+      "id": "en-pancake-flip",
+      "title": "Pancake on the ceiling",
+      "lang": "en",
+      "category": "Cooking",
+      "lines": [
+        {
+          "speaker": "male",
+          "tone": "happy",
+          "text": "Okay, watch this. I'm going to flip the pancake in the air."
+        },
+        {
+          "speaker": "female",
+          "tone": "thinking",
+          "text": "Are you sure? That sounds ambitious."
+        },
+        {
+          "speaker": "male",
+          "tone": "excited",
+          "text": "I've been practicing. Three... two... one..."
+        },
+        {
+          "speaker": "female",
+          "tone": "excited",
+          "text": "Oh! It's on the ceiling."
+        },
+        {
+          "speaker": "male",
+          "tone": "normal",
+          "text": "It's, um... <p:500> it's stuck."
+        },
+        {
+          "speaker": "female",
+          "tone": "happy",
+          "text": "Honestly, it's a pretty nice shape. It looks a bit like a cloud."
+        },
+        {
+          "speaker": "male",
+          "tone": "thinking",
+          "text": "Should I get the ladder, or do we just call it art?"
+        },
+        {
+          "speaker": "female",
+          "tone": "happy",
+          "text": "Art. Definitely art. Now make another one, and keep it on the pan this time."
+        }
+      ]
+    },
+    {
+      "id": "en-turn-it-on",
+      "title": "Have you plugged it in",
+      "lang": "en",
+      "category": "Tech Support",
+      "lines": [
+        {
+          "speaker": "female",
+          "tone": "normal",
+          "text": "Tech support, this is Maya. What seems to be the problem?"
+        },
+        {
+          "speaker": "male",
+          "tone": "serious",
+          "text": "My computer won't start. I pressed the button, and nothing happened."
+        },
+        {
+          "speaker": "female",
+          "tone": "thinking",
+          "text": "Okay. Is the power cable plugged in? Sometimes it comes loose."
+        },
+        {
+          "speaker": "male",
+          "tone": "thinking",
+          "text": "Um, let me check. <p:500> Oh. It's... it's on the floor."
+        },
+        {
+          "speaker": "female",
+          "tone": "happy",
+          "text": "That happens more often than you'd think."
+        },
+        {
+          "speaker": "male",
+          "tone": "normal",
+          "text": "Okay, it's plugged in. It's... starting. It's starting!"
+        },
+        {
+          "speaker": "female",
+          "tone": "happy",
+          "text": "Wonderful. Is there anything else I can help you with?"
+        },
+        {
+          "speaker": "male",
+          "tone": "happy",
+          "text": "No. Thank you. And please never tell anyone about this."
+        },
+        {
+          "speaker": "female",
+          "tone": "happy",
+          "text": "Your secret is safe with me."
+        }
+      ]
+    },
+    {
+      "id": "en-first-pet",
+      "title": "Name of your first pet",
+      "lang": "en",
+      "category": "Tech Support",
+      "lines": [
+        {
+          "speaker": "male",
+          "tone": "serious",
+          "text": "I've locked myself out of my account, and I can't remember my password."
+        },
+        {
+          "speaker": "female",
+          "tone": "normal",
+          "text": "No problem. Let's reset it. Do you have access to your email?"
+        },
+        {
+          "speaker": "male",
+          "tone": "thinking",
+          "text": "I think so. Although... <p:500> the password to my email is the same password."
+        },
+        {
+          "speaker": "female",
+          "tone": "thinking",
+          "text": "Oh. I see. That's a little circular."
+        },
+        {
+          "speaker": "male",
+          "tone": "normal",
+          "text": "So what do I do?"
+        },
+        {
+          "speaker": "female",
+          "tone": "normal",
+          "text": "I'll verify your identity another way. Can you tell me the name of your first pet?"
+        },
+        {
+          "speaker": "male",
+          "tone": "happy",
+          "text": "Biscuit. He was a very good dog."
+        },
+        {
+          "speaker": "female",
+          "tone": "happy",
+          "text": "Perfect. You're all set. And please, pick a new password this time."
+        }
+      ]
+    },
+    {
+      "id": "en-diamond-and-dog",
+      "title": "The diamond and the dog",
+      "lang": "en",
+      "category": "Mystery",
+      "lines": [
+        {
+          "speaker": "female",
+          "tone": "serious",
+          "text": "The window was open, the lock wasn't broken, and the diamond is gone."
+        },
+        {
+          "speaker": "male",
+          "tone": "thinking",
+          "text": "Hmm, so whoever did it had a key. Or they were already inside."
+        },
+        {
+          "speaker": "female",
+          "tone": "normal",
+          "text": "That's what I'm thinking. Who was in the house last night?"
+        },
+        {
+          "speaker": "male",
+          "tone": "serious",
+          "text": "Only five of them. The butler, the cook, the gardener, the neighbor and the dog."
+        },
+        {
+          "speaker": "female",
+          "tone": "thinking",
+          "text": "The dog?"
+        },
+        {
+          "speaker": "male",
+          "tone": "excited",
+          "text": "The dog was found this morning, <p:500> wearing a very shiny collar."
+        },
+        {
+          "speaker": "female",
+          "tone": "excited",
+          "text": "Wait, wait. That's not a collar. That's the diamond!"
+        },
+        {
+          "speaker": "male",
+          "tone": "happy",
+          "text": "Case closed. Somebody get that dog a treat."
+        }
+      ]
+    },
+    {
+      "id": "en-footsteps",
+      "title": "Footsteps upstairs",
+      "lang": "en",
+      "category": "Mystery",
+      "lines": [
+        {
+          "speaker": "male",
+          "tone": "serious",
+          "text": "Did you hear that? Footsteps, upstairs."
+        },
+        {
+          "speaker": "female",
+          "tone": "serious",
+          "text": "The house has been empty for years. It's probably the wind."
+        },
+        {
+          "speaker": "male",
+          "tone": "normal",
+          "text": "Wind doesn't open doors, though."
+        },
+        {
+          "speaker": "female",
+          "tone": "thinking",
+          "text": "<p:500> Okay. That's a fair point. Let's go and look."
+        },
+        {
+          "speaker": "male",
+          "tone": "serious",
+          "text": "Stay behind me. Slowly."
+        },
+        {
+          "speaker": "female",
+          "tone": "shout",
+          "text": "Wait! Something just moved!"
+        },
+        {
+          "speaker": "male",
+          "tone": "excited",
+          "text": "It's a cat. It's just a cat."
+        },
+        {
+          "speaker": "female",
+          "tone": "normal",
+          "text": "A very large, very judgmental cat."
+        },
+        {
+          "speaker": "male",
+          "tone": "happy",
+          "text": "I think we've found the new owner."
+        }
+      ]
+    }
+  ]
+}

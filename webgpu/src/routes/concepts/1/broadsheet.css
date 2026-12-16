@@ -1,0 +1,243 @@
+/*
+ * Broadsheet: design tokens and the few shared typographic classes. Everything is scoped under
+ * .bs so nothing leaks to other pages; resets use :where() so component styles always win.
+ */
+.bs {
+	--paper: #f6f1e7;
+	--paper-2: #efe7d8;
+	--ink: #1b1a17;
+	--ink-2: #5e584d;
+	--hair: #d9d0bf;
+	--accent: #c8371d;
+	--tint: #f3d9cf;
+	--she: #c8371d;
+	--he: #1f4e79;
+	--ok: #2f6b3a;
+	--warn: #a8660b;
+	--warn-ink: #8a5208;
+	--err: #b42318;
+	--display: 'Fraunces', 'Iowan Old Style', 'Palatino Linotype', Georgia, serif;
+	--text: 'Newsreader', 'Iowan Old Style', 'Palatino Linotype', Georgia, serif;
+	--mono: 'IBM Plex Mono', ui-monospace, 'SF Mono', Menlo, monospace;
+	--max: 1120px;
+	--gutter: 32px;
+	--pad: 32px;
+	--mast: 64px;
+
+	color-scheme: light;
+	background: var(--paper);
+	color: var(--ink);
+	font: 400 17px/28px var(--text);
+	font-optical-sizing: auto;
+	min-height: 100dvh;
+	-webkit-font-smoothing: antialiased;
+	-moz-osx-font-smoothing: grayscale;
+	text-rendering: optimizeLegibility;
+	transition:
+		background-color 200ms ease,
+		color 200ms ease;
+}
+
+.bs[data-theme='night'] {
+	--paper: #14130f;
+	--paper-2: #1c1a15;
+	--ink: #ede6d6;
+	--ink-2: #a39c8c;
+	--hair: #34302a;
+	--accent: #ff6a4d;
+	--tint: #3a1e16;
+	--she: #ff6a4d;
+	--he: #7fb2e5;
+	--ok: #7cc08a;
+	--warn: #e0a040;
+	--warn-ink: #e0a040;
+	--err: #ff6b5e;
+	color-scheme: dark;
+}
+
+@media (max-width: 720px) {
+	.bs {
+		--pad: 20px;
+		--gutter: 20px;
+		--mast: 52px;
+	}
+}
+
+:where(.bs) *,
+:where(.bs) *::before,
+:where(.bs) *::after {
+	box-sizing: border-box;
+}
+:where(.bs) :is(h1, h2, h3, h4, p, ol, ul, figure, blockquote) {
+	margin: 0;
+}
+:where(.bs) :is(ol, ul) {
+	padding: 0;
+	list-style: none;
+}
+:where(.bs) button {
+	font: inherit;
+	color: inherit;
+	background: none;
+	border: 0;
+	padding: 0;
+	margin: 0;
+	cursor: pointer;
+	border-radius: 0;
+	text-align: inherit;
+}
+:where(.bs) button:disabled {
+	cursor: not-allowed;
+}
+:where(.bs) :is(input, textarea, select) {
+	font: inherit;
+	color: inherit;
+	border-radius: 0;
+}
+:where(.bs) a {
+	color: inherit;
+	text-decoration-line: underline;
+	text-decoration-thickness: 1px;
+	text-underline-offset: 0.18em;
+	text-decoration-color: color-mix(in srgb, currentColor 45%, transparent);
+}
+:where(.bs) a:hover {
+	text-decoration-color: var(--accent);
+}
+:where(.bs) kbd {
+	font: inherit;
+}
+
+:where(.bs) :focus-visible {
+	outline: 2px solid var(--accent);
+	outline-offset: 2px;
+}
+
+.bs ::selection {
+	background: color-mix(in srgb, var(--accent) 28%, transparent);
+}
+
+/* Small caps for labels: READ BY, FOOTNOTES, speaker names. */
+.bs .sc {
+	font-variant-caps: all-small-caps;
+	letter-spacing: 0.06em;
+}
+.bs .mono {
+	font-family: var(--mono);
+	font-variant-numeric: tabular-nums;
+}
+.bs .label {
+	font-family: var(--text);
+	font-size: 15px;
+	line-height: 20px;
+	color: var(--ink-2);
+	font-variant-caps: all-small-caps;
+	letter-spacing: 0.08em;
+	font-weight: 500;
+}
+
+/* Text links that are buttons: words do the work. */
+.bs .tl {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	color: var(--ink);
+	text-decoration-line: underline;
+	text-decoration-thickness: 1px;
+	text-underline-offset: 0.22em;
+	text-decoration-color: transparent;
+	transition: text-decoration-color 120ms ease, color 120ms ease;
+	min-height: 28px;
+}
+.bs .tl:hover:not(:disabled) {
+	text-decoration-color: var(--accent);
+}
+.bs .tl:disabled {
+	color: var(--ink-2);
+	opacity: 0.55;
+}
+
+.bs .icon-btn {
+	display: inline-grid;
+	place-items: center;
+	width: 32px;
+	height: 32px;
+	color: var(--ink);
+	transition: color 120ms ease, background-color 120ms ease;
+}
+.bs .icon-btn:hover:not(:disabled) {
+	background: color-mix(in srgb, var(--ink) 7%, transparent);
+}
+.bs .icon-btn:disabled {
+	opacity: 0.4;
+}
+
+/* The experimental badge: the only rounded thing besides the Speak pill. */
+.bs .exp {
+	display: inline-block;
+	border: 1px solid var(--accent);
+	color: var(--accent);
+	border-radius: 2px;
+	padding: 0 5px;
+	font: 500 11px/16px var(--text);
+	font-variant-caps: all-small-caps;
+	letter-spacing: 0.08em;
+	font-size: 13px;
+	white-space: nowrap;
+	vertical-align: 0.1em;
+	cursor: help;
+}
+
+.bs .wrap {
+	max-width: calc(var(--max) + 2 * var(--pad));
+	margin: 0 auto;
+	padding: 0 var(--pad);
+}
+
+.bs .sr-only {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	padding: 0;
+	margin: -1px;
+	overflow: hidden;
+	clip: rect(0 0 0 0);
+	white-space: nowrap;
+	border: 0;
+}
+
+/* Erratum: the error box. */
+.bs .erratum {
+	border: 1px solid var(--err);
+	padding: 16px 20px;
+	display: grid;
+	gap: 6px;
+}
+.bs .erratum > .sc,
+.bs .erratum .head {
+	color: var(--err);
+	font-weight: 600;
+	letter-spacing: 0.1em;
+}
+
+.bs .warn-text {
+	color: var(--warn-ink);
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.bs *,
+	.bs *::before,
+	.bs *::after {
+		animation-duration: 0.01ms !important;
+		animation-iteration-count: 1 !important;
+		transition-duration: 0.01ms !important;
+		scroll-behavior: auto !important;
+	}
+}
+
+/* The theme cross-fade (View Transitions), only while this page switches editions. */
+:root.bs-theme-fade::view-transition-old(root),
+:root.bs-theme-fade::view-transition-new(root) {
+	animation-duration: 200ms;
+	animation-timing-function: ease;
+}

@@ -149,7 +149,14 @@ export function masterAudio(audio: Float32Array, rate = 48000, targetLufs = -16.
 	for (let it = 0; it < 3; it++) {
 		const factor = 10.0 ** (gain / 20.0);
 		const trim = peaks.map((p) => Math.min(0.0, 20.0 * Math.log10(ceiling / Math.max(p * factor, 1e-9))));
-		if (Math.min(...trim) < 0.0) {
+		let needsLimit = false;
+		for (let i = 0; i < trim.length; i++) {
+			if (trim[i] < 0.0) {
+				needsLimit = true;
+				break;
+			}
+		}
+		if (needsLimit) {
 			const smooth = gaussianFilter(minFilter(trim), 4, 2.5);
 			out = new Float64Array(y.length);
 			const lastIdx = smooth.length - 1;

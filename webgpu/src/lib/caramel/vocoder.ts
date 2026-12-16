@@ -53,12 +53,20 @@ export class Vocoder {
 		this.hop = rates.reduce((a, b) => a * b, 1);
 	}
 
-	static async load(gpu: Gpu, ops: Ops, st: SafeTensors, rates: number[], progress?: VocoderLoadProgress): Promise<Vocoder> {
+	static async load(
+		gpu: Gpu,
+		ops: Ops,
+		st: SafeTensors,
+		rates: number[],
+		progress?: VocoderLoadProgress,
+		signal?: AbortSignal
+	): Promise<Vocoder> {
 		const v = new Vocoder(gpu, ops, rates);
 		let loaded = 0;
 		let total = 0;
 		for (const t of st.tensors.values()) total += t.end - t.begin;
 		const f = async (name: string) => {
+			if (signal?.aborted) throw new DOMException('Loading cancelled', 'AbortError');
 			const d = await readF32(st, name);
 			loaded += d.byteLength;
 			progress?.(loaded, total);

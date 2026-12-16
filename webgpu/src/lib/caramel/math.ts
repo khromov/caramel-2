@@ -46,15 +46,16 @@ export function ropeTables(
 	return { cos, sin };
 }
 
-export const SCHEDULES: Record<string, ['cosine' | 'linear' | 'flat', number, number]> = {
+export const SCHEDULES = {
 	cosine125_180: ['cosine', 1.25, 1.8],
 	cosine130_185: ['cosine', 1.3, 1.85],
 	linear120_185: ['linear', 1.2, 1.85],
 	flat125: ['flat', 1.25, 1.25]
-};
+} as const satisfies Record<string, readonly ['cosine' | 'linear' | 'flat', number, number]>;
+export type ScheduleName = keyof typeof SCHEDULES;
 
 /** caramel._guidance_schedule: time grid t (n+1), guidance weights w (n), and `zero`. */
-export function guidanceSchedule(nSteps: number, name = 'cosine125_180') {
+export function guidanceSchedule(nSteps: number, name: ScheduleName = 'cosine125_180') {
 	const [kind, lo, hi] = SCHEDULES[name];
 	const t = new Float32Array(nSteps + 1);
 	const step = -1 / nSteps;

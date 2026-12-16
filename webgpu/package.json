@@ -39,5 +39,8 @@
 		"vite": "^8.3.8",
 		"vitest": "^5.1.0",
 		"webgpu": "^0.6.2"
+	},
+	"dependencies": {
+		"wasm-media-encoders": "^0.7.0"
 	}
 }

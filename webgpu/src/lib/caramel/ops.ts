@@ -35,7 +35,7 @@ function grid1(n: number, per: number): Grid {
  */
 export class Ops {
 	readonly gpu: Gpu;
-	readonly arena: UniformArena;
+	arena: UniformArena;
 	readonly pos: GPUBuffer;
 	/** Tuning knobs for the skinny linear kernel (rows per thread by M). */
 	rpt = (M: number) => (M === 1 ? 4 : 2);
@@ -51,6 +51,17 @@ export class Ops {
 		this.arena = new UniformArena(gpu);
 		this.pos = gpu.buffer(16, 'pos');
 		this.part = gpu.f32(Ops.PART_FLOATS, 'splitk_part');
+	}
+
+	/** Run `fn` allocating uniforms from `arena` instead of the persistent arena. */
+	withArena<T>(arena: UniformArena, fn: () => T): T {
+		const prev = this.arena;
+		this.arena = arena;
+		try {
+			return fn();
+		} finally {
+			this.arena = prev;
+		}
 	}
 
 	setPos(arPos: number, patch: number): void {
@@ -74,7 +85,7 @@ export class Ops {
 		lin: Linear,
 		y: View,
 		M: number,
-		o: { act?: K.Act; acc?: boolean; label?: string } = {}
+		o: { act?: K.Act; acc?: boolean; label?: string; fsqScale?: number } = {}
 	): void {
 		const act = o.act ?? 'none';
 		const acc = !!o.acc;
@@ -88,14 +99,14 @@ export class Ops {
 			return;
 		}
 		if (M >= 2) {
-			this.tiled(prog, x, lin, y, M, act, acc, label);
+			this.tiled(prog, x, lin, y, M, act, acc, label, o.fsqScale);
 			return;
 		}
 		const MT = Ops.pickMT(M);
 		const RPT = this.rpt(M);
 		const align = lin.fmt === 'q4' ? 8 : lin.fmt === 'q8' ? 4 : 2;
 		if (x.stride % align || x.off % align) throw new Error(`${label}: x view not ${align}-aligned`);
-		const code = K.linearWGSL({ fmt: lin.fmt, MT, RPT, bias: !!lin.bias, act, acc, sg: this.gpu.subgroups, G: lin.G });
+		const code = K.linearWGSL({ fmt: lin.fmt, MT, RPT, bias: !!lin.bias, act, acc, sg: this.gpu.subgroups, G: lin.G, fsqScale: o.fsqScale });
 		const u = this.arena.alloc([M, lin.N, lin.K, x.stride, x.off, y.stride, y.off, 0]);
 		const b: (GPUBuffer | GPUBufferBinding)[] = [u, x.buf, lin.w, y.buf];
 		if (lin.scales) b.push(lin.scales);
@@ -104,9 +115,10 @@ export class Ops {
 	}
 
 	/** Pick tile shape and split-K for an M x N x K product. */
-	static tileShape(M: number, N: number, K: number, targetWgs: number) {
-		// A 24-row tile with 4x8 per thread wins for wide outputs when M fits (the flow's M=22).
-		const wide = M > 16 && M <= 24 && N >= 4096;
+	static tileShape(M: number, N: number, K: number, targetWgs: number, maxWgStorage = 32768) {
+		// A 24-row tile with 4x8 per thread wins for wide outputs when M fits (the flow's M=22),
+		// but needs 32*6*16 + 32*33*16 = 19,968 B of workgroup storage (> WebGPU's 16 KiB baseline).
+		const wide = M > 16 && M <= 24 && N >= 4096 && maxWgStorage >= 19968;
 		const MQ = wide ? 6 : 8;
 		const NO = wide ? 2 : 1;
 		const nT = Math.ceil(N / (64 * NO));
@@ -119,12 +131,13 @@ export class Ops {
 		return { MQ, NO, nT, mT, splits, kPer };
 	}
 
-	private tiled(prog: Program, x: View, lin: Linear, y: View, M: number, act: K.Act, acc: boolean, label: string) {
+	private tiled(prog: Program, x: View, lin: Linear, y: View, M: number, act: K.Act, acc: boolean, label: string, fsqScale?: number) {
 		if (lin.K % 32) throw new Error(`${label}: K=${lin.K} not a multiple of 32`);
-		const { MQ, NO, nT, mT, splits, kPer } = Ops.tileShape(M, lin.N, lin.K, this.targetWgs);
+		const maxWg = this.gpu.device.limits.maxComputeWorkgroupStorageSize;
+		const { MQ, NO, nT, mT, splits, kPer } = Ops.tileShape(M, lin.N, lin.K, this.targetWgs, maxWg);
 		const split = splits > 1;
 		if (split && splits * M * lin.N > Ops.PART_FLOATS) throw new Error(`${label}: split-K scratch too small`);
-		const code = K.tiledWGSL({ fmt: lin.fmt, bias: !!lin.bias, act, acc, split, MQ, NO, G: lin.G });
+		const code = K.tiledWGSL({ fmt: lin.fmt, bias: !!lin.bias, act, acc, split, MQ, NO, G: lin.G, fsqScale });
 		const u = this.arena.alloc([M, lin.N, lin.K, x.stride, x.off, y.stride, y.off, kPer]);
 		const b: (GPUBuffer | GPUBufferBinding)[] = [u, x.buf, lin.w, split ? this.part : y.buf];
 		if (lin.scales) b.push(lin.scales);
@@ -134,7 +147,7 @@ export class Ops {
 			const ur = this.arena.alloc([M, lin.N, splits, y.stride, y.off, 0, 0, 0]);
 			const rb: (GPUBuffer | GPUBufferBinding)[] = [ur, this.part, y.buf];
 			if (lin.bias) rb.push(lin.bias);
-			this.d(prog, K.splitReduceWGSL({ bias: !!lin.bias, act, acc }), `${label} reduce`, rb, [ceil(lin.N, 256), M, 1]);
+			this.d(prog, K.splitReduceWGSL({ bias: !!lin.bias, act, acc, fsqScale }), `${label} reduce`, rb, [ceil(lin.N, 256), M, 1]);
 		}
 	}
 
@@ -221,13 +234,13 @@ export class Ops {
 		]);
 		this.d(prog, K.attnScoresWGSL, 'attn_scores', [us, a.qkv.buf, k.buf, a.scores, this.pos], [
 			ceil(a.S, 64),
-			a.L * a.H,
-			a.B
+			a.L,
+			a.B * a.H
 		]);
 		const up = this.arena.alloc([
 			a.L, a.S, a.H, group, v.s, v.o, v.b, v.h, a.out.stride, a.out.off, a.usePos ? 1 : 0, 0, 0, 0, 0, 0
 		]);
-		this.d(prog, K.attnPvWGSL, 'attn_pv', [up, a.scores, v.buf, a.out.buf, this.pos], [a.L * a.H, a.B, 1]);
+		this.d(prog, K.attnPvWGSL, 'attn_pv', [up, a.scores, v.buf, a.out.buf, this.pos], [a.L, a.H, a.B]);
 	}
 
 	siluMul(prog: Program, gu: GPUBuffer, out: GPUBuffer, M: number, I: number): void {

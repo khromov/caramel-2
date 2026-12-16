@@ -19,23 +19,33 @@ export interface SafeTensors {
 }
 
 export async function openSafetensors(source: ByteSource): Promise<SafeTensors> {
+	if (source.size < 8) throw new Error('Invalid safetensors file: truncated header length');
 	const head = await source.read(0, 8);
-	const n = Number(new DataView(head.buffer, head.byteOffset, 8).getBigUint64(0, true));
-	const json = JSON.parse(new TextDecoder().decode(await source.read(8, n)));
+	if (head.byteLength < 8) throw new Error('Invalid safetensors file: truncated header length');
+	const nBig = new DataView(head.buffer, head.byteOffset, 8).getBigUint64(0, true);
+	if (nBig > BigInt(source.size - 8)) throw new Error('Invalid safetensors file: header exceeds file size');
+	const n = Number(nBig);
+	const headerBytes = await source.read(8, n);
+	if (headerBytes.byteLength < n) throw new Error('Invalid safetensors file: truncated header');
+	const json = JSON.parse(new TextDecoder().decode(headerBytes));
 	const base = 8 + n;
 	const tensors = new Map<string, TensorInfo>();
 	let metadata: Record<string, string> = {};
 	for (const [name, v] of Object.entries(json)) {
 		if (name === '__metadata__') {
-			metadata = v as Record<string, string>;
+			metadata = v && typeof v === 'object' ? (v as Record<string, string>) : {};
 			continue;
 		}
 		const t = v as { dtype: string; shape: number[]; data_offsets: [number, number] };
+		const [lo, hi] = t.data_offsets;
+		if (lo < 0 || hi < lo || base + hi > source.size) {
+			throw new Error(`Invalid safetensors tensor offsets for ${name}`);
+		}
 		tensors.set(name, {
 			dtype: t.dtype,
 			shape: t.shape,
-			begin: base + t.data_offsets[0],
-			end: base + t.data_offsets[1]
+			begin: base + lo,
+			end: base + hi
 		});
 	}
 	return { source, tensors, metadata };
