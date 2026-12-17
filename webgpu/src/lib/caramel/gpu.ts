@@ -27,6 +27,8 @@ export class Gpu {
 	readonly info: GPUAdapterInfo;
 	private pipelines = new Map<string, GPUComputePipeline>();
 	private owned = new Set<GPUBuffer>();
+	private _liveBytes = 0;
+	private _peakBytes = 0;
 	/**
 	 * Keep the GPU instance and adapter reachable for the device's lifetime: with Dawn's Node
 	 * bindings, collecting their wrappers tears down the native instance under a live device.
@@ -98,13 +100,42 @@ export class Gpu {
 			label
 		});
 		this.owned.add(b);
+		this._liveBytes += b.size;
+		if (this._liveBytes > this._peakBytes) this._peakBytes = this._liveBytes;
 		return b;
 	}
 
 	/** Destroy an owned buffer immediately and drop it from the tracking set. */
 	release(b: GPUBuffer): void {
-		this.owned.delete(b);
+		if (this.owned.delete(b)) {
+			this._liveBytes = Math.max(0, this._liveBytes - b.size);
+		}
 		b.destroy();
+	}
+
+	get liveBytes(): number {
+		return this._liveBytes;
+	}
+
+	get peakBytes(): number {
+		return this._peakBytes;
+	}
+
+	resetPeak(): void {
+		this._peakBytes = this._liveBytes;
+	}
+
+	memStats(): { liveBytes: number; peakBytes: number } {
+		return { liveBytes: this._liveBytes, peakBytes: this._peakBytes };
+	}
+
+	trackExternal(bytes: number): void {
+		this._liveBytes = Math.max(0, this._liveBytes + bytes);
+		if (this._liveBytes > this._peakBytes) this._peakBytes = this._liveBytes;
+	}
+
+	untrackExternal(bytes: number): void {
+		this._liveBytes = Math.max(0, this._liveBytes - bytes);
 	}
 
 	/** f32 storage buffer with room for `n` floats. */
@@ -166,6 +197,7 @@ export class Gpu {
 	destroy(): void {
 		for (const b of this.owned) b.destroy();
 		this.owned.clear();
+		this._liveBytes = 0;
 		this.device.destroy();
 	}
 }
@@ -175,12 +207,19 @@ export class Gpu {
  * parameters are written once when a program is built and never touched again.
  */
 export class UniformArena {
-	private gpu: Gpu;
+	private device: GPUDevice;
+	private gpu: Gpu | null;
 	private chunks: { buf: GPUBuffer; used: number }[] = [];
 	private static CHUNK = 256 * 1024;
 
-	constructor(gpu: Gpu) {
-		this.gpu = gpu;
+	constructor(deviceOrGpu: Gpu | GPUDevice, gpu?: Gpu) {
+		if (deviceOrGpu instanceof Gpu) {
+			this.gpu = deviceOrGpu;
+			this.device = deviceOrGpu.device;
+		} else {
+			this.device = deviceOrGpu;
+			this.gpu = gpu ?? null;
+		}
 	}
 
 	alloc(words: (number | { f: number })[]): GPUBufferBinding {
@@ -193,22 +232,26 @@ export class UniformArena {
 		});
 		let chunk = this.chunks[this.chunks.length - 1];
 		if (!chunk || chunk.used + 256 > UniformArena.CHUNK) {
-			const buf = this.gpu.device.createBuffer({
+			const buf = this.device.createBuffer({
 				size: UniformArena.CHUNK,
 				usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
 				label: 'uniform-arena'
 			});
+			this.gpu?.trackExternal(buf.size ?? UniformArena.CHUNK);
 			chunk = { buf, used: 0 };
 			this.chunks.push(chunk);
 		}
 		const offset = chunk.used;
 		chunk.used += 256;
-		this.gpu.device.queue.writeBuffer(chunk.buf, offset, data);
+		this.device.queue.writeBuffer(chunk.buf, offset, data);
 		return { buffer: chunk.buf, offset, size: data.byteLength };
 	}
 
 	destroy(): void {
-		for (const c of this.chunks) c.buf.destroy();
+		for (const c of this.chunks) {
+			c.buf.destroy();
+			this.gpu?.untrackExternal(c.buf.size ?? UniformArena.CHUNK);
+		}
 		this.chunks = [];
 	}
 }

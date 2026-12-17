@@ -10,7 +10,7 @@
 import { CONVERSATIONS, type LibraryConversation, type Phrase } from '../app/library';
 import type { ExamplePhrase } from '../app/examples';
 import type { ScriptLine, ParsedSpeaker, Voice } from '../app/script';
-import { STEPS, type BestOf, type ConversationTake, type LineTake, type LiveState, type RenderedLine, type Status, type Steps, type Studio } from '../app/studio.svelte';
+import { FORMATS, STEPS, type BestOf, type ConversationTake, type LineTake, type LiveState, type RenderedLine, type Status, type Steps, type Studio } from '../app/studio.svelte';
 import type { Tone } from '../app/tones';
 import type { HubProgress } from '../caramel/hub';
 import type { SpeakStats } from '../caramel/engine';
@@ -276,7 +276,8 @@ export class ThreadApp {
 			this.downloaded = false;
 			this.lastPct = -1;
 		} else if (status === 'ready' && prev === 'loading') {
-			this.say(`Voice ready: ${this.s.loadedFormat === 'bf16' ? 'Reference' : 'Fast'}. Say something.`);
+			const fmt = this.s.loadedFormat;
+			this.say(`Voice ready: ${fmt ? (FORMATS[fmt]?.short ?? fmt) : 'Ready'}. Say something.`);
 			this.retryAllFailed();
 		} else if (status === 'idle' && prev === 'loading') {
 			this.say('Download cancelled. Files that finished stay in this browser.');

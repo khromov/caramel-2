@@ -27,11 +27,29 @@ const SHARED = {
 	voices: base('voices.safetensors', 1789343),
 	vocoder: base('vocoder.safetensors', 182957428)
 };
-export type HubFormat = 'bf16' | 'q8';
-/** Files per weight format. The int8 model shares everything but the weights with the original. */
+export type HubFormat = 'bf16' | 'q8' | 'q4_k_m' | 'q4_k_s';
+/**
+ * Files per weight format.
+ *
+ * The int8 model shares everything but the weights with the original.
+ *
+ * Pre-quantized mixed-precision repos (once uploaded via `scripts/export-quant.ts`) will reduce
+ * downloads to:
+ *   - `q4_k_m`: ~1.05 GB model + ~49 MB vocoder
+ *   - `q4_k_s`: ~0.82 GB model + ~49 MB vocoder
+ * To swap in dedicated Hugging Face repos, define `Q4_K_M_REPO`/`Q4_K_M_REVISION` (and `Q4_K_S_*`)
+ * and point `FILES.q4_k_m` / `FILES.q4_k_s` at those repo/revision/size entries (including their
+ * quantized `vocoder.safetensors` if exported).
+ *
+ * Until those repos are published, `q4_k_m` and `q4_k_s` reuse the original `REPO`/`REVISION`
+ * `model.safetensors` + `SHARED` files and quantize on-the-fly on the GPU at load time (~1.4 s with
+ * bounded 32 MiB staging), sharing the OPFS cache with `bf16` with zero 404s.
+ */
 export const FILES: Record<HubFormat, Record<keyof typeof SHARED | 'model', HubFile>> = {
 	bf16: { ...SHARED, model: base('model.safetensors', 2201743416) },
-	q8: { ...SHARED, model: { repo: INT8_REPO, revision: INT8_REVISION, name: 'model.safetensors', size: 1320977360 } }
+	q8: { ...SHARED, model: { repo: INT8_REPO, revision: INT8_REVISION, name: 'model.safetensors', size: 1320977360 } },
+	q4_k_m: { ...SHARED, model: base('model.safetensors', 2201743416) },
+	q4_k_s: { ...SHARED, model: base('model.safetensors', 2201743416) }
 };
 export const totalBytes = (format: HubFormat) => Object.values(FILES[format]).reduce((a, f) => a + f.size, 0);
 
@@ -109,6 +127,26 @@ export async function isCached(format: HubFormat = 'bf16'): Promise<boolean> {
 	return (await cachedBytes(format)) === totalBytes(format);
 }
 
+/** Unique bytes across all formats already in this browser's storage (shared files counted once). */
+export async function uniqueCachedBytes(): Promise<number> {
+	const seen = new Map<string, HubFile>();
+	for (const fs of Object.values(FILES)) {
+		for (const f of Object.values(fs)) {
+			seen.set(`${f.repo}@${f.revision}/${f.name}`, f);
+		}
+	}
+	let n = 0;
+	for (const f of seen.values()) {
+		try {
+			const file = await (await (await cacheDir(f)).getFileHandle(f.name)).getFile();
+			if (file.size === f.size) n += f.size;
+		} catch {
+			/* missing */
+		}
+	}
+	return n;
+}
+
 /** Remove every cached Caramel-2 file from this browser. */
 export async function clearCache(): Promise<void> {
 	const root = await navigator.storage.getDirectory();
@@ -127,7 +165,7 @@ export async function loadEngine(
 ): Promise<CaramelEngine> {
 	if (!('gpu' in navigator)) throw new Error('This browser has no WebGPU. Try a recent Chrome or Edge on desktop.');
 	await navigator.storage.persist?.().catch(() => false);
-	const format: HubFormat = opts.format === 'q8' ? 'q8' : 'bf16';
+	const format: HubFormat = (opts.format && opts.format in FILES ? opts.format : 'bf16') as HubFormat;
 	const total = totalBytes(format);
 	let got = 0;
 	const tick = (n: number) => {
@@ -172,6 +210,7 @@ export async function loadEngine(
 			},
 			{
 				...opts,
+				format,
 				signal: linked.signal,
 				progress: (loaded, total) => opts.onProgress?.({ phase: 'gpu', loaded, total })
 			}

@@ -7,7 +7,7 @@
 	import { onDestroy, onMount } from 'svelte';
 	import { flip as flipAnim } from 'svelte/animate';
 	import { backOut } from 'svelte/easing';
-	import { createStudio } from '../app/studio.svelte';
+	import { createStudio, FORMAT_ORDER, type Format } from '../app/studio.svelte';
 	import { language } from '../app/library';
 	import { ThreadApp } from './thread.svelte';
 	import ChatList from './ChatList.svelte';
@@ -86,6 +86,15 @@
 			/* ignore */
 		}
 	});
+	$effect(() => {
+		const f = studio.loadedFormat;
+		if (!f) return;
+		try {
+			localStorage.setItem('caramel2.thread.format', f);
+		} catch {
+			/* ignore */
+		}
+	});
 
 	let raf = 0;
 	onMount(() => {
@@ -113,9 +122,18 @@
 		};
 		raf = requestAnimationFrame(loop);
 
+		let savedFormat: Format | null = null;
+		try {
+			const raw = localStorage.getItem('caramel2.thread.format');
+			if (raw && (FORMAT_ORDER as readonly string[]).includes(raw)) savedFormat = raw as Format;
+		} catch {
+			/* ignore */
+		}
+
 		void studio.init().then(() => {
-			// Later visits: load straight from this browser's cache.
-			const full = (['q8', 'bf16'] as const).find((f) => studio.cached[f] >= studio.totalBytes(f));
+			// Later visits: load straight from this browser's cache (restoring the last-loaded format if cached).
+			const candidates = savedFormat ? [savedFormat, ...FORMAT_ORDER.filter((f) => f !== savedFormat)] : FORMAT_ORDER;
+			const full = candidates.find((f) => studio.cached[f] >= studio.totalBytes(f));
 			if (full && studio.hasWebGPU && studio.status === 'idle') void studio.load(full);
 		});
 		// Test hook for the mock (design review of states like device loss); never in real use.

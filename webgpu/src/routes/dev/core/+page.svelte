@@ -4,7 +4,7 @@
 -->
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
-	import { createStudio, FORMATS } from '../../../lib/app/studio.svelte';
+	import { createStudio, FORMAT_ORDER, FORMATS } from '../../../lib/app/studio.svelte';
 	import { TONES, type Tone } from '../../../lib/app/tones';
 	import { parseScript } from '../../../lib/app/script';
 	import { CONVERSATIONS, PHRASES, randomPhrase } from '../../../lib/app/library';
@@ -27,9 +27,10 @@ Ben (happy): I did. <p:500> I, um... I still can't believe it.`);
 	<p data-testid="status">status: {studio.status} {studio.mock ? '(mock)' : ''} · loaded: {studio.loadedFormat ?? '-'} · {studio.gpuName}</p>
 	{#if studio.progress}<p>{studio.progress.phase} {Math.round((100 * studio.progress.loaded) / studio.progress.total)}%</p>{/if}
 	{#if studio.error}<p style="color: red" data-testid="error">{studio.error}</p>{/if}
-	{#each Object.entries(FORMATS) as [f, info] (f)}
-		<button onclick={() => studio.load(f as 'bf16' | 'q8')} disabled={studio.status === 'loading' || studio.busy}>
-			Load {info.label} ({(studio.downloadBytes(f as 'bf16' | 'q8') / 1e9).toFixed(2)} GB to download)
+	{#each FORMAT_ORDER as f (f)}
+		{@const info = FORMATS[f]}
+		<button onclick={() => studio.load(f)} disabled={studio.status === 'loading' || studio.busy}>
+			Load {info.label} ({(studio.downloadBytes(f) / 1e9).toFixed(2)} GB to download)
 		</button>
 	{/each}
 

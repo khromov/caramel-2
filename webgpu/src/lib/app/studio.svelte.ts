@@ -10,7 +10,7 @@
  */
 import { masterAudio } from '../caramel/master';
 import type { SpeakEvent, SpeakRequest, SpeakStats } from '../caramel/engine';
-import { loadEngine, cachedBytes, clearCache, totalBytes, type HubProgress } from '../caramel/hub';
+import { loadEngine, cachedBytes, clearCache, FILES, totalBytes, uniqueCachedBytes, type HubProgress } from '../caramel/hub';
 import { audioBlob, concat, envelope, level, saveBlob, SAMPLE_RATE, type AudioFormat } from './audio';
 import { MockEngine } from './mock';
 import { Player } from './player';
@@ -18,23 +18,45 @@ import { randomSeed } from './seed';
 import { toneLabel, toneRequest, type Tone } from './tones';
 import type { ScriptLine, Voice } from './script';
 
-export type Format = 'bf16' | 'q8';
+export type Format = 'bf16' | 'q8' | 'q4_k_m' | 'q4_k_s';
+export const FORMAT_ORDER: readonly Format[] = ['q8', 'q4_k_m', 'q4_k_s', 'bf16'];
 export type Steps = 7 | 16;
 export type BestOf = 1 | 4;
 export type Status = 'idle' | 'loading' | 'ready' | 'busy' | 'error';
 
-export const FORMATS: Record<Format, { label: string; short: string; note: string }> = {
+export const FORMATS: Record<Format, { label: string; short: string; tag: string; vram: string; note: string }> = {
 	q8: {
 		label: 'Fast (int8)',
 		short: 'Fast',
-		note: 'Smaller download, about 1 GB of GPU memory, a little quicker. Takes are near-identical to the original.'
+		tag: 'int8',
+		vram: '~1.15 GB GPU',
+		note: 'Smaller download, ~1.15 GB GPU memory. Near-identical takes to the original.'
+	},
+	q4_k_m: {
+		label: 'Balanced (Q4_K_M)',
+		short: 'Balanced',
+		tag: 'q4_k_m',
+		vram: '~780 MB GPU',
+		note: 'Mixed-precision (flow & residual in int8, 4-bit/3-bit elsewhere). ~780 MB GPU memory, close to int8 quality.'
+	},
+	q4_k_s: {
+		label: 'Compact (Q4_K_S)',
+		short: 'Compact',
+		tag: 'q4_k_s',
+		vram: '~550 MB GPU',
+		note: 'Lowest-memory mixed precision (~550 MB GPU) for constrained devices, with more drift from reference.'
 	},
 	bf16: {
 		label: 'Reference (bf16)',
 		short: 'Reference',
-		note: 'The original weights: the same audio as caramel.py. About 2 GB of GPU memory.'
+		tag: 'bf16',
+		vram: '~2.0 GB GPU',
+		note: 'Original unquantized weights: bit-exact with caramel.py. ~2.0 GB GPU memory.'
 	}
 };
+
+const emptyCached = (): Record<Format, number> =>
+	Object.fromEntries(FORMAT_ORDER.map((f) => [f, 0])) as Record<Format, number>;
 
 /** Quality presets (flow steps under the hood: 7 like caramel.py streaming, 16 like its files). */
 export const STEPS: Record<Steps, { label: string; note: string }> = {
@@ -206,7 +228,9 @@ export class Studio {
 	progress = $state<HubProgress | null>(null);
 	gpuName = $state('');
 	/** Bytes of each format already cached in this browser. */
-	cached = $state<Record<Format, number>>({ bf16: 0, q8: 0 });
+	cached = $state<Record<Format, number>>(emptyCached());
+	/** Deduplicated total bytes cached across all formats (shared files counted once). */
+	cachedTotalBytes = $state(0);
 
 	voice = $state<Voice>('female');
 	tone = $state<Tone>({ id: 'normal' });
@@ -258,8 +282,32 @@ export class Studio {
 	async init(): Promise<void> {
 		this.hasWebGPU = this.mock || (typeof navigator !== 'undefined' && 'gpu' in navigator);
 		if (this.mock) return;
-		const [bf16, q8] = await Promise.all([cachedBytes('bf16'), cachedBytes('q8')]);
-		this.cached = { bf16, q8 };
+		await this.refreshCached();
+	}
+
+	private async refreshCached(): Promise<void> {
+		if (this.mock) {
+			const seen = new Set<string>();
+			let total = 0;
+			for (const f of FORMAT_ORDER) {
+				if (this.cached[f] < totalBytes(f)) continue;
+				for (const file of Object.values(FILES[f])) {
+					const key = `${file.repo}@${file.revision}/${file.name}`;
+					if (!seen.has(key)) {
+						seen.add(key);
+						total += file.size;
+					}
+				}
+			}
+			this.cachedTotalBytes = total;
+			return;
+		}
+		const [entries, total] = await Promise.all([
+			Promise.all(FORMAT_ORDER.map(async (f) => [f, await cachedBytes(f)] as const)),
+			uniqueCachedBytes()
+		]);
+		this.cached = Object.fromEntries(entries) as Record<Format, number>;
+		this.cachedTotalBytes = total;
 	}
 
 	/**
@@ -315,7 +363,8 @@ export class Studio {
 			});
 			this.loadedFormat = format;
 			this.gpuName = engine.label;
-			this.cached = { ...this.cached, [format]: totalBytes(format) };
+			if (this.mock) this.cached = { ...this.cached, [format]: totalBytes(format) };
+			await this.refreshCached();
 			this.status = 'ready';
 		} catch (e) {
 			if (prev && !released) {
@@ -332,7 +381,7 @@ export class Studio {
 				this.error = e instanceof Error ? e.message : String(e);
 				this.status = 'error';
 			}
-			if (!this.mock) this.cached = { ...this.cached, [format]: await cachedBytes(format) };
+			if (!this.mock) await this.refreshCached();
 		} finally {
 			this.progress = null;
 			this.loadAbort = null;
@@ -816,7 +865,8 @@ export class Studio {
 		this.loadedFormat = null;
 		this.status = 'idle';
 		if (!this.mock) await clearCache();
-		this.cached = { bf16: 0, q8: 0 };
+		this.cached = emptyCached();
+		this.cachedTotalBytes = 0;
 	}
 
 	destroy(): void {

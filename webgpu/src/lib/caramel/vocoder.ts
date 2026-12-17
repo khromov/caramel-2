@@ -1,6 +1,16 @@
 import { Gpu, Program, view } from './gpu';
 import { Ops, type Linear } from './ops';
-import { info, readF32, type SafeTensors } from './safetensors';
+import {
+	f32ToBf16,
+	GROUP,
+	parseQuantMeta,
+	prequantMetaFor,
+	resolvePrequantShape,
+	weightBytesFor,
+	type LinearFmt,
+	type VocoderFmt
+} from './quant';
+import { info, rawBytes, readF32, type SafeTensors } from './safetensors';
 
 interface ResUnit {
 	a0: GPUBuffer;
@@ -46,6 +56,10 @@ export class Vocoder {
 	outW!: GPUBuffer;
 	outB!: GPUBuffer;
 	latDim = 64;
+	private _weightBytes = 0;
+	get weightBytes(): number {
+		return this._weightBytes;
+	}
 
 	private constructor(gpu: Gpu, ops: Ops, rates: number[]) {
 		this.gpu = gpu;
@@ -59,11 +73,28 @@ export class Vocoder {
 		st: SafeTensors,
 		rates: number[],
 		progress?: VocoderLoadProgress,
-		signal?: AbortSignal
+		signal?: AbortSignal,
+		fmt: VocoderFmt = 'f32'
 	): Promise<Vocoder> {
 		const v = new Vocoder(gpu, ops, rates);
+		const quantMeta = parseQuantMeta(st.metadata?.quantization);
 		let loaded = 0;
 		let total = 0;
+		let weightBytes = 0;
+		const staging: GPUBuffer[] = [];
+		let stagingBytes = 0;
+		const drain = async () => {
+			if (staging.length === 0) return;
+			await gpu.device.queue.onSubmittedWorkDone();
+			for (const b of staging) gpu.release(b);
+			staging.length = 0;
+			stagingBytes = 0;
+		};
+		const releaseStaging = () => {
+			for (const b of staging) gpu.release(b);
+			staging.length = 0;
+			stagingBytes = 0;
+		};
 		for (const t of st.tensors.values()) total += t.end - t.begin;
 		const f = async (name: string) => {
 			if (signal?.aborted) throw new DOMException('Loading cancelled', 'AbortError');
@@ -72,51 +103,162 @@ export class Vocoder {
 			progress?.(loaded, total);
 			return d;
 		};
-		const up = async (name: string) => gpu.upload(await f(name), name);
-		v.in0w = await up('in0.w');
-		v.in0b = await up('in0.b');
-		v.latDim = info(st, 'in0.w').shape[0];
-		const in1 = info(st, 'in1.w');
-		v.in1 = { fmt: 'f32', N: in1.shape[0], K: in1.shape[2], w: await up('in1.w'), bias: await up('in1.b') };
-		for (let bi = 0; bi < rates.length; bi++) {
-			const p = `b${bi}`;
-			const s = rates[bi];
-			const w = info(st, `${p}.up_w`); // [cout, 2s, cin]
-			const [cout, kk, cin] = w.shape;
-			const raw = await f(`${p}.up_w`);
-			const perm = new Float32Array(raw.length);
-			for (let co = 0; co < cout; co++)
-				for (let k = 0; k < kk; k++)
-					perm.set(raw.subarray((co * kk + k) * cin, (co * kk + k + 1) * cin), (k * cout + co) * cin);
-			const res: ResUnit[] = [];
-			for (let ri = 0; ri < 3; ri++) {
-				const r = `${p}.r${ri}`;
-				const c = info(st, `${r}.w3`).shape[0];
-				res.push({
-					a0: await up(`${r}.a0`),
-					w1: await up(`${r}.w1`),
-					b1: await up(`${r}.b1`),
-					dil: [1, 3, 9][ri],
-					a2: await up(`${r}.a2`),
-					w3: { fmt: 'f32', N: c, K: c, w: await up(`${r}.w3`), bias: await up(`${r}.b3`) }
+		const upload = (data: ArrayBufferView, label: string) => {
+			const b = gpu.upload(data, label);
+			weightBytes += b.size;
+			return b;
+		};
+		const up = async (name: string) => upload(await f(name), name);
+		const loadDirect = async (name: string, bias?: GPUBuffer): Promise<Linear | null> => {
+			const t = info(st, name);
+			const pq = prequantMetaFor(quantMeta, name, t.dtype);
+			if (pq) {
+				if (signal?.aborted) throw new DOMException('Loading cancelled', 'AbortError');
+				const sInfo = info(st, `${name}_scale`);
+				const { N, K, wBytes, sBytes } = resolvePrequantShape(name, t, sInfo, pq);
+				const wb = await rawBytes(st, name);
+				const sb = await rawBytes(st, `${name}_scale`);
+				if (wb.byteLength !== wBytes) throw new Error(`${name}: expected ${wBytes} weight bytes, got ${wb.byteLength}`);
+				if (sb.byteLength !== sBytes) throw new Error(`${name}_scale: expected ${sBytes} scale bytes, got ${sb.byteLength}`);
+				loaded += wb.byteLength + sb.byteLength;
+				progress?.(loaded, total);
+				const w = upload(wb, `${name}.q`);
+				const scales = upload(sb, `${name}.s`);
+				return bias ? { fmt: pq.fmt, N, K, G: pq.G, w, scales, bias } : { fmt: pq.fmt, N, K, G: pq.G, w, scales };
+			}
+			if (t.dtype === 'BF16') {
+				if (signal?.aborted) throw new DOMException('Loading cancelled', 'AbortError');
+				const K = t.shape.length === 2 ? t.shape[1] : t.shape.length === 3 && t.shape[1] === 1 ? t.shape[2] : -1;
+				if (K < 0) return null;
+				const N = t.shape[0];
+				const wb = await rawBytes(st, name);
+				if (wb.byteLength !== N * K * 2) throw new Error(`${name}: expected ${N * K * 2} bf16 bytes, got ${wb.byteLength}`);
+				loaded += wb.byteLength;
+				progress?.(loaded, total);
+				const w = upload(wb, name);
+				return bias ? { fmt: 'bf16', N, K, w, bias } : { fmt: 'bf16', N, K, w };
+			}
+			return null;
+		};
+		const linear = async (name: string, N: number, K: number, data: Float32Array, bias?: GPUBuffer): Promise<Linear> => {
+			if (fmt === 'f32') {
+				const w = upload(data, name);
+				return bias ? { fmt: 'f32', N, K, w, bias } : { fmt: 'f32', N, K, w };
+			}
+			let target: LinearFmt = fmt;
+			let G = 0;
+			if (target !== 'bf16') {
+				G = GROUP[target];
+				if (K % G !== 0) target = 'bf16';
+			}
+			const bf16 = f32ToBf16(data);
+			if (target === 'bf16') {
+				const w = upload(bf16, name);
+				return bias ? { fmt: 'bf16', N, K, w, bias } : { fmt: 'bf16', N, K, w };
+			}
+			const src = gpu.buffer(N * K * 2, 'q-staging');
+			staging.push(src);
+			stagingBytes += src.size;
+			gpu.write(src, 0, bf16);
+			const { wBytes, sBytes } = weightBytesFor(N, K, target, G);
+			const w = gpu.buffer(wBytes, `${name}.q`);
+			const scales = gpu.buffer(sBytes, `${name}.s`);
+			weightBytes += w.size + scales.size;
+			const prog = new Program();
+			ops.quantize(prog, src, w, scales, N * K, target, G);
+			const enc = gpu.device.createCommandEncoder();
+			const pass = enc.beginComputePass();
+			prog.encode(pass);
+			pass.end();
+			gpu.device.queue.submit([enc.finish()]);
+			if (stagingBytes >= 32 * 1024 * 1024) await drain();
+			return bias ? { fmt: target, N, K, G, w, scales, bias } : { fmt: target, N, K, G, w, scales };
+		};
+
+		try {
+			v.in0w = await up('in0.w');
+			v.in0b = await up('in0.b');
+			v.latDim = info(st, 'in0.w').shape[0];
+			const in1b = await up('in1.b');
+			const in1Direct = await loadDirect('in1.w', in1b);
+			if (in1Direct) {
+				v.in1 = in1Direct;
+			} else {
+				const in1 = info(st, 'in1.w');
+				v.in1 = await linear('in1.w', in1.shape[0], in1.shape[2], await f('in1.w'), in1b);
+			}
+			for (let bi = 0; bi < rates.length; bi++) {
+				const p = `b${bi}`;
+				const s = rates[bi];
+				const upInfo = info(st, `${p}.up_w`); // [cout, 2s, cin] or pre-permuted 2D [2s * cout, cin]
+				let cin: number;
+				let cout: number;
+				let upLin: Linear;
+				const upDirect = upInfo.shape.length === 2 ? await loadDirect(`${p}.up_w`) : null;
+				if (upDirect) {
+					upLin = upDirect;
+					cin = upDirect.K;
+					cout = upDirect.N / (2 * s);
+					if (!Number.isInteger(cout) || cout <= 0) {
+						throw new Error(`${p}.up_w: invalid pre-permuted shape [${upDirect.N}, ${upDirect.K}] for stride ${s}`);
+					}
+				} else {
+					let kk: number;
+					[cout, kk, cin] = upInfo.shape;
+					const raw = await f(`${p}.up_w`);
+					const perm = new Float32Array(raw.length);
+					for (let co = 0; co < cout; co++)
+						for (let k = 0; k < kk; k++)
+							perm.set(raw.subarray((co * kk + k) * cin, (co * kk + k + 1) * cin), (k * cout + co) * cin);
+					upLin = await linear(`${p}.up_w`, kk * cout, cin, perm);
+				}
+				const res: ResUnit[] = [];
+				for (let ri = 0; ri < 3; ri++) {
+					const r = `${p}.r${ri}`;
+					const a0 = await up(`${r}.a0`);
+					const w1 = await up(`${r}.w1`);
+					const b1 = await up(`${r}.b1`);
+					const a2 = await up(`${r}.a2`);
+					const b3 = await up(`${r}.b3`);
+					const w3Direct = await loadDirect(`${r}.w3`, b3);
+					let w3: Linear;
+					if (w3Direct) {
+						w3 = w3Direct;
+					} else {
+						const c = info(st, `${r}.w3`).shape[0];
+						w3 = await linear(`${r}.w3`, c, c, await f(`${r}.w3`), b3);
+					}
+					res.push({
+						a0,
+						w1,
+						b1,
+						dil: [1, 3, 9][ri],
+						a2,
+						w3
+					});
+				}
+				v.blocks.push({
+					stride: s,
+					cin,
+					cout,
+					srScale: await up(`${p}.sr_scale`),
+					srBias: await up(`${p}.sr_bias`),
+					upA: await up(`${p}.up_a`),
+					up: upLin,
+					upB: await up(`${p}.up_b`),
+					res
 				});
 			}
-			v.blocks.push({
-				stride: s,
-				cin,
-				cout,
-				srScale: await up(`${p}.sr_scale`),
-				srBias: await up(`${p}.sr_bias`),
-				upA: await up(`${p}.up_a`),
-				up: { fmt: 'f32', N: kk * cout, K: cin, w: gpu.upload(perm, `${p}.up_w`) },
-				upB: await up(`${p}.up_b`),
-				res
-			});
+			v.outA = await up('out.a');
+			v.outW = await up('out.w');
+			v.outB = await up('out.b');
+			await drain();
+			v._weightBytes = weightBytes;
+			return v;
+		} catch (e) {
+			releaseStaging();
+			throw e;
 		}
-		v.outA = await up('out.a');
-		v.outW = await up('out.w');
-		v.outB = await up('out.b');
-		return v;
 	}
 
 	stream(maxFrames = 8): VocoderStream {

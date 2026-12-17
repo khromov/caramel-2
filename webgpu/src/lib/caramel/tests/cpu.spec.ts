@@ -8,9 +8,26 @@ import { masterAudio } from '../master';
 import { medianDuration, normalizeRefVec, scoreCandidate, scoreCandidates } from '../score';
 import { decodeWav, encodeWav } from '../wav';
 import { Ops } from '../ops';
+import {
+	dequantize,
+	f16ToF32,
+	f32ToBf16,
+	f32ToF16,
+	pack2x16float,
+	parseQuantMeta,
+	policyForFormat,
+	prequantMetaFor,
+	PRESETS,
+	quantize,
+	resolvePrequantShape,
+	unpack2x16float,
+	weightBytesFor
+} from '../quant';
+import { linearWGSL, quantizeWGSL, tiledWGSL } from '../kernels';
 import { memorySource, openSafetensors } from '../safetensors';
 import { compare } from './harness';
 import { CASES, FIXTURES, Fixture, WASM, WEIGHTS, haveWeights } from './harness';
+import { audioSanity, dtwMelDistance, melDistance, rmsDbDiff, spectralDistance } from './audio-metrics';
 
 async function helpers() {
 	const h = await Helpers.load(new Uint8Array(await readFile(WASM)));
@@ -187,5 +204,317 @@ describe('runtime utilities', () => {
 			scoreCandidate({ patches: goodPatches, wav: clean, stopped: true }, medDur, refUnit, sr)
 		];
 		expect(inc).toEqual(res.scores);
+	});
+
+	it('computes DTW mel distance, spectral convergence, RMS dB diff, and audio sanity', () => {
+		const sr = 48000;
+		const n = sr; // 1 second = ~96 mel frames
+		const pulse = new Float32Array(n);
+		const shifted = new Float32Array(n);
+		// Burst of 440 Hz + 880 Hz centered around 0.25s..0.45s, shifted by 100 ms (10 frames) in `shifted`.
+		const shiftSamples = Math.round(0.1 * sr);
+		for (let i = 0; i < n; i++) {
+			const t = i / sr;
+			if (t >= 0.2 && t <= 0.4) {
+				pulse[i] = 0.4 * Math.sin(2 * Math.PI * 440 * t) + 0.2 * Math.sin(2 * Math.PI * 880 * t);
+			}
+			if (i >= shiftSamples) shifted[i] = pulse[i - shiftSamples];
+		}
+
+		// dtwMelDistance: identical audio = 0; time-shifted audio is aligned much closer than raw melDistance.
+		expect(dtwMelDistance(pulse, pulse)).toBe(0);
+		const rawMel = melDistance(pulse, shifted);
+		const dtwMel = dtwMelDistance(pulse, shifted);
+		expect(rawMel).toBeGreaterThan(5);
+		expect(dtwMel).toBeLessThan(rawMel * 0.25);
+
+		// Empty / too-short audio edge cases do not produce NaN.
+		expect(dtwMelDistance(new Float32Array(0), new Float32Array(0))).toBe(0);
+		expect(dtwMelDistance(new Float32Array(512), new Float32Array(512))).toBe(0);
+		expect(dtwMelDistance(pulse, new Float32Array(0))).toBe(Infinity);
+
+		// spectralDistance: identical = 0; different frequency content > 0; gain scaling reflected.
+		expect(spectralDistance(pulse, pulse)).toBe(0);
+		const halfPulse = pulse.map((v) => v * 0.5);
+		expect(spectralDistance(halfPulse, pulse)).toBeCloseTo(0.5, 4);
+		const otherTone = new Float32Array(n);
+		for (let i = 0; i < n; i++) otherTone[i] = 0.4 * Math.sin(2 * Math.PI * 1000 * (i / sr));
+		expect(spectralDistance(pulse, otherTone)).toBeGreaterThan(0.5);
+		expect(spectralDistance(new Float32Array(100), new Float32Array(100))).toBe(0);
+
+		// rmsDbDiff: identical = 0; 2x amplitude = +6.02 dB; 0.5x amplitude = -6.02 dB.
+		const sine = new Float32Array(n);
+		for (let i = 0; i < n; i++) sine[i] = 0.25 * Math.sin(2 * Math.PI * 440 * (i / sr));
+		expect(rmsDbDiff(sine, sine)).toBe(0);
+		expect(rmsDbDiff(sine.map((v) => v * 2), sine)).toBeCloseTo(20 * Math.log10(2), 2);
+		expect(rmsDbDiff(sine.map((v) => v * 0.5), sine)).toBeCloseTo(-20 * Math.log10(2), 2);
+
+		// audioSanity: normal sine wave, silent array, NaN/Inf array, clipped/over-range array.
+		const okRes = audioSanity(sine);
+		expect(okRes.ok).toBe(true);
+		expect(okRes.nanCount).toBe(0);
+		expect(okRes.clipped).toBe(0);
+		expect(okRes.peak).toBeCloseTo(0.25, 3);
+		expect(okRes.rmsDb).toBeGreaterThan(-55);
+
+		const silentRes = audioSanity(new Float32Array(1000));
+		expect(silentRes.ok).toBe(false);
+		expect(silentRes.nanCount).toBe(0);
+		expect(silentRes.peak).toBe(0);
+		expect(silentRes.rmsDb).toBeLessThan(-55);
+
+		const emptyRes = audioSanity(new Float32Array(0));
+		expect(emptyRes.ok).toBe(false);
+
+		const bad = sine.slice();
+		bad[10] = NaN;
+		bad[20] = Infinity;
+		bad[30] = -1.0;
+		const nanRes = audioSanity(bad);
+		expect(nanRes.ok).toBe(false);
+		expect(nanRes.nanCount).toBe(2);
+		expect(nanRes.clipped).toBe(1);
+		expect(Number.isFinite(nanRes.peak)).toBe(true);
+		expect(Number.isFinite(nanRes.rmsDb)).toBe(true);
+
+		const overPeak = sine.slice();
+		overPeak[0] = 2.5;
+		expect(audioSanity(overPeak).ok).toBe(false);
+	});
+
+	it('packs/unpacks f16 pairs and computes exact weight byte sizes', () => {
+		expect(f16ToF32(f32ToF16(0))).toBe(0);
+		expect(f16ToF32(f32ToF16(-0))).toBe(-0);
+		expect(f16ToF32(f32ToF16(1.5))).toBe(1.5);
+		expect(f16ToF32(f32ToF16(-3.25))).toBe(-3.25);
+		expect(f16ToF32(f32ToF16(65504))).toBe(65504);
+		expect(f16ToF32(f32ToF16(65520))).toBe(Infinity);
+		expect(f16ToF32(f32ToF16(2 ** -24))).toBeCloseTo(2 ** -24, 10);
+		expect(f16ToF32(f32ToF16(2 ** -25))).toBe(0);
+		expect(Number.isNaN(f16ToF32(f32ToF16(NaN)))).toBe(true);
+
+		const packed = pack2x16float(0.125, -0.75);
+		expect(unpack2x16float(packed)).toEqual([0.125, -0.75]);
+
+		expect(weightBytesFor(64, 128, 'bf16')).toEqual({ wBytes: 64 * 128 * 2, sBytes: 0 });
+		expect(weightBytesFor(64, 128, 'q8')).toEqual({ wBytes: 64 * 128, sBytes: ((64 * 128) / 64) * 4 });
+		expect(weightBytesFor(64, 128, 'q4')).toEqual({ wBytes: (64 * 128) / 2, sBytes: ((64 * 128) / 32) * 4 });
+		expect(weightBytesFor(64, 128, 'q4a', 32)).toEqual({ wBytes: (64 * 128) / 2, sBytes: ((64 * 128) / 32) * 4 });
+		expect(weightBytesFor(64, 128, 'q4a', 64)).toEqual({ wBytes: (64 * 128) / 2, sBytes: ((64 * 128) / 64) * 4 });
+		expect(weightBytesFor(64, 128, 'q3a', 32)).toEqual({ wBytes: (64 * 128 * 3) / 8, sBytes: ((64 * 128) / 32) * 4 });
+		expect(weightBytesFor(64, 128, 'q3a', 64)).toEqual({ wBytes: (64 * 128 * 3) / 8, sBytes: ((64 * 128) / 64) * 4 });
+	});
+
+	it('quantises and dequantises q4a and q3a (G=32 and G=64) with lower error than q4 on skewed weights', () => {
+		const N = 16;
+		const K = 256;
+		const skewed = new Float32Array(N * K);
+		let s = 1234567;
+		for (let i = 0; i < skewed.length; i++) {
+			s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+			// Positive-skewed weights in [0.5, 1.5], plus one flat group at row 0, col 0..63.
+			skewed[i] = i < 64 ? 0.375 : 0.5 + s / 2 ** 32;
+		}
+		const bf = f32ToBf16(skewed);
+		const ref = new Float32Array(Uint32Array.from(bf, (b) => b << 16).buffer);
+		const rmse = (got: Float32Array) => {
+			let sum = 0;
+			for (let i = 0; i < ref.length; i++) sum += (got[i] - ref[i]) ** 2;
+			return Math.sqrt(sum / ref.length);
+		};
+
+		const q4 = quantize(bf, N, K, 'q4', 32);
+		const q4Err = rmse(dequantize(q4.words, q4.scales, N, K, 'q4', 32));
+
+		for (const G of [32, 64] as const) {
+			const q4a = quantize(bf, N, K, 'q4a', G);
+			expect(q4a.words.byteLength).toBe((N * K) / 2);
+			expect(q4a.scales.byteLength).toBe(((N * K) / G) * 4);
+			const q4aDec = dequantize(q4a.words, q4a.scales, N, K, 'q4a', G);
+			const q4aErr = rmse(q4aDec);
+			expect(q4aErr).toBeLessThan(0.03);
+			if (G === 32) expect(q4aErr).toBeLessThan(q4Err * 0.5);
+			// Flat group must reconstruct cleanly without NaN.
+			for (let i = 0; i < 64; i++) expect(q4aDec[i]).toBeCloseTo(0.375, 3);
+
+			const q3a = quantize(bf, N, K, 'q3a', G);
+			expect(q3a.words.byteLength).toBe((N * K * 3) / 8);
+			expect(q3a.scales.byteLength).toBe(((N * K) / G) * 4);
+			const q3aDec = dequantize(q3a.words, q3a.scales, N, K, 'q3a', G);
+			expect(rmse(q3aDec)).toBeLessThan(0.06);
+			for (let i = 0; i < 64; i++) expect(q3aDec[i]).toBeCloseTo(0.375, 3);
+		}
+	});
+
+	it('packs and unpacks q3a 3-bit values exactly at every element index 0..31', () => {
+		// Values 0..7 are exact integers when scale=1, min=0 (so q_i == vals[i] exactly).
+		const vals = new Float32Array(32);
+		for (let i = 0; i < 32; i++) vals[i] = i % 8;
+		const q = quantize(f32ToBf16(vals), 1, 32, 'q3a', 32);
+		expect(q.words.length).toBe(3);
+		const dec = dequantize(q.words, q.scales, 1, 32, 'q3a', 32);
+		for (let i = 0; i < 32; i++) expect(dec[i], `index ${i}`).toBe(i % 8);
+
+		// Exhaustively test every value 0..7 at every index 0..31 (including boundary indices 10, 11, 21, 22, 31)
+		// with non-zero surrounding bits to catch any shift/mask cross-word bug.
+		const probeIndices = Array.from({ length: 32 }, (_, i) => i);
+		expect(probeIndices).toEqual(expect.arrayContaining([10, 11, 21, 22, 31]));
+		for (const idx of probeIndices) {
+			for (let v = 0; v < 8; v++) {
+				const arr = new Float32Array(32);
+				for (let j = 0; j < 32; j++) arr[j] = j === idx ? v : j % 2 === 0 ? 7 : 0;
+				const p = quantize(f32ToBf16(arr), 1, 32, 'q3a', 32);
+				const out = dequantize(p.words, p.scales, 1, 32, 'q3a', 32);
+				expect(out[idx], `idx=${idx}, v=${v}`).toBe(v);
+				for (let j = 0; j < 32; j++) {
+					if (j !== idx) expect(out[j], `neighbor j=${j} for idx=${idx}`).toBe(j % 2 === 0 ? 7 : 0);
+				}
+			}
+		}
+	});
+
+	it('emits core WGSL for q4a/q3a without shader-f16 extension', () => {
+		for (const fmt of ['q4a', 'q3a'] as const) {
+			for (const src of [
+				linearWGSL({ fmt, MT: 1, RPT: 4, bias: true, act: 'silu', acc: true, sg: true, G: 32 }),
+				tiledWGSL({ fmt, bias: true, act: 'none', acc: false, split: true, MQ: 8, NO: 1, G: 64 }),
+				quantizeWGSL(fmt, 32),
+				quantizeWGSL(fmt, 64)
+			]) {
+				expect(src).not.toContain('enable f16');
+				expect(src).toContain('pack2x16float');
+			}
+		}
+	});
+
+	it('resolves PRESETS.q4_k_m, PRESETS.q4_k_s, and policyForFormat across fused and single tensor names', () => {
+		const checkLayer = (
+			policy: ReturnType<typeof policyForFormat>,
+			prefix: string,
+			layer: number,
+			expected: { qkv: unknown; o: unknown; gu: unknown; down: unknown }
+		) => {
+			const p = `${prefix}.layers.${layer}`;
+			// Fused arrays
+			expect(policy.linear([`${p}.self_attn.q_proj.weight`, `${p}.self_attn.k_proj.weight`, `${p}.self_attn.v_proj.weight`])).toEqual(expected.qkv);
+			expect(policy.linear([`${p}.mlp.gate_proj.weight`, `${p}.mlp.up_proj.weight`])).toEqual(expected.gu);
+			// Single tensor names (e.g. export-quant.ts iterating safetensors entries)
+			expect(policy.linear([`${p}.self_attn.q_proj.weight`])).toEqual(expected.qkv);
+			expect(policy.linear([`${p}.self_attn.k_proj.weight`])).toEqual(expected.qkv);
+			expect(policy.linear([`${p}.self_attn.v_proj.weight`])).toEqual(expected.qkv);
+			expect(policy.linear([`${p}.self_attn.o_proj.weight`])).toEqual(expected.o);
+			expect(policy.linear([`${p}.mlp.gate_proj.weight`])).toEqual(expected.gu);
+			expect(policy.linear([`${p}.mlp.up_proj.weight`])).toEqual(expected.gu);
+			expect(policy.linear([`${p}.mlp.down_proj.weight`])).toEqual(expected.down);
+		};
+
+		const Q8 = { fmt: 'q8', G: 64 };
+		const Q4A_32 = { fmt: 'q4a', G: 32 };
+		const Q4A_64 = { fmt: 'q4a', G: 64 };
+		const Q3A_64 = { fmt: 'q3a', G: 64 };
+
+		// q4_k_m
+		const m = PRESETS.q4_k_m;
+		expect(policyForFormat('q4_k_m')).toBe(m);
+		expect(m.name).toBe('q4_k_m');
+		expect(m.vocoder).toBe('q8');
+		expect(m.small).toEqual({ fmt: 'bf16' });
+		for (const b of ['enc_to_lm_proj.weight', 'fusion_concat_proj.weight', 'stop_proj.weight']) {
+			expect(m.linear([b])).toEqual(Q8);
+		}
+		for (let l = 0; l < 12; l++) checkLayer(m, 'feat_decoder.estimator.decoder', l, { qkv: Q8, o: Q8, gu: Q8, down: Q8 });
+		for (let l = 0; l < 4; l++) checkLayer(m, 'residual_lm', l, { qkv: Q8, o: Q8, gu: Q8, down: Q8 });
+		for (let l = 0; l < 12; l++) {
+			const enc = l <= 1 ? Q4A_32 : Q3A_64;
+			checkLayer(m, 'feat_encoder.encoder', l, { qkv: enc, o: enc, gu: enc, down: enc });
+		}
+		for (let l = 0; l < 14; l++) {
+			checkLayer(
+				m,
+				'base_lm',
+				l,
+				l >= 12 ? { qkv: Q8, o: Q8, gu: Q8, down: Q8 } : { qkv: Q4A_64, o: Q4A_32, gu: Q4A_64, down: Q8 }
+			);
+		}
+		expect(m.linear(['lm_to_dit_proj.weight'])).toEqual({ fmt: 'bf16' });
+
+		// q4_k_s
+		const s = PRESETS.q4_k_s;
+		expect(policyForFormat('q4_k_s')).toBe(s);
+		expect(s.name).toBe('q4_k_s');
+		expect(s.vocoder).toBe('q8');
+		expect(s.small).toEqual({ fmt: 'bf16' });
+		for (const b of ['enc_to_lm_proj.weight', 'fusion_concat_proj.weight', 'stop_proj.weight']) {
+			expect(s.linear([b])).toEqual(Q4A_32);
+		}
+		for (let l = 0; l < 12; l++) checkLayer(s, 'feat_decoder.estimator.decoder', l, { qkv: Q4A_32, o: Q4A_32, gu: Q4A_32, down: Q4A_32 });
+		for (let l = 0; l < 4; l++) checkLayer(s, 'residual_lm', l, { qkv: Q4A_32, o: Q4A_32, gu: Q4A_32, down: Q4A_32 });
+		for (let l = 0; l < 12; l++) checkLayer(s, 'feat_encoder.encoder', l, { qkv: Q3A_64, o: Q3A_64, gu: Q3A_64, down: Q3A_64 });
+		for (let l = 0; l < 14; l++) {
+			checkLayer(s, 'base_lm', l, { qkv: Q3A_64, o: Q4A_64, gu: Q3A_64, down: l >= 12 ? Q8 : Q4A_32 });
+		}
+		expect(s.linear(['stop_head.weight'])).toEqual({ fmt: 'bf16' });
+
+		// uniform formats via policyForFormat
+		expect(policyForFormat('bf16').linear(['base_lm.layers.0.self_attn.q_proj.weight'])).toEqual({ fmt: 'bf16' });
+		expect(policyForFormat('bf16').vocoder).toBe('f32');
+		expect(policyForFormat('q8').linear(['base_lm.layers.0.self_attn.k_proj.weight'])).toEqual({ fmt: 'q8', G: 64 });
+		expect(policyForFormat('q8').vocoder).toBe('f32');
+		expect(policyForFormat('q4').linear(['base_lm.layers.0.mlp.up_proj.weight'])).toEqual({ fmt: 'q4', G: 32 });
+		expect(policyForFormat('q4').vocoder).toBe('f32');
+	});
+
+	it('parses checkpoint quantization metadata and resolves packed U32/I8 shapes', () => {
+		const meta = parseQuantMeta(
+			JSON.stringify({
+				version: 1,
+				preset: 'q4_k_m',
+				group_size: 64,
+				tensors: {
+					'a.weight': { fmt: 'q4a', G: 32 },
+					'b.weight': { fmt: 'q3a', G: 64 }
+				}
+			})
+		);
+		expect(meta?.preset).toBe('q4_k_m');
+		expect(parseQuantMeta(undefined)).toBeNull();
+		expect(parseQuantMeta('{invalid')).toBeNull();
+
+		expect(prequantMetaFor(meta, 'a.weight', 'U32')).toEqual({ fmt: 'q4a', G: 32 });
+		expect(prequantMetaFor(meta, 'b.weight', 'U32')).toEqual({ fmt: 'q3a', G: 64 });
+		expect(prequantMetaFor(null, 'legacy.weight', 'I8')).toEqual({ fmt: 'q8', G: 64 });
+		expect(prequantMetaFor(meta, 'plain.weight', 'BF16')).toBeNull();
+
+		// q8 I8 2D & 3D
+		expect(resolvePrequantShape('q8', { dtype: 'I8', shape: [128, 256] }, { shape: [128, 4] }, { fmt: 'q8', G: 64 })).toEqual({
+			N: 128,
+			K: 256,
+			wBytes: 128 * 256,
+			sBytes: 128 * 4 * 4
+		});
+		expect(resolvePrequantShape('voc', { dtype: 'I8', shape: [128, 1, 64] }, { shape: [128, 1] }, { fmt: 'q8', G: 64 })).toEqual({
+			N: 128,
+			K: 64,
+			wBytes: 128 * 64,
+			sBytes: 128 * 4
+		});
+		// q4a U32: K=2048 -> packedCols=256, scaleCols=2048/32=64
+		expect(resolvePrequantShape('q4a', { dtype: 'U32', shape: [512, 256] }, { shape: [512, 64] }, { fmt: 'q4a', G: 32 })).toEqual({
+			N: 512,
+			K: 2048,
+			wBytes: (512 * 2048) / 2,
+			sBytes: 512 * 64 * 4
+		});
+		// q3a U32: K=2048 -> packedCols=(2048/32)*3=192, scaleCols=2048/64=32
+		expect(resolvePrequantShape('q3a', { dtype: 'U32', shape: [512, 192] }, { shape: [512, 32] }, { fmt: 'q3a', G: 64 })).toEqual({
+			N: 512,
+			K: 2048,
+			wBytes: ((512 * 2048) / 32) * 12,
+			sBytes: 512 * 32 * 4
+		});
+		// Reject mismatched packed columns
+		expect(() =>
+			resolvePrequantShape('bad', { dtype: 'U32', shape: [512, 191] }, { shape: [512, 32] }, { fmt: 'q3a', G: 64 })
+		).toThrow();
 	});
 });

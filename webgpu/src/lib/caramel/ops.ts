@@ -1,5 +1,6 @@
 import { Gpu, Program, UniformArena, type Grid, type View } from './gpu';
 import * as K from './kernels';
+import type { QuantFmt } from './quant';
 
 /** A linear layer y = x W^T (+ b). W is [N, K] in one of the supported formats. */
 export interface Linear {
@@ -7,7 +8,7 @@ export interface Linear {
 	N: number;
 	K: number;
 	w: GPUBuffer;
-	/** Per-group scales for q8/q4, [N, K / G] f32. */
+	/** Per-group scales for q8/q4 (f32) or packed 2xf16 (scale, min) for q4a/q3a, [N, K / G]. */
 	scales?: GPUBuffer;
 	G?: number;
 	/** f32 bias [N]. */
@@ -104,7 +105,7 @@ export class Ops {
 		}
 		const MT = Ops.pickMT(M);
 		const RPT = this.rpt(M);
-		const align = lin.fmt === 'q4' ? 8 : lin.fmt === 'q8' ? 4 : 2;
+		const align = lin.fmt === 'q4' || lin.fmt === 'q4a' ? 8 : lin.fmt === 'q8' ? 4 : lin.fmt === 'q3a' ? 1 : 2;
 		if (x.stride % align || x.off % align) throw new Error(`${label}: x view not ${align}-aligned`);
 		const code = K.linearWGSL({ fmt: lin.fmt, MT, RPT, bias: !!lin.bias, act, acc, sg: this.gpu.subgroups, G: lin.G, fsqScale: o.fsqScale });
 		const u = this.arena.alloc([M, lin.N, lin.K, x.stride, x.off, y.stride, y.off, 0]);
@@ -152,7 +153,7 @@ export class Ops {
 	}
 
 	/** Quantise a bf16 [N, K] buffer into words + scales (see quantizeWGSL). */
-	quantize(prog: Program, src: GPUBuffer, words: GPUBuffer, scales: GPUBuffer, nElems: number, fmt: 'q8' | 'q4', G: number) {
+	quantize(prog: Program, src: GPUBuffer, words: GPUBuffer, scales: GPUBuffer, nElems: number, fmt: QuantFmt, G: number) {
 		const groups = nElems / G;
 		const u = this.arena.alloc([groups, 0, 0, 0]);
 		this.d(prog, K.quantizeWGSL(fmt, G), 'quantize', [u, src, words, scales], grid1(groups, 64));

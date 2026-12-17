@@ -15,14 +15,16 @@ npm run build      # static site in build/
 
 Open it in a desktop browser with WebGPU (Chrome or Edge). Press **Load**: the first time it fetches 2.4 GB from Hugging Face (pinned revision `c9d3330b`) into the origin-private file system. After that it loads from disk in a few seconds.
 
-Two weight formats, chosen in the UI:
+Four weight formats, chosen in the UI:
 
 | | download | GPU memory | what you get |
 | --- | ---: | ---: | --- |
-| **Fast (int8)** | 1.5 GB | ~1.1 GB | 8-bit weights from [skhromov/caramel-2-int8](https://huggingface.co/skhromov/caramel-2-int8); a little faster, very close takes |
-| **Reference (bf16)** | 2.4 GB | ~2.0 GB | the original weights, f32 math: the same take as `caramel.py` |
+| **Fast (`q8`)** | 1.5 GB | ~1.18 GB | 8-bit weights from [skhromov/caramel-2-int8](https://huggingface.co/skhromov/caramel-2-int8); a little faster, very close takes |
+| **Balanced (`q4_k_m`)** | 2.4 GB* | ~0.82 GB | mixed precision (`q8` flow/residual, `q4a`/`q3a` encoder/LM, `q8` vocoder); close to `q8` quality |
+| **Compact (`q4_k_s`)** | 2.4 GB* | ~0.58 GB | lowest-memory mixed precision (`q4a`/`q3a` + `q8` vocoder, ~648 MiB peak); more drift from reference |
+| **Reference (`bf16`)** | 2.4 GB | ~2.02 GB | the original weights, f32 math: the same take as `caramel.py` |
 
-The int8 repo holds only re-encoded weights (made by `scripts/export-int8.ts` with the same GPU kernel the runtime uses to quantise on load, so the takes are identical either way); the other files come from the original repo and are shared between both formats in the browser cache.
+\* The int8 repo holds pre-quantised weights (`scripts/export-int8.ts`); `q4_k_m` and `q4_k_s` currently share the original `2.4 GB` OPFS cache and quantise on the GPU at load time (~1.4 s) — pre-quantised exports (`npm run export:quant`) shrink downloads to ~1.12 GB and ~0.88 GB. See the [quantization report](docs/quantization-report.md) for full benchmarks and recipes.
 
 ## How it maps to caramel.py
 
@@ -95,7 +97,13 @@ The free-running takes are the same audio as MLX in float32. MLX's own bf16 engi
 | int8, group 64 | ~9 × 10⁻³ | 0.9–1.7 dB | 227 |
 | int4, group 32 | ~0.2 | 5–10 dB | 209 |
 
-The flow transformer runs 22 rows per step (11 tokens × cond/uncond), so it is bound by f32 FMA throughput rather than memory, and smaller weights barely speed it up. f16 math is no faster on Apple GPUs either (3.2 vs 3.05 TFLOPS measured). int4 buys about 8% over int8 at 20 times the drift, so int8 is the second option.
+The flow transformer runs 22 rows per step (11 tokens × cond/uncond), so it is bound by f32 FMA throughput rather than memory, and smaller weights barely speed it up. f16 math is no faster on Apple GPUs either (3.2 vs 3.05 TFLOPS measured). Uniform `q4` buys little speed at 20× the drift, so mixed-precision `q4_k_m` and `q4_k_s` keep flow/stop-critical layers at higher precision and compress the rest with asymmetric `q4a`/`q3a`.
+
+Evaluation and tooling scripts (see [docs/quantization-report.md](docs/quantization-report.md) for full results):
+
+- `npm run eval` — 8-case WebGPU evaluation (VRAM, teacher-forced component drift, DTW mel/spectral metrics)
+- `npm run sensitivity` — per-component, projection-family, layer-band, and vocoder sensitivity sweeps
+- `npm run export:quant` — export pre-quantised `q4_k_m` / `q4_k_s` `.safetensors` + `vocoder-q8` (bit-exact via `npm run verify:quant`)
 
 ## Speed
 

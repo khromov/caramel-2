@@ -4,7 +4,7 @@
   appearance, and the credit.
 -->
 <script lang="ts">
-	import { FORMATS, STEPS, type Format, type Steps } from '../app/studio.svelte';
+	import { FORMAT_ORDER, FORMATS, STEPS, type Steps } from '../app/studio.svelte';
 	import type { Chat, EnginePhase, ThreadApp } from './thread.svelte';
 	import Icon from './Icon.svelte';
 	import ToneGlyph from './ToneGlyph.svelte';
@@ -22,8 +22,7 @@
 	}
 	let { app, chat, phase, theme = $bindable(), onclose, onrecreate, credit = false }: Props = $props();
 	const s = $derived(app.s);
-	const other = $derived<Format>((s.loadedFormat ?? s.format) === 'q8' ? 'bf16' : 'q8');
-	const cachedTotal = $derived(s.cached.q8 + s.cached.bf16);
+	const cachedTotal = $derived(s.cachedTotalBytes);
 	const takes = $derived(app.takesOf(chat));
 	const st = $derived(app.lastStats);
 	const slow = $derived(!!st && speedX(st) < 1);
@@ -60,14 +59,10 @@
 		<h3>Engine</h3>
 		{#if s.loadedFormat}
 			<p class="engine">
-				<span class="fmt"><Icon name="check" size={14} stroke={2.4} />{FORMATS[s.loadedFormat].short} · {s.loadedFormat === 'q8' ? 'int8' : 'bf16'}</span>
+				<span class="fmt"><Icon name="check" size={14} stroke={2.4} />{FORMATS[s.loadedFormat].short} · {FORMATS[s.loadedFormat].tag}</span>
 				{#if s.mock}<span class="mock">mock</span>{/if}
 			</p>
-			<p class="muted mono">{s.gpuName}</p>
-			<button class="btn wide" onclick={() => s.load(other)} disabled={s.busy}>
-				Switch to {FORMATS[other].short}
-				<span class="mono dim">{s.downloadBytes(other) === 0 ? 'cached, instant' : `${formatBytes(s.downloadBytes(other))} download`}</span>
-			</button>
+			<p class="muted mono">{s.gpuName}{s.gpuName ? ' · ' : ''}{FORMATS[s.loadedFormat].vram}</p>
 		{:else}
 			<p class="engine">
 				<span class="fmt off">
@@ -77,6 +72,32 @@
 			{#if phase === 'lost'}
 				<button class="btn wide primary" onclick={() => app.reconnect()}>Reconnect</button>
 			{/if}
+		{/if}
+		{#if phase !== 'unsupported'}
+			<div class="fmt-list" role="group" aria-label="Weight formats">
+				{#each FORMAT_ORDER as f (f)}
+					{@const info = FORMATS[f]}
+					{@const active = s.loadedFormat === f}
+					{@const left = s.downloadBytes(f)}
+					<button
+						type="button"
+						class="fmt-row"
+						class:active
+						disabled={active || s.busy || s.status === 'loading'}
+						onclick={() => s.load(f)}
+					>
+						<span class="fr-top">
+							<span class="fr-name">{info.short} <span class="mono fr-tag">{info.tag}</span></span>
+							{#if active}
+								<span class="fr-badge"><Icon name="check" size={12} stroke={2.4} /> Active</span>
+							{:else}
+								<span class="fr-stat mono">{left === 0 ? 'cached' : formatBytes(left)}</span>
+							{/if}
+						</span>
+						<span class="fr-vram mono">{info.vram}</span>
+					</button>
+				{/each}
+			</div>
 		{/if}
 	</section>
 
@@ -335,11 +356,6 @@
 	}
 	.mono {
 		font-family: 'DM Mono', ui-monospace, monospace;
-	}
-	.dim {
-		color: var(--text-2);
-		font-size: 11.5px;
-		font-weight: 400;
 	}
 	.btn {
 		display: inline-flex;
@@ -672,6 +688,71 @@
 		height: 1px;
 		overflow: hidden;
 		clip-path: inset(50%);
+	}
+	.fmt-list {
+		display: flex;
+		flex-direction: column;
+		gap: 6px;
+		margin-top: 2px;
+	}
+	.fmt-row {
+		display: flex;
+		flex-direction: column;
+		gap: 2px;
+		width: 100%;
+		padding: 8px 10px;
+		border-radius: 12px;
+		border: 1px solid var(--line);
+		background: var(--surface);
+		color: var(--text);
+		text-align: left;
+		cursor: pointer;
+		transition: border-color 0.15s, background 0.15s;
+	}
+	.fmt-row:hover:not(:disabled) {
+		border-color: var(--text-3);
+	}
+	.fmt-row:disabled {
+		cursor: default;
+	}
+	.fmt-row:not(.active):disabled {
+		opacity: 0.55;
+	}
+	.fmt-row.active {
+		border-color: color-mix(in srgb, var(--ok) 45%, var(--line));
+		background: color-mix(in srgb, var(--ok) 7%, var(--surface));
+	}
+	.fr-top {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 6px;
+		width: 100%;
+	}
+	.fr-name {
+		font-size: 12.5px;
+		font-weight: 600;
+	}
+	.fr-tag {
+		font-size: 11px;
+		font-weight: 400;
+		color: var(--text-2);
+	}
+	.fr-badge {
+		display: inline-flex;
+		align-items: center;
+		gap: 3px;
+		font-size: 11px;
+		font-weight: 600;
+		color: var(--ok-ink);
+	}
+	.fr-stat {
+		font-size: 11px;
+		color: var(--text-2);
+	}
+	.fr-vram {
+		font-size: 11px;
+		color: var(--text-2);
 	}
 	.seedfield input:focus-visible {
 		outline: none;
