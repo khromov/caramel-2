@@ -29,7 +29,8 @@ describe.skipIf(!haveWeights)(`WebGPU runtime (${FORMAT}) vs MLX`, () => {
 		const c = compare(got, wav);
 		console.log(`[${name}] vocoder ${fmt(c)}`);
 		expect(got.length).toBe(wav.length);
-		expect(c.relL2).toBeLessThan(1e-4);
+		expect(c.relL2).toBeLessThan(engine.perf.vocMode === 'f16_repack' ? 2e-3 : 1e-4);
+		expect(c.cos).toBeGreaterThan(0.99999);
 	}, 120_000);
 
 	describe.each(CASES)('%s', (name) => {

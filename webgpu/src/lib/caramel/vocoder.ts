@@ -1,4 +1,4 @@
-import { Gpu, Program, view } from './gpu';
+import { Gpu, Program, UniformArena, view, type VocMode } from './gpu';
 import { Ops, type Linear } from './ops';
 import { info, readF32, type SafeTensors } from './safetensors';
 
@@ -29,7 +29,7 @@ export interface VocoderLoadProgress {
 }
 
 /**
- * Caramel-2's causal convolutional vocoder (CaramelVocoder), all f32. Latent frames of 64
+ * Caramel-2's causal convolutional vocoder (CaramelVocoder). Latent frames of 64
  * channels in, 1920 samples per frame out. Always runs in streaming form: convolution
  * history and transposed-conv tails are carried between chunks, which gives the same
  * samples as one-shot decoding (to float rounding).
@@ -59,8 +59,10 @@ export class Vocoder {
 		st: SafeTensors,
 		rates: number[],
 		progress?: VocoderLoadProgress,
-		signal?: AbortSignal
+		signal?: AbortSignal,
+		vocMode: VocMode = ops.vocMode
 	): Promise<Vocoder> {
+		const mode: VocMode = vocMode === 'f16_repack' && !gpu.f16 ? 'f32_repack' : vocMode;
 		const v = new Vocoder(gpu, ops, rates);
 		let loaded = 0;
 		let total = 0;
@@ -73,11 +75,53 @@ export class Vocoder {
 			return d;
 		};
 		const up = async (name: string) => gpu.upload(await f(name), name);
+
+		const makeLinear = async (
+			N: number,
+			K: number,
+			raw: Float32Array,
+			label: string,
+			repackTile: boolean,
+			bias?: GPUBuffer
+		): Promise<Linear> => {
+			if (mode === 'baseline' || (!repackTile && mode === 'f32_repack')) {
+				return { fmt: 'f32', N, K, w: gpu.upload(raw, label), bias };
+			}
+			const tn = 4;
+			const wgX = 8;
+			const tileN = tn * wgX;
+			const nTiles = Math.ceil(N / tileN);
+			const isF16 = mode === 'f16_repack';
+			const kind = !repackTile ? 'f16_direct' : isF16 ? 'f16_repack' : 'f32_repack';
+			const dstBytes = isF16
+				? (!repackTile ? N * K * 2 : nTiles * (K / 4) * tileN * 8)
+				: nTiles * (K / 4) * tileN * 16;
+			const src = gpu.upload(raw, 'voc_tmp');
+			const dst = gpu.buffer(dstBytes, label);
+			const arena = new UniformArena(gpu);
+			const prog = new Program();
+			try {
+				ops.withArena(arena, () => ops.repackVocoder(prog, src, dst, N, K, kind, tn, wgX));
+				await prog.run(gpu);
+			} finally {
+				gpu.release(src);
+				arena.destroy();
+			}
+			return {
+				fmt: isF16 ? 'f16' : 'f32',
+				N,
+				K,
+				w: dst,
+				bias,
+				repack: repackTile ? { tn, wgX } : undefined
+			};
+		};
+
 		v.in0w = await up('in0.w');
 		v.in0b = await up('in0.b');
 		v.latDim = info(st, 'in0.w').shape[0];
 		const in1 = info(st, 'in1.w');
-		v.in1 = { fmt: 'f32', N: in1.shape[0], K: in1.shape[2], w: await up('in1.w'), bias: await up('in1.b') };
+		v.in1 = await makeLinear(in1.shape[0], in1.shape[2], await f('in1.w'), 'in1.w', false, await up('in1.b'));
 		for (let bi = 0; bi < rates.length; bi++) {
 			const p = `b${bi}`;
 			const s = rates[bi];
@@ -88,17 +132,20 @@ export class Vocoder {
 			for (let co = 0; co < cout; co++)
 				for (let k = 0; k < kk; k++)
 					perm.set(raw.subarray((co * kk + k) * cin, (co * kk + k + 1) * cin), (k * cout + co) * cin);
+			const upLin = await makeLinear(kk * cout, cin, perm, `${p}.up_w`, bi > 0);
 			const res: ResUnit[] = [];
 			for (let ri = 0; ri < 3; ri++) {
 				const r = `${p}.r${ri}`;
 				const c = info(st, `${r}.w3`).shape[0];
+				const w3Raw = await f(`${r}.w3`);
+				const b3Buf = await up(`${r}.b3`);
 				res.push({
 					a0: await up(`${r}.a0`),
 					w1: await up(`${r}.w1`),
 					b1: await up(`${r}.b1`),
 					dil: [1, 3, 9][ri],
 					a2: await up(`${r}.a2`),
-					w3: { fmt: 'f32', N: c, K: c, w: await up(`${r}.w3`), bias: await up(`${r}.b3`) }
+					w3: await makeLinear(c, c, w3Raw, `${r}.w3`, true, b3Buf)
 				});
 			}
 			v.blocks.push({
@@ -108,7 +155,7 @@ export class Vocoder {
 				srScale: await up(`${p}.sr_scale`),
 				srBias: await up(`${p}.sr_bias`),
 				upA: await up(`${p}.up_a`),
-				up: { fmt: 'f32', N: kk * cout, K: cin, w: gpu.upload(perm, `${p}.up_w`) },
+				up: upLin,
 				upB: await up(`${p}.up_b`),
 				res
 			});
@@ -136,6 +183,7 @@ export class VocoderStream {
 	private bufs: Record<string, GPUBuffer>;
 	private hist = new Map<string, GPUBuffer>();
 	private tails: GPUBuffer[] = [];
+	readonly staging: GPUBuffer;
 	/** [unused, frameOffset / 4] read by the copy that pulls latents out of a patch buffer. */
 	readonly vpos: GPUBuffer;
 
@@ -154,6 +202,11 @@ export class VocoderStream {
 		this.bufs = { x: mk('voc_x'), t: mk('voc_t'), y: mk('voc_y'), z: mk('voc_z') };
 		this.lat = g.f32(T * voc.latDim, 'voc_lat');
 		this.audio = g.f32(T * voc.hop, 'voc_audio');
+		this.staging = g.device.createBuffer({
+			size: T * voc.hop * 4,
+			usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+			label: 'voc_staging'
+		});
 		this.vpos = g.buffer(16, 'voc_pos');
 		const H = (key: string, rows: number, C: number) => {
 			const b = g.f32(rows * C, `hist_${key}`);
@@ -172,6 +225,10 @@ export class VocoderStream {
 		let maxHist = 0;
 		for (const [, b] of this.hist) maxHist = Math.max(maxHist, b.size / 4);
 		this.bufs.histTmp = g.f32(maxHist, 'hist_tmp');
+	}
+
+	destroy(): void {
+		this.staging.destroy();
 	}
 
 	/** Zero the convolution history (start of a new utterance). */
@@ -244,10 +301,23 @@ export class VocoderStream {
 		for (let f0 = 0; f0 < frames; f0 += this.maxFrames) {
 			if (signal?.aborted) return new Float32Array(0);
 			const n = Math.min(this.maxFrames, frames - f0);
+			const bytes = n * this.voc.hop * 4;
 			g.write(this.lat, 0, latents.subarray(f0 * C, (f0 + n) * C));
-			await this.program(n).run(g);
-			if (signal?.aborted) return new Float32Array(0);
-			out.set(await g.readF32(this.audio, n * this.voc.hop), f0 * this.voc.hop);
+			const enc = g.device.createCommandEncoder();
+			const pass = enc.beginComputePass();
+			this.program(n).encode(pass);
+			pass.end();
+			enc.copyBufferToBuffer(this.audio, 0, this.staging, 0, bytes);
+			g.device.queue.submit([enc.finish()]);
+			let mapped = false;
+			try {
+				await this.staging.mapAsync(GPUMapMode.READ, 0, bytes);
+				mapped = true;
+				if (signal?.aborted) return new Float32Array(0);
+				out.set(new Float32Array(this.staging.getMappedRange(0, bytes)), f0 * this.voc.hop);
+			} finally {
+				if (mapped) this.staging.unmap();
+			}
 		}
 		return out;
 	}

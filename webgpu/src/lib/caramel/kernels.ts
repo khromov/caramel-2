@@ -325,7 +325,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 export const attnScoresWGSL = /* wgsl */ `
 struct P {
   L: u32, S: u32, H: u32, group: u32, causal: u32, past: u32, usePos: u32, qs: u32,
-  qo: u32, ks: u32, ko: u32, kb: u32, kh: u32, scale: f32, _a: u32, _b: u32
+  qo: u32, ks: u32, ko: u32, kb: u32, kh: u32, scale: f32, qb: u32, _b: u32
 }
 @group(0) @binding(0) var<uniform> p: P;
 @group(0) @binding(1) var<storage, read> Q: array<vec4<f32>>;
@@ -347,7 +347,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   var visible = s < nkeys;
   if (p.causal != 0u && s > p.past + l) { visible = false; }
   if (!visible) { SC[out] = -3.0e38; return; }
-  let qb = ((b * p.L + l) * p.qs + p.qo + h * 128u) / 4u;
+  let qb = (b * p.qb + l * p.qs + p.qo + h * 128u) / 4u;
   let kb = (b * p.kb + (h / p.group) * p.kh + s * p.ks + p.ko) / 4u;
   var acc = 0.0;
   for (var d = 0u; d < 32u; d++) { acc += dot(Q[qb + d], Kb[kb + d]); }
