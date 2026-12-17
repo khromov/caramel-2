@@ -18,6 +18,18 @@ export interface ScoreResult {
 	scores: number[];
 }
 
+export interface ScoreBreakdown {
+	score: number;
+	hnr: number;
+	fry: number;
+	bleed: number;
+	bleedPen: number;
+	sim: number;
+	durDev: number;
+	stopPen: number;
+	dur: number;
+}
+
 type SosSection = readonly [number, number, number, number, number, number];
 
 // scipy.signal.butter(3, [80.0, 3400.0], btype="bandpass", fs=48000, output="sos")
@@ -176,14 +188,14 @@ export function medianDuration(durations: readonly number[], stopped: readonly b
 	return percentile(clean.length ? clean : durations, 50);
 }
 
-/** Score a single candidate against a precomputed batch median duration and unit refVec. */
-export function scoreCandidate(
+/** Score a single candidate against a precomputed batch median duration and unit refVec, with component breakdown. */
+export function scoreCandidateDetailed(
 	cand: Candidate,
 	medDur: number,
 	refUnit: Float32Array | null,
 	sr = 48000,
 	scratch?: { re: Float64Array; im: Float64Array }
-): number {
+): ScoreBreakdown {
 	if (sr !== 48000) throw new Error(`scoreCandidate expects sr=48000, got ${sr}`);
 	const { patches, wav, stopped } = cand;
 	const win = Math.trunc(0.03 * sr);
@@ -192,7 +204,9 @@ export function scoreCandidate(
 	const lagHi = Math.trunc(sr / 65);
 	const fryLag = Math.trunc(sr / 79);
 
-	if (wav.length < win * 4 || !allFinite(wav) || !allFinite(patches)) return -Infinity;
+	if (wav.length < win * 4 || !allFinite(wav) || !allFinite(patches)) {
+		return { score: -Infinity, hnr: 0, fry: 1, bleed: 0, bleedPen: 0, sim: 0, durDev: 0, stopPen: stopped ? 0 : 3.5, dur: wav.length / sr };
+	}
 
 	const dur = wav.length / sr;
 	const re = scratch?.re ?? new Float64Array(NFFT);
@@ -311,7 +325,28 @@ export function scoreCandidate(
 	const stopPen = stopped ? 0.0 : 3.5;
 
 	const score = 2.6 * hnr - 2.2 * fryFrac - 3.5 * bleedPen + 1.6 * sim - 2.2 * durDev - stopPen;
-	return Number.isFinite(score) ? score : -Infinity;
+	return {
+		score: Number.isFinite(score) ? score : -Infinity,
+		hnr,
+		fry: fryFrac,
+		bleed,
+		bleedPen,
+		sim,
+		durDev,
+		stopPen,
+		dur
+	};
+}
+
+/** Score a single candidate against a precomputed batch median duration and unit refVec. */
+export function scoreCandidate(
+	cand: Candidate,
+	medDur: number,
+	refUnit: Float32Array | null,
+	sr = 48000,
+	scratch?: { re: Float64Array; im: Float64Array }
+): number {
+	return scoreCandidateDetailed(cand, medDur, refUnit, sr, scratch).score;
 }
 
 /** Rank candidates identically to caramel._score_candidates (sr = 48000). */

@@ -4,7 +4,7 @@ import { bf16ToF32, type ScheduleName } from './math';
 import { AcousticModel, Generator, type CaramelConfig, type LoadProgress, type WeightFormat } from './model';
 import { Ops } from './ops';
 import { openSafetensors, type ByteSource } from './safetensors';
-import { medianDuration, normalizeRefVec, scoreCandidate } from './score';
+import { medianDuration, normalizeRefVec, scoreCandidateDetailed, type ScoreBreakdown } from './score';
 import { promptIds, type Style } from './text';
 import { Vocoder, type VocoderStream } from './vocoder';
 
@@ -51,12 +51,19 @@ export interface SpeakStats {
 	totalMs: number;
 	prefillMs: number;
 	msPerPatch: number;
+	patchLoopMs?: number;
+	vocoderMs?: number;
+	scoreMs?: number;
 	/** Winning seed (equals request seed when bestOf = 1, or seed + bestIndex). */
 	seed?: number;
 	/** Number of parallel candidates scored (1..4). */
 	bestOf?: number;
 	/** Index of the winning candidate (0..bestOf-1). */
 	bestIndex?: number;
+	/** Score of the winning candidate (when bestOf > 1). */
+	bestScore?: number;
+	/** Detailed score breakdown of the winning candidate (when bestOf > 1). */
+	bestScoreBreakdown?: ScoreBreakdown;
 }
 
 export type SpeakEvent =
@@ -73,9 +80,20 @@ export class CaramelEngine {
 	readonly helpers: Helpers;
 	readonly model: AcousticModel;
 	readonly vocoder: Vocoder;
-	readonly perf: Required<PerfOpts>;
+	readonly perf: {
+		vocMode: VocMode;
+		q8Mode: Q8Mode;
+		l11Prune: boolean;
+		pipelineSync: boolean;
+		zeroStep: number | undefined;
+		cfgTailOff: number;
+		stopEarly: boolean;
+		mixedQ4Lm: boolean;
+		vocQ8B01: boolean;
+	};
 	private vstream: VocoderStream;
 	private gens = new Map<string, Generator>();
+	private lastGen: Generator | null = null;
 	private busy = false;
 
 	private constructor(
@@ -84,7 +102,7 @@ export class CaramelEngine {
 		helpers: Helpers,
 		model: AcousticModel,
 		vocoder: Vocoder,
-		perf: Required<PerfOpts>
+		perf: CaramelEngine['perf']
 	) {
 		this.gpu = gpu;
 		this.ops = ops;
@@ -98,11 +116,16 @@ export class CaramelEngine {
 	static async load(gpuApi: GPU, src: EngineSources, opts: LoadOptions = {}): Promise<CaramelEngine> {
 		const gpu = await Gpu.create(gpuApi, opts);
 		const defaults = defaultPerfOpts(gpu);
-		const perf: Required<PerfOpts> = {
+		const perf: CaramelEngine['perf'] = {
 			vocMode: opts.vocMode ?? defaults.vocMode,
 			q8Mode: opts.q8Mode ?? defaults.q8Mode,
 			l11Prune: opts.l11Prune ?? defaults.l11Prune,
-			pipelineSync: opts.pipelineSync ?? defaults.pipelineSync
+			pipelineSync: opts.pipelineSync ?? defaults.pipelineSync,
+			zeroStep: opts.zeroStep,
+			cfgTailOff: opts.cfgTailOff ?? 0,
+			stopEarly: !!opts.stopEarly,
+			mixedQ4Lm: !!opts.mixedQ4Lm,
+			vocQ8B01: !!opts.vocQ8B01
 		};
 		try {
 			const ops = new Ops(gpu, perf);
@@ -128,7 +151,8 @@ export class CaramelEngine {
 					p?.(l, t + vocBytes, label);
 				},
 				opts.signal,
-				perf.q8Mode
+				perf.q8Mode,
+				perf.mixedQ4Lm
 			);
 			const voc = await Vocoder.load(
 				gpu,
@@ -137,7 +161,8 @@ export class CaramelEngine {
 				src.config.vocoder_rates,
 				(l) => p?.(modelTotal + l, modelTotal + vocBytes, 'vocoder'),
 				opts.signal,
-				perf.vocMode
+				perf.vocMode,
+				perf.vocQ8B01
 			);
 			await gpu.device.queue.onSubmittedWorkDone();
 			return new CaramelEngine(gpu, ops, helpers, am, voc, perf);
@@ -161,14 +186,17 @@ export class CaramelEngine {
 		schedule: ScheduleName = 'cosine125_180',
 		batchSize = 1,
 		l11Prune = this.perf.l11Prune,
-		q8Mode = this.perf.q8Mode
+		q8Mode = this.perf.q8Mode,
+		zeroStep = this.perf.zeroStep,
+		cfgTailOff = this.perf.cfgTailOff
 	): Generator {
-		const key = `${cacheLen}:${steps}:${schedule}:${batchSize}:${q8Mode}:${l11Prune}`;
+		const key = `${cacheLen}:${steps}:${schedule}:${batchSize}:${q8Mode}:${l11Prune}:${zeroStep ?? 'auto'}:${cfgTailOff}`;
 		let g = this.gens.get(key);
 		if (g) {
 			// Refresh LRU position.
 			this.gens.delete(key);
 			this.gens.set(key, g);
+			this.lastGen = g;
 			return g;
 		}
 		const newSlots = cacheLen * batchSize;
@@ -179,13 +207,31 @@ export class CaramelEngine {
 		};
 		while (this.gens.size > 0 && (this.gens.size >= CaramelEngine.MAX_GENS || usedSlots() + newSlots > CaramelEngine.MAX_GEN_SLOTS)) {
 			const oldestKey = this.gens.keys().next().value!;
-			this.gens.get(oldestKey)!.destroy();
+			const victim = this.gens.get(oldestKey)!;
+			if (this.lastGen === victim) this.lastGen = null;
+			victim.destroy();
 			this.gens.delete(oldestKey);
 		}
 		this.ops.q8Mode = q8Mode;
-		g = new Generator(this.model, cacheLen, steps, schedule, batchSize, l11Prune);
+		g = new Generator(this.model, cacheLen, steps, schedule, batchSize, l11Prune, zeroStep, cfgTailOff);
 		this.gens.set(key, g);
+		this.lastGen = g;
 		return g;
+	}
+
+	/** Score a single-take utterance post-hoc using the last generator's patches on GPU. */
+	async scoreUtterance(wav: Float32Array, stats: SpeakStats, voice = 'caramel-2-female'): Promise<ScoreBreakdown | null> {
+		if (!this.lastGen || stats.patches <= 0) return null;
+		const PF = this.model.cfg.patch_size * this.model.cfg.feat_dim;
+		const B = this.lastGen.batchSize;
+		const idx = stats.bestIndex ?? 0;
+		const raw = await this.gpu.readF32(this.lastGen.patches, stats.patches * B * PF);
+		const patches = new Float32Array(stats.patches * PF);
+		for (let p = 0; p < stats.patches; p++) {
+			patches.set(raw.subarray((p * B + idx) * PF, (p * B + idx + 1) * PF), p * PF);
+		}
+		const refUnit = normalizeRefVec(this.model.voice(voice).vec);
+		return scoreCandidateDetailed({ patches, wav, stopped: stats.stopped }, wav.length / SAMPLE_RATE, refUnit, SAMPLE_RATE);
 	}
 
 	/** Noise exactly as caramel.py draws it: seed, then normal((cap, 1, 4, 64), bfloat16). */
@@ -233,6 +279,8 @@ export class CaramelEngine {
 		const q8Mode = req.q8Mode ?? this.perf.q8Mode;
 		const l11Prune = req.l11Prune ?? this.perf.l11Prune;
 		const pipelineSync = req.pipelineSync ?? this.perf.pipelineSync;
+		const zeroStep = req.zeroStep !== undefined ? req.zeroStep : this.perf.zeroStep;
+		const cfgTailOff = req.cfgTailOff ?? this.perf.cfgTailOff;
 		if (steps < 2) throw new Error('steps must be at least 2');
 		const t0 = performance.now();
 		const ids = promptIds(this.helpers, req.text, style, req.toneText);
@@ -246,7 +294,7 @@ export class CaramelEngine {
 			return;
 		}
 		this.ops.q8Mode = q8Mode;
-		const gen = this.generator(cacheLen, steps, schedule, 1, l11Prune, q8Mode);
+		const gen = this.generator(cacheLen, steps, schedule, 1, l11Prune, q8Mode, zeroStep, cfgTailOff);
 		await gen.buildTables();
 		if (req.signal?.aborted) {
 			const t1 = performance.now();
@@ -278,6 +326,7 @@ export class CaramelEngine {
 		let firstAudio = 0;
 		let n = 0;
 		let stopped = false;
+		let vocoderMs = 0;
 
 		const posTable = pipelineSync
 			? (() => {
@@ -342,6 +391,7 @@ export class CaramelEngine {
 				if (done) stopped = i > 2 && stop === 1;
 				// Vocode pairs of patches (320 ms), plus a final odd patch.
 				if (i % 2 === 1 || done) {
+					const tv0 = performance.now();
 					const frames = i % 2 === 1 ? 8 : 4;
 					const first = i % 2 === 1 ? i - 1 : i;
 					const bytes = frames * hop * 4;
@@ -369,6 +419,7 @@ export class CaramelEngine {
 							curAudioRead = null;
 						}
 					}
+					vocoderMs += performance.now() - tv0;
 					if (!firstAudio) firstAudio = performance.now();
 					yield { type: 'audio', samples };
 				}
@@ -396,6 +447,8 @@ export class CaramelEngine {
 				totalMs: t1 - t0,
 				prefillMs: tPrefill - t0,
 				msPerPatch: n > 0 ? (t1 - tPrefill) / n : 0,
+				patchLoopMs: t1 - tPrefill - vocoderMs,
+				vocoderMs,
 				seed,
 				bestOf: 1,
 				bestIndex: 0
@@ -412,6 +465,9 @@ export class CaramelEngine {
 		const q8Mode = req.q8Mode ?? this.perf.q8Mode;
 		const l11Prune = req.l11Prune ?? this.perf.l11Prune;
 		const pipelineSync = req.pipelineSync ?? this.perf.pipelineSync;
+		const zeroStep = req.zeroStep !== undefined ? req.zeroStep : this.perf.zeroStep;
+		const cfgTailOff = req.cfgTailOff ?? this.perf.cfgTailOff;
+		const stopEarly = req.stopEarly ?? this.perf.stopEarly;
 		if (steps < 2) throw new Error('steps must be at least 2');
 		const t0 = performance.now();
 		const ids = promptIds(this.helpers, req.text, style, req.toneText);
@@ -437,7 +493,7 @@ export class CaramelEngine {
 			return;
 		}
 		this.ops.q8Mode = q8Mode;
-		const gen = this.generator(cacheLen, steps, schedule, B, l11Prune, q8Mode);
+		const gen = this.generator(cacheLen, steps, schedule, B, l11Prune, q8Mode, zeroStep, cfgTailOff);
 		await gen.buildTables();
 		if (req.signal?.aborted) {
 			yield emptyDone();
@@ -538,6 +594,7 @@ export class CaramelEngine {
 						total: B
 					};
 					if (done.every(Boolean)) break;
+					if (stopEarly && B > 1 && finishLens.length >= B - 1) break;
 					if (finishLens.length >= Math.floor((B + 1) / 2)) {
 						const sorted = [...finishLens].sort((a, b) => a - b);
 						const mid = sorted.length >> 1;
@@ -605,6 +662,7 @@ export class CaramelEngine {
 					};
 
 					if (done.every(Boolean)) break;
+					if (stopEarly && B > 1 && finishLens.length >= B - 1) break;
 					if (finishLens.length >= Math.floor((B + 1) / 2)) {
 						const sorted = [...finishLens].sort((a, b) => a - b);
 						const mid = sorted.length >> 1;
@@ -627,6 +685,7 @@ export class CaramelEngine {
 		// Read back generated patches, then vocode and score one candidate at a time so only the
 		// winning WAV is retained in JS memory (avoids holding B full-length WAVs at once).
 		const allPatches = await this.gpu.readF32(gen.patches, n * B * PF);
+		const tLoopEnd = performance.now();
 		const patchSec = (this.model.cfg.patch_size * hop) / SAMPLE_RATE;
 		const medDur = medianDuration(
 			lengths.map((len) => len * patchSec),
@@ -637,27 +696,38 @@ export class CaramelEngine {
 
 		let bestIndex = 0;
 		let bestScore = -1e9;
+		let bestScoreBreakdown: ScoreBreakdown | undefined;
 		let bestWav: Float32Array | null = null;
 		let bestStopped = false;
+		let vocoderMs = 0;
+		let scoreMs = 0;
+		const anyStopped = finishLens.length > 0;
 		for (let k = 0; k < B; k++) {
 			if (req.signal?.aborted) {
 				yield emptyDone(tPrefill - t0);
 				return;
 			}
+			if (stopEarly && anyStopped && !done[k]) continue;
 			const len = lengths[k];
 			const patches = new Float32Array(len * PF);
 			for (let p = 0; p < len; p++) {
 				patches.set(allPatches.subarray((p * B + k) * PF, (p * B + k + 1) * PF), p * PF);
 			}
+			const tv0 = performance.now();
 			this.vstream.reset();
 			const wav = await this.vstream.decode(patches, req.signal);
+			vocoderMs += performance.now() - tv0;
 			if (req.signal?.aborted) {
 				yield emptyDone(tPrefill - t0);
 				return;
 			}
-			const score = scoreCandidate({ patches, wav, stopped: done[k] }, medDur, refUnit, SAMPLE_RATE, fftScratch);
+			const ts0 = performance.now();
+			const breakdown = scoreCandidateDetailed({ patches, wav, stopped: done[k] }, medDur, refUnit, SAMPLE_RATE, fftScratch);
+			const score = breakdown.score;
+			scoreMs += performance.now() - ts0;
 			if (bestWav === null || (Number.isFinite(score) && score > bestScore)) {
 				bestScore = Number.isFinite(score) ? score : bestScore;
+				bestScoreBreakdown = breakdown;
 				bestIndex = k;
 				bestWav = wav;
 				bestStopped = done[k];
@@ -682,9 +752,14 @@ export class CaramelEngine {
 				totalMs: t1 - t0,
 				prefillMs: tPrefill - t0,
 				msPerPatch: winPatches > 0 ? (t1 - tPrefill) / winPatches : 0,
+				patchLoopMs: tLoopEnd - tPrefill,
+				vocoderMs,
+				scoreMs,
 				seed: seed + bestIndex,
 				bestOf: B,
-				bestIndex
+				bestIndex,
+				bestScore,
+				bestScoreBreakdown
 			}
 		};
 	}

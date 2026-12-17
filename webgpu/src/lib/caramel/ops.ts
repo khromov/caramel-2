@@ -79,9 +79,9 @@ export class Ops {
 		this.arena.destroy();
 	}
 
-	private ensureXq(M: number, Kval: number): { xq: GPUBuffer; xs: GPUBuffer } {
+	private ensureXq(M: number, Kval: number, G = 64): { xq: GPUBuffer; xs: GPUBuffer } {
 		const needQ = Math.max(16, M * Kval);
-		const needS = Math.max(16, (M * Kval * 4) / 64);
+		const needS = Math.max(16, (M * Kval * 4) / G);
 		if (!this.xq || this.xq.size < needQ) {
 			if (this.xq) this.gpu.release(this.xq);
 			this.xq = this.gpu.buffer(Math.max(needQ, 128 * 4096), 'sdot_xq');
@@ -320,6 +320,37 @@ export class Ops {
 			}
 		}
 
+		// ---- Q4 fast SDOT path ----
+		if (lin.fmt === 'q4') {
+			const aligned4 = x.stride % 4 === 0 && x.off % 4 === 0;
+			if (this.q8Mode === 'sdot' && this.gpu.sdot && this.gpu.subgroups && M <= 4 && lin.K % 512 === 0 && aligned4) {
+				const G = lin.G ?? 32;
+				const nG = lin.K / G;
+				if (G === 32) {
+					const { xq, xs } = this.ensureXq(M, lin.K, 32);
+					const uq = this.arena.alloc([M, lin.K, nG, x.stride, x.off, 0, 0, 0]);
+					this.d(prog, KF.quantizeX32WGSL(), `${label} quantX32`, [uq, x.buf, xq, xs], [ceil(nG, 16), M, 1]);
+					const rpt = lin.N >= 4096 ? 1 : 2;
+					const sgsPerWg = 4;
+					const code = KF.q6SdotSgQ4WGSL({
+						mt: M,
+						rpt,
+						sgsPerWg,
+						sgSize: this.gpu.subgroupSize,
+						bias: !!lin.bias,
+						act,
+						acc,
+						fsqScale: o.fsqScale
+					});
+					const u = this.arena.alloc([M, lin.N, lin.K, lin.K, 0, y.stride, y.off, 0]);
+					const b: (GPUBuffer | GPUBufferBinding)[] = [u, xq, lin.w, y.buf, lin.scales!, xs];
+					if (lin.bias) b.push(lin.bias);
+					this.d(prog, code, label, b, [ceil(lin.N, sgsPerWg * rpt), 1, 1]);
+					return;
+				}
+			}
+		}
+
 		// ---- Baseline path (bf16 / q4 / f32<=32 / q8 baseline) ----
 		const baseFmt = lin.fmt as K.WFmt;
 		if (M >= 2) {
@@ -382,6 +413,20 @@ export class Ops {
 		const groups = nElems / G;
 		const u = this.arena.alloc([groups, 0, 0, 0]);
 		this.d(prog, K.quantizeWGSL(fmt, G), 'quantize', [u, src, words, scales], grid1(groups, 64));
+	}
+
+	/** Quantise an f32 [N, K] buffer into q8 (G=64) words + scales on GPU. */
+	quantizeF32toQ8(prog: Program, src: GPUBuffer, words: GPUBuffer, scales: GPUBuffer, nElems: number) {
+		const groups = nElems / 64;
+		const u = this.arena.alloc([groups, 0, 0, 0]);
+		this.d(prog, KF.quantizeF32toQ8WGSL, 'quantize_f32_q8', [u, src, words, scales], grid1(groups, 64));
+	}
+
+	/** Requantise a q8 (G=64) [N, K] weight matrix into q4 (G=32) on GPU. */
+	requantQ8toQ4(prog: Program, srcW: GPUBuffer, srcS: GPUBuffer, dstW: GPUBuffer, dstS: GPUBuffer, N: number, Kval: number) {
+		const groups = (N * Kval) / 32;
+		const u = this.arena.alloc([groups, 0, 0, 0]);
+		this.d(prog, KF.requantQ8toQ4WGSL, 'requant_q8_q4', [u, srcW, srcS, dstW, dstS], grid1(groups, 64));
 	}
 
 	/** Repack/convert f32 [N, K] vocoder weights on GPU. */

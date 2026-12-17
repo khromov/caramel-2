@@ -138,15 +138,16 @@ class Loader {
 		const doRepack = fmt === 'q8' && !!repack && this.gpu.sdot && this.gpu.subgroups && K % 64 === 0;
 		let lin: Linear;
 		if (infos[0].dtype === 'I8') {
-			// Pre-quantised checkpoint (skhromov/caramel-2-int8): bytes go to the GPU as they are.
-			if (fmt !== 'q8') throw new Error(`${names[0]} is int8 in this checkpoint; load it with format "q8"`);
+			// Pre-quantised checkpoint (skhromov/caramel-2-int8): bytes go to the GPU as they are (or requantised to q4).
+			if (fmt !== 'q8' && fmt !== 'q4') throw new Error(`${names[0]} is int8 in this checkpoint; load it with format "q8"`);
 			const G = GROUP.q8;
 			const wBytes = N * K;
 			const sBytes = (N * K * 4) / G;
-			const wSrc = doRepack
+			const stageQ8 = doRepack || fmt === 'q4';
+			const wSrc = stageQ8
 				? this.gpu.device.createBuffer({ size: Math.max(16, wBytes), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST, label: 'q8-rep-w' })
 				: this.gpu.buffer(wBytes, names[0] + '.q');
-			const scSrc = doRepack
+			const scSrc = stageQ8
 				? this.gpu.device.createBuffer({ size: Math.max(16, sBytes), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST, label: 'q8-rep-s' })
 				: this.gpu.buffer(sBytes, names[0] + '.s');
 			let wo = 0;
@@ -162,7 +163,22 @@ class Loader {
 				so += sb.byteLength;
 				this.tick(wb.byteLength + sb.byteLength, n);
 			}
-			if (doRepack && repack) {
+			if (fmt === 'q4') {
+				if (K % 64 !== 0) throw new Error(`${names[0]}: q8->q4 requant requires K%64`);
+				const wDst = this.gpu.buffer((N * K) / 2, names[0] + '.q4');
+				const sDst = this.gpu.buffer((N * K * 4) / GROUP.q4, names[0] + '.s4');
+				const prog = new Program();
+				this.ops.requantQ8toQ4(prog, wSrc, scSrc, wDst, sDst, N, K);
+				const enc = this.gpu.device.createCommandEncoder();
+				const pass = enc.beginComputePass();
+				prog.encode(pass);
+				pass.end();
+				this.gpu.device.queue.submit([enc.finish()]);
+				this.staging.push(wSrc, scSrc);
+				this.stagingBytes += wBytes + sBytes;
+				if (this.stagingBytes > 128 * MB) await this.drain();
+				lin = { fmt: 'q4', N, K, G: GROUP.q4, w: wDst, scales: sDst };
+			} else if (doRepack && repack) {
 				const tileN = repack.tn * repack.wgX;
 				const nTiles = Math.ceil(N / tileN);
 				const wDst = this.gpu.buffer(nTiles * (K / 16) * tileN * 16, names[0] + '.qr');
@@ -250,7 +266,8 @@ class Loader {
 		kvh: number,
 		eps: number,
 		nLayers = cfg.num_layers,
-		repackMode: 'none' | 'encoder' | 'decoder' = 'none'
+		repackMode: 'none' | 'encoder' | 'decoder' = 'none',
+		fmt: WeightFormat = this.fmt
 	): Promise<Stack> {
 		const layers: Layer[] = [];
 		const rep16 = repackMode !== 'none' ? { tn: 4, wgX: 16 } : undefined;
@@ -260,11 +277,12 @@ class Loader {
 			layers.push({
 				ln1: await this.f32(`${p}.input_layernorm.weight`),
 				ln2: await this.f32(`${p}.post_attention_layernorm.weight`),
-				qkv: await this.linear([`${p}.self_attn.q_proj.weight`, `${p}.self_attn.k_proj.weight`, `${p}.self_attn.v_proj.weight`], undefined, this.fmt, rep16),
-				o: await this.linear([`${p}.self_attn.o_proj.weight`], undefined, this.fmt, rep16),
-				gu: await this.linear([`${p}.mlp.gate_proj.weight`, `${p}.mlp.up_proj.weight`], undefined, this.fmt, repGu),
-				down: await this.linear([`${p}.mlp.down_proj.weight`], undefined, this.fmt, rep16)
+				qkv: await this.linear([`${p}.self_attn.q_proj.weight`, `${p}.self_attn.k_proj.weight`, `${p}.self_attn.v_proj.weight`], undefined, fmt, rep16),
+				o: await this.linear([`${p}.self_attn.o_proj.weight`], undefined, fmt, rep16),
+				gu: await this.linear([`${p}.mlp.gate_proj.weight`, `${p}.mlp.up_proj.weight`], undefined, fmt, repGu),
+				down: await this.linear([`${p}.mlp.down_proj.weight`], undefined, fmt, rep16)
 			});
+			if (fmt === 'q4' && this.fmt === 'q8') await this.drain();
 		}
 		return {
 			layers,
@@ -331,15 +349,17 @@ export class AcousticModel {
 		format: WeightFormat = 'bf16',
 		progress?: LoadProgress,
 		signal?: AbortSignal,
-		q8Mode: Q8Mode = ops.q8Mode
+		q8Mode: Q8Mode = ops.q8Mode,
+		mixedQ4Lm = false
 	): Promise<AcousticModel> {
 		const m = new AcousticModel(gpu, ops, cfg, model, format);
 		const L = new Loader(gpu, ops, model, format, progress, signal);
 		const b = cfg.backbone;
 		const kvh = b.num_kv_heads;
 		const doSdotRepack = format === 'q8' && q8Mode === 'sdot' && gpu.sdot && gpu.subgroups;
-		m.base = await L.stack('base_lm', b, kvh, b.rms_eps);
-		m.residual = await L.stack('residual_lm', b, kvh, b.rms_eps, b.residual_layers);
+		const lmFmt: WeightFormat = mixedQ4Lm && (format === 'q8' || format === 'bf16') ? 'q4' : format;
+		m.base = await L.stack('base_lm', b, kvh, b.rms_eps, b.num_layers, 'none', lmFmt);
+		m.residual = await L.stack('residual_lm', b, kvh, b.rms_eps, b.residual_layers, 'none', lmFmt);
 		m.encoder = await L.stack('feat_encoder.encoder', cfg.encoder, kvh, b.rms_eps, cfg.encoder.num_layers, doSdotRepack ? 'encoder' : 'none');
 		m.decoder = await L.stack('feat_decoder.estimator.decoder', cfg.flow, kvh, b.rms_eps, cfg.flow.num_layers, doSdotRepack ? 'decoder' : 'none');
 		// Small projections stay bf16 whatever the format: they are a tiny share of the bytes.
@@ -536,6 +556,8 @@ export class Generator {
 	readonly steps: number;
 	readonly batchSize: number;
 	readonly l11Prune: boolean;
+	readonly zeroStep: number | undefined;
+	readonly cfgTailOff: number;
 	readonly maxPatches: number;
 	readonly baseCaches: { k: GPUBuffer; v: GPUBuffer }[];
 	readonly resCaches: { k: GPUBuffer; v: GPUBuffer }[];
@@ -562,7 +584,9 @@ export class Generator {
 		steps: number,
 		scheduleName: ScheduleName = 'cosine125_180',
 		batchSize = 1,
-		l11Prune = true
+		l11Prune = true,
+		zeroStep?: number,
+		cfgTailOff = 0
 	) {
 		const g = m.gpu;
 		const c = m.cfg;
@@ -573,6 +597,8 @@ export class Generator {
 		this.steps = steps;
 		this.batchSize = B;
 		this.l11Prune = l11Prune;
+		this.zeroStep = zeroStep;
+		this.cfgTailOff = Math.max(0, Math.floor(cfgTailOff));
 		this.maxPatches = Math.min(4096, cacheLen);
 		this.arena = new UniformArena(g);
 		const track = (buf: GPUBuffer) => {
@@ -598,7 +624,7 @@ export class Generator {
 			this.noise = track(g.f32(this.maxPatches * B * P, 'noise'));
 			this.stopFlags = track(g.f32(this.maxPatches * B, 'stop'));
 			this.tEmbs = track(g.f32(steps * c.flow.hidden_size, 't_embs'));
-			this.schedule = guidanceSchedule(steps, scheduleName);
+			this.schedule = guidanceSchedule(steps, scheduleName, zeroStep);
 			[this.flowProgram, this.arProgram] = m.ops.withArena(this.arena, () => this.recordPatch(track));
 		} catch (e) {
 			this.destroy();
@@ -690,13 +716,17 @@ export class Generator {
 		const seqV = view(seq, D);
 		const { w, dts, zero } = this.schedule;
 		for (let j = zero; j < this.steps; j++) {
-			ops.copy(prog, ctxV, seqV, 2 * B * SEQ, D);
-			ops.copy(prog, { buf: this.tEmbs, stride: 0, off: j * D }, { buf: seq, stride: SEQ * D, off: 2 * D }, 2 * B, D);
+			const noCfg = j >= this.steps - this.cfgTailOff;
+			const batch = noCfg ? B : 2 * B;
+			ops.copy(prog, ctxV, seqV, batch * SEQ, D);
+			ops.copy(prog, { buf: this.tEmbs, stride: 0, off: j * D }, { buf: seq, stride: SEQ * D, off: 2 * D }, batch, D);
 			ops.linear(prog, view(this.x, F), m.est.inProj, view(inTmp, D), B * P, { label: 'flow_in' });
 			ops.copy(prog, { buf: inTmp, stride: P * D, off: 0 }, { buf: seq, stride: SEQ * D, off: (3 + P) * D }, B, P * D);
-			ops.copy(prog, { buf: inTmp, stride: P * D, off: 0 }, { buf: seq, stride: SEQ * D, off: (B * SEQ + 3 + P) * D }, B, P * D);
+			if (!noCfg) {
+				ops.copy(prog, { buf: inTmp, stride: P * D, off: 0 }, { buf: seq, stride: SEQ * D, off: (B * SEQ + 3 + P) * D }, B, P * D);
+			}
 			m.recordStack(prog, m.decoder, seqV, view(normed, D), fsc, {
-				B: 2 * B,
+				B: batch,
 				L: SEQ,
 				rope: m.localRope,
 				ropePos: 0,
@@ -704,13 +734,11 @@ export class Generator {
 				past: 0,
 				pruneLast: this.l11Prune ? { start: 3 + P, count: P } : undefined
 			});
-			if (this.l11Prune) {
-				ops.linear(prog, view(normed, D), m.est.outProj, view(vel, F), 2 * B * P, { label: 'flow_out' });
-				ops.guidance(prog, vel, this.x, 0, B * P, w[j], dts[j], B, P);
-			} else {
-				ops.linear(prog, view(normed, D), m.est.outProj, view(vel, F), 2 * B * SEQ, { label: 'flow_out' });
-				ops.guidance(prog, vel, this.x, 3 + P, B * SEQ + 3 + P, w[j], dts[j], B, SEQ);
-			}
+			const rows = this.l11Prune ? P : SEQ;
+			ops.linear(prog, view(normed, D), m.est.outProj, view(vel, F), batch * rows, { label: 'flow_out' });
+			const posOff = this.l11Prune ? 0 : 3 + P;
+			const negOff = noCfg ? posOff : this.l11Prune ? B * P : B * SEQ + 3 + P;
+			ops.guidance(prog, vel, this.x, posOff, negOff, noCfg ? 1.0 : w[j], dts[j], B, rows);
 		}
 		ops.copy(prog, view(this.x, 0), view(this.patches, 0), 1, B * P * F, { dm: B * P * F });
 		ops.copy(prog, view(this.x, 0), view(this.prefixCond, 0), 1, B * P * F);

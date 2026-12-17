@@ -125,6 +125,40 @@ describe('GPU quantiser', () => {
 		// f32 vs f64 rounding can flip an exact tie; anything more is a bug.
 		expect(diff / a.length).toBeLessThan(1e-3);
 	});
+
+	it('f32 -> q8 GPU quantiser matches CPU', async () => {
+		const N = 64, K = 512;
+		const wf = rand(N * K, 11);
+		const words = gpu.buffer(N * K);
+		const scales = gpu.buffer((N * K * 4) / 64);
+		const prog = new Program();
+		ops.quantizeF32toQ8(prog, gpu.upload(wf), words, scales, N * K);
+		await prog.run(gpu);
+		const gs = new Float32Array(await gpu.read(scales, (N * K * 4) / 64));
+		const gw = new Uint32Array(await gpu.read(words, N * K));
+		const deq = dequant(gw, gs, N, K, 'q8', 64);
+		let err = 0, norm = 0;
+		for (let i = 0; i < wf.length; i++) { err += (deq[i] - wf[i]) ** 2; norm += wf[i] ** 2; }
+		expect(Math.sqrt(err / norm)).toBeLessThan(0.01);
+	});
+
+	it('q8 -> q4 GPU requantiser matches dequantised q8', async () => {
+		const N = 64, K = 512;
+		const bf = toBf16(rand(N * K, 17));
+		const q8 = quantize(bf, N, K, 'q8');
+		const w4 = gpu.buffer((N * K) / 2);
+		const s4 = gpu.buffer((N * K * 4) / 32);
+		const prog = new Program();
+		ops.requantQ8toQ4(prog, gpu.upload(q8.words), gpu.upload(q8.scales), w4, s4, N, K);
+		await prog.run(gpu);
+		const gs4 = new Float32Array(await gpu.read(s4, (N * K * 4) / 32));
+		const gw4 = new Uint32Array(await gpu.read(w4, (N * K) / 2));
+		const a = dequant(gw4, gs4, N, K, 'q4', 32);
+		const b = dequant(q8.words, q8.scales, N, K, 'q8', 64);
+		let err = 0, norm = 0;
+		for (let i = 0; i < b.length; i++) { err += (a[i] - b[i]) ** 2; norm += b[i] ** 2; }
+		expect(Math.sqrt(err / norm)).toBeLessThan(0.12);
+	});
 });
 
 function cpuLinear(x: Float32Array, w: Float32Array, bias: Float32Array, y0: Float32Array, M: number, N: number, K: number, act: 'none' | 'silu', acc: boolean) {
@@ -380,5 +414,30 @@ describe('fast safe Z2/Z3 kernels', () => {
 		} finally {
 			sgOps.destroy();
 		}
+	});
+
+	it('q4 sdot subgroup kernel matches CPU reference when supported', async () => {
+		if (!gpu.sdot || !gpu.subgroups) return;
+		const M = 3, N = 128, K = 1024;
+		const wf = rand(N * K, 23);
+		const x = rand(M * K, 31);
+		const bias = rand(N, 41);
+		const q4 = quantize(toBf16(wf), N, K, 'q4');
+		const ref = dequant(q4.words, q4.scales, N, K, 'q4', 32);
+		const lin: Linear = { fmt: 'q4', N, K, G: 32, w: gpu.upload(q4.words), scales: gpu.upload(q4.scales), bias: gpu.upload(bias) };
+		const sdotOps = new Ops(gpu, { q8Mode: 'sdot' });
+		const ybuf = gpu.f32(M * N);
+		const prog = new Program();
+		sdotOps.linear(prog, view(gpu.upload(x), K), lin, view(ybuf, N), M, { act: 'silu' });
+		await prog.run(gpu);
+		const got = await gpu.readF32(ybuf, M * N);
+		sdotOps.destroy();
+		const want = cpuLinear(x, ref, bias, new Float32Array(M * N), M, N, K, 'silu', false);
+		let rel = 0, norm = 0;
+		for (let i = 0; i < want.length; i++) {
+			rel += (got[i] - want[i]) ** 2;
+			norm += want[i] ** 2;
+		}
+		expect(Math.sqrt(rel / norm)).toBeLessThan(0.02);
 	});
 });
