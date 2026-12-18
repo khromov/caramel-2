@@ -40,10 +40,21 @@ jobs:
       - name: Unit tests (all specs except the WebGPU kernel suite)
         run: npx vitest run --reporter=verbose $(git ls-files 'src/*.spec.ts' 'src/*.test.ts' | grep -v 'linear\.spec\.ts$')
 
+  # linear.spec.ts through Dawn's Vulkan backend on Mesa lavapipe (CPU). lavapipe's subgroup
+  # size is its vector width / 32, and Gpu.create only enables subgroups at 16 or 32 wide, so:
+  #  - 256-bit: subgroups 8 (disabled) -> baseline and f16 kernels; subgroup/sdot tests skip
+  #  - 512-bit: subgroups 16 (Mali-like) -> also the subgroup, f16_sg and sdot kernels
+  # 512-bit runs emulated on AVX2-only runners, so shader compiles are slow: hence the timeout.
   webgpu-kernels:
-    name: WebGPU kernels (Dawn on lavapipe)
+    name: WebGPU kernels (lavapipe, ${{ matrix.vector-bits }}-bit)
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        vector-bits: [256, 512]
+    env:
+      LP_NATIVE_VECTOR_WIDTH: ${{ matrix.vector-bits }}
     defaults:
       run:
         working-directory: webgpu
@@ -62,6 +73,7 @@ jobs:
         run: npm ci
       - name: Show the WebGPU adapter
         run: |
+          lscpu | grep 'Model name'
           node --input-type=module -e "
           import { create, globals } from 'webgpu';
           Object.assign(globalThis, globals);
@@ -76,20 +88,4 @@ jobs:
           process.exit(0);
           "
       - name: Kernel tests vs CPU reference
-        run: npx vitest run --reporter=verbose src/lib/caramel/tests/linear.spec.ts
-      - name: Show the WebGPU adapter (512-bit lavapipe)
-        env:
-          LP_NATIVE_VECTOR_WIDTH: 512
-        run: |
-          lscpu | grep 'Model name'; grep -o -m1 'avx512f' /proc/cpuinfo || echo 'no avx512f'
-          node --input-type=module -e "
-          import { create, globals } from 'webgpu';
-          Object.assign(globalThis, globals);
-          const a = await create([]).requestAdapter({ powerPreference: 'high-performance' });
-          console.log(a.info.device, a.info.subgroupMinSize, a.info.subgroupMaxSize);
-          process.exit(0);
-          "
-      - name: Kernel tests vs CPU reference (16-wide subgroups)
-        env:
-          LP_NATIVE_VECTOR_WIDTH: 512
-        run: npx vitest run --reporter=verbose src/lib/caramel/tests/linear.spec.ts
+        run: npx vitest run --reporter=verbose --testTimeout=60000 src/lib/caramel/tests/linear.spec.ts
