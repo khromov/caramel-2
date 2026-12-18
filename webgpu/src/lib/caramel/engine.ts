@@ -1,4 +1,4 @@
-import { Gpu, type GpuOptions } from './gpu';
+import { Gpu, resolvePerfOpts, type GpuOptions, type PerfOpts, type Q8Mode, type VocMode } from './gpu';
 import { Helpers } from './helpers';
 import { bf16ToF32, type ScheduleName } from './math';
 import { AcousticModel, Generator, type CaramelConfig, type LoadProgress, type WeightFormat } from './model';
@@ -7,6 +7,8 @@ import { openSafetensors, type ByteSource } from './safetensors';
 import { medianDuration, normalizeRefVec, scoreCandidate } from './score';
 import { promptIds, type Style } from './text';
 import { Vocoder, type VocoderStream } from './vocoder';
+
+export type { PerfOpts, Q8Mode, VocMode };
 
 export interface EngineSources {
 	config: CaramelConfig;
@@ -23,7 +25,12 @@ export interface LoadOptions extends GpuOptions {
 	signal?: AbortSignal;
 }
 
-export interface SpeakRequest {
+/**
+ * Per-request overrides of the load-time `PerfOpts`. Only options that can change between
+ * requests are here: the weight layout and vocoder kernels (`q8Mode`, `vocMode`) are fixed when
+ * the engine loads (see `LoadOptions`).
+ */
+export interface SpeakRequest extends Pick<PerfOpts, 'l11Prune' | 'pipelineSync'> {
 	text: string;
 	voice?: string;
 	style?: Style;
@@ -71,23 +78,33 @@ export class CaramelEngine {
 	readonly helpers: Helpers;
 	readonly model: AcousticModel;
 	readonly vocoder: Vocoder;
+	readonly perf: Required<PerfOpts>;
 	private vstream: VocoderStream;
 	private gens = new Map<string, Generator>();
 	private busy = false;
 
-	private constructor(gpu: Gpu, ops: Ops, helpers: Helpers, model: AcousticModel, vocoder: Vocoder) {
+	private constructor(
+		gpu: Gpu,
+		ops: Ops,
+		helpers: Helpers,
+		model: AcousticModel,
+		vocoder: Vocoder,
+		perf: Required<PerfOpts>
+	) {
 		this.gpu = gpu;
 		this.ops = ops;
 		this.helpers = helpers;
 		this.model = model;
 		this.vocoder = vocoder;
+		this.perf = perf;
 		this.vstream = vocoder.stream(8);
 	}
 
 	static async load(gpuApi: GPU, src: EngineSources, opts: LoadOptions = {}): Promise<CaramelEngine> {
 		const gpu = await Gpu.create(gpuApi, opts);
+		const perf = resolvePerfOpts(gpu, opts);
 		try {
-			const ops = new Ops(gpu);
+			const ops = new Ops(gpu, perf);
 			const helpers = await Helpers.load(src.wasm);
 			helpers.loadTokenizer(src.tokenizer);
 			const [model, vocoder, voices] = await Promise.all([
@@ -109,7 +126,8 @@ export class CaramelEngine {
 					modelTotal = t;
 					p?.(l, t + vocBytes, label);
 				},
-				opts.signal
+				opts.signal,
+				perf.q8Mode
 			);
 			const voc = await Vocoder.load(
 				gpu,
@@ -117,10 +135,11 @@ export class CaramelEngine {
 				vocoder,
 				src.config.vocoder_rates,
 				(l) => p?.(modelTotal + l, modelTotal + vocBytes, 'vocoder'),
-				opts.signal
+				opts.signal,
+				perf.vocMode
 			);
 			await gpu.device.queue.onSubmittedWorkDone();
-			return new CaramelEngine(gpu, ops, helpers, am, voc);
+			return new CaramelEngine(gpu, ops, helpers, am, voc, perf);
 		} catch (e) {
 			gpu.destroy();
 			throw e;
@@ -135,8 +154,14 @@ export class CaramelEngine {
 	/** Cap cached generator KV slots (cacheLen * batchSize) to avoid VRAM spikes on long batched prompts. */
 	private static MAX_GEN_SLOTS = 4096;
 
-	generator(cacheLen: number, steps: number, schedule: ScheduleName = 'cosine125_180', batchSize = 1): Generator {
-		const key = `${cacheLen}:${steps}:${schedule}:${batchSize}`;
+	generator(
+		cacheLen: number,
+		steps: number,
+		schedule: ScheduleName = 'cosine125_180',
+		batchSize = 1,
+		l11Prune = this.perf.l11Prune
+	): Generator {
+		const key = `${cacheLen}:${steps}:${schedule}:${batchSize}:${l11Prune}`;
 		let g = this.gens.get(key);
 		if (g) {
 			// Refresh LRU position.
@@ -155,7 +180,7 @@ export class CaramelEngine {
 			this.gens.get(oldestKey)!.destroy();
 			this.gens.delete(oldestKey);
 		}
-		g = new Generator(this.model, cacheLen, steps, schedule, batchSize);
+		g = new Generator(this.model, cacheLen, steps, schedule, batchSize, l11Prune);
 		this.gens.set(key, g);
 		return g;
 	}
@@ -202,6 +227,8 @@ export class CaramelEngine {
 		const seed = req.seed ?? 697;
 		const steps = req.steps ?? 16;
 		const schedule = req.schedule ?? 'cosine125_180';
+		const l11Prune = req.l11Prune ?? this.perf.l11Prune;
+		const pipelineSync = req.pipelineSync ?? this.perf.pipelineSync;
 		if (steps < 2) throw new Error('steps must be at least 2');
 		const t0 = performance.now();
 		const ids = promptIds(this.helpers, req.text, style, req.toneText);
@@ -214,7 +241,7 @@ export class CaramelEngine {
 			};
 			return;
 		}
-		const gen = this.generator(cacheLen, steps, schedule);
+		const gen = this.generator(cacheLen, steps, schedule, 1, l11Prune);
 		await gen.buildTables();
 		if (req.signal?.aborted) {
 			const t1 = performance.now();
@@ -246,41 +273,63 @@ export class CaramelEngine {
 		let firstAudio = 0;
 		let n = 0;
 		let stopped = false;
+
+		const posTable = pipelineSync
+			? (() => {
+					const posData = new Uint32Array(cap * 4);
+					for (let i = 0; i < cap; i++) {
+						posData[i * 4] = prefixLen + i;
+						posData[i * 4 + 1] = i;
+					}
+					return this.gpu.upload(posData, 'pos_table');
+				})()
+			: null;
+		const stopReads = pipelineSync
+			? [0, 1].map(() => dev.createBuffer({ size: 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }))
+			: null;
+
 		// Encode patch i's commands while the GPU is still busy with patch i - 1.
-		const encodePatch = (i: number) => {
+		const encodePatch = (i: number, readStop: boolean) => {
 			const enc = dev.createCommandEncoder();
+			if (posTable) enc.copyBufferToBuffer(posTable, i * 16, this.ops.pos, 0, 16);
 			let pass = enc.beginComputePass();
 			gen.flowProgram.encode(pass);
 			pass.end();
-			const stopRead = dev.createBuffer({ size: 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
-			enc.copyBufferToBuffer(gen.stopFlags, i * 4, stopRead, 0, 4);
+			let stopRead: GPUBuffer | null = null;
+			if (readStop) {
+				stopRead = stopReads ? stopReads[i & 1] : dev.createBuffer({ size: 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+				enc.copyBufferToBuffer(gen.stopFlags, i * 4, stopRead, 0, 4);
+			}
 			pass = enc.beginComputePass();
 			gen.arProgram.encode(pass);
 			pass.end();
 			return { cmd: enc.finish(), stopRead };
 		};
-		let next: { cmd: GPUCommandBuffer; stopRead: GPUBuffer } | null = encodePatch(0);
+
+		let next: { cmd: GPUCommandBuffer; stopRead: GPUBuffer | null } | null = encodePatch(0, !pipelineSync);
 		let curStopRead: GPUBuffer | null = null;
 		let curAudioRead: GPUBuffer | null = null;
 		try {
 			for (let i = 0; i < cap; i++) {
 				if (req.signal?.aborted) break;
-				this.ops.setPos(prefixLen + i, i);
+				if (!posTable) this.ops.setPos(prefixLen + i, i);
 				const { cmd, stopRead } = next!;
 				next = null;
 				curStopRead = stopRead;
 				dev.queue.submit([cmd]);
-				if (i + 1 < cap) next = encodePatch(i + 1);
-				let stop: number;
-				let mapped = false;
-				try {
-					await stopRead.mapAsync(GPUMapMode.READ);
-					mapped = true;
-					stop = new Uint32Array(stopRead.getMappedRange())[0];
-				} finally {
-					if (mapped) stopRead.unmap();
-					stopRead.destroy();
-					curStopRead = null;
+				if (i + 1 < cap) next = encodePatch(i + 1, !pipelineSync || i + 1 > 2);
+				let stop = 0;
+				if (stopRead) {
+					let mapped = false;
+					try {
+						await stopRead.mapAsync(GPUMapMode.READ);
+						mapped = true;
+						stop = new Uint32Array(stopRead.getMappedRange())[0];
+					} finally {
+						if (mapped) stopRead.unmap();
+						if (!stopReads) stopRead.destroy();
+						curStopRead = null;
+					}
 				}
 				n = i + 1;
 				const last = i === cap - 1;
@@ -290,28 +339,30 @@ export class CaramelEngine {
 				if (i % 2 === 1 || done) {
 					const frames = i % 2 === 1 ? 8 : 4;
 					const first = i % 2 === 1 ? i - 1 : i;
+					const bytes = frames * hop * 4;
 					this.vstream.setSourcePatch(first);
 					const venc = dev.createCommandEncoder();
 					const vpass = venc.beginComputePass();
 					(frames === 8 ? vprog2 : vprog1).encode(vpass);
 					vpass.end();
-					const audioRead = dev.createBuffer({
-						size: frames * hop * 4,
-						usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
-					});
-					curAudioRead = audioRead;
-					venc.copyBufferToBuffer(this.vstream.audio, 0, audioRead, 0, frames * hop * 4);
+					const audioRead = pipelineSync
+						? this.vstream.staging
+						: dev.createBuffer({ size: bytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+					if (!pipelineSync) curAudioRead = audioRead;
+					venc.copyBufferToBuffer(this.vstream.audio, 0, audioRead, 0, bytes);
 					dev.queue.submit([venc.finish()]);
 					let samples: Float32Array;
 					let aMapped = false;
 					try {
-						await audioRead.mapAsync(GPUMapMode.READ);
+						await audioRead.mapAsync(GPUMapMode.READ, 0, bytes);
 						aMapped = true;
-						samples = new Float32Array(audioRead.getMappedRange().slice(0));
+						samples = new Float32Array(audioRead.getMappedRange(0, bytes).slice(0));
 					} finally {
 						if (aMapped) audioRead.unmap();
-						audioRead.destroy();
-						curAudioRead = null;
+						if (!pipelineSync) {
+							audioRead.destroy();
+							curAudioRead = null;
+						}
 					}
 					if (!firstAudio) firstAudio = performance.now();
 					yield { type: 'audio', samples };
@@ -319,9 +370,14 @@ export class CaramelEngine {
 				if (done) break;
 			}
 		} finally {
-			curStopRead?.destroy();
+			if (!stopReads) curStopRead?.destroy();
 			curAudioRead?.destroy();
-			next?.stopRead.destroy();
+			if (!stopReads) next?.stopRead?.destroy();
+			if (posTable || stopReads) {
+				await dev.queue.onSubmittedWorkDone().catch(() => {});
+				stopReads?.forEach((b) => b.destroy());
+				if (posTable) this.gpu.release(posTable);
+			}
 		}
 		const t1 = performance.now();
 		yield {
@@ -348,6 +404,8 @@ export class CaramelEngine {
 		const seed = req.seed ?? 697;
 		const steps = req.steps ?? 16;
 		const schedule = req.schedule ?? 'cosine125_180';
+		const l11Prune = req.l11Prune ?? this.perf.l11Prune;
+		const pipelineSync = req.pipelineSync ?? this.perf.pipelineSync;
 		if (steps < 2) throw new Error('steps must be at least 2');
 		const t0 = performance.now();
 		const ids = promptIds(this.helpers, req.text, style, req.toneText);
@@ -372,7 +430,7 @@ export class CaramelEngine {
 			yield emptyDone();
 			return;
 		}
-		const gen = this.generator(cacheLen, steps, schedule, B);
+		const gen = this.generator(cacheLen, steps, schedule, B, l11Prune);
 		await gen.buildTables();
 		if (req.signal?.aborted) {
 			yield emptyDone();
@@ -397,71 +455,163 @@ export class CaramelEngine {
 		let runawayCap = cap;
 		let n = 0;
 
-		const encodePatch = (i: number) => {
-			const enc = dev.createCommandEncoder();
-			let pass = enc.beginComputePass();
-			gen.flowProgram.encode(pass);
-			pass.end();
-			const stopRead = dev.createBuffer({ size: B * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
-			enc.copyBufferToBuffer(gen.stopFlags, i * B * 4, stopRead, 0, B * 4);
-			pass = enc.beginComputePass();
-			gen.arProgram.encode(pass);
-			pass.end();
-			return { cmd: enc.finish(), stopRead };
-		};
-		let next: { cmd: GPUCommandBuffer; stopRead: GPUBuffer } | null = encodePatch(0);
-		let curStopRead: GPUBuffer | null = null;
-		try {
+		if (pipelineSync) {
+			const posData = new Uint32Array(cap * 4);
 			for (let i = 0; i < cap; i++) {
-				if (req.signal?.aborted) break;
-				this.ops.setPos(prefixLen + i, i);
-				const { cmd, stopRead } = next!;
-				next = null;
-				curStopRead = stopRead;
-				dev.queue.submit([cmd]);
-				if (i + 1 < cap) next = encodePatch(i + 1);
-				let stops: Uint32Array;
-				let mapped = false;
-				try {
-					await stopRead.mapAsync(GPUMapMode.READ);
-					mapped = true;
-					stops = new Uint32Array(stopRead.getMappedRange().slice(0));
-				} finally {
-					if (mapped) stopRead.unmap();
-					stopRead.destroy();
-					curStopRead = null;
-				}
-				n = i + 1;
-
-				for (let k = 0; k < B; k++) {
-					if (!done[k]) {
-						lengths[k] = n;
-						if (i > 2 && stops[k] === 1) {
-							done[k] = true;
-							finishLens.push(n);
+				posData[i * 4] = prefixLen + i;
+				posData[i * 4 + 1] = i;
+			}
+			const posTable = this.gpu.upload(posData, 'pos_table');
+			const stopReads = [0, 1].map(() =>
+				dev.createBuffer({ size: B * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST })
+			);
+			const encodePatch = (i: number, readStop: boolean) => {
+				const enc = dev.createCommandEncoder();
+				enc.copyBufferToBuffer(posTable, i * 16, this.ops.pos, 0, 16);
+				let pass = enc.beginComputePass();
+				gen.flowProgram.encode(pass);
+				pass.end();
+				if (readStop) enc.copyBufferToBuffer(gen.stopFlags, i * B * 4, stopReads[i & 1], 0, B * 4);
+				pass = enc.beginComputePass();
+				gen.arProgram.encode(pass);
+				pass.end();
+				return enc.finish();
+			};
+			let submitted = -1;
+			try {
+				for (let i = 0; i < cap; i++) {
+					if (req.signal?.aborted) break;
+					if (i <= 2) {
+						if (submitted < i) {
+							dev.queue.submit([encodePatch(i, false)]);
+							submitted = i;
+						}
+						n = i + 1;
+						for (let k = 0; k < B; k++) lengths[k] = n;
+						yield {
+							type: 'progress',
+							seconds: (n * this.model.cfg.patch_size * hop) / SAMPLE_RATE,
+							finished: finishLens.length,
+							total: B
+						};
+						continue;
+					}
+					if (submitted < i) {
+						dev.queue.submit([encodePatch(i, true)]);
+						submitted = i;
+					}
+					if (i + 1 < cap && submitted < i + 1) {
+						dev.queue.submit([encodePatch(i + 1, true)]);
+						submitted = i + 1;
+					}
+					const sr = stopReads[i & 1];
+					let stops: Uint32Array;
+					let mapped = false;
+					try {
+						await sr.mapAsync(GPUMapMode.READ);
+						mapped = true;
+						stops = new Uint32Array(sr.getMappedRange().slice(0));
+					} finally {
+						if (mapped) sr.unmap();
+					}
+					n = i + 1;
+					for (let k = 0; k < B; k++) {
+						if (!done[k]) {
+							lengths[k] = n;
+							if (stops[k] === 1) {
+								done[k] = true;
+								finishLens.push(n);
+							}
 						}
 					}
+					yield {
+						type: 'progress',
+						seconds: (n * this.model.cfg.patch_size * hop) / SAMPLE_RATE,
+						finished: finishLens.length,
+						total: B
+					};
+					if (done.every(Boolean)) break;
+					if (finishLens.length >= Math.floor((B + 1) / 2)) {
+						const sorted = [...finishLens].sort((a, b) => a - b);
+						const mid = sorted.length >> 1;
+						const med = sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+						runawayCap = Math.min(cap, Math.floor(med * 1.35) + 4);
+					}
+					if (n >= runawayCap) break;
 				}
-				yield {
-					type: 'progress',
-					seconds: (n * this.model.cfg.patch_size * hop) / SAMPLE_RATE,
-					finished: finishLens.length,
-					total: B
-				};
-
-				if (done.every(Boolean)) break;
-				if (finishLens.length >= Math.floor((B + 1) / 2)) {
-					const sorted = [...finishLens].sort((a, b) => a - b);
-					const mid = sorted.length >> 1;
-					const med = sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
-					runawayCap = Math.min(cap, Math.floor(med * 1.35) + 4);
-				}
-				if (n >= runawayCap) break;
+			} finally {
+				await dev.queue.onSubmittedWorkDone().catch(() => {});
+				stopReads.forEach((b) => b.destroy());
+				this.gpu.release(posTable);
 			}
-		} finally {
-			curStopRead?.destroy();
-			next?.stopRead.destroy();
+		} else {
+			const encodePatch = (i: number) => {
+				const enc = dev.createCommandEncoder();
+				let pass = enc.beginComputePass();
+				gen.flowProgram.encode(pass);
+				pass.end();
+				const stopRead = dev.createBuffer({ size: B * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+				enc.copyBufferToBuffer(gen.stopFlags, i * B * 4, stopRead, 0, B * 4);
+				pass = enc.beginComputePass();
+				gen.arProgram.encode(pass);
+				pass.end();
+				return { cmd: enc.finish(), stopRead };
+			};
+			let next: { cmd: GPUCommandBuffer; stopRead: GPUBuffer } | null = encodePatch(0);
+			let curStopRead: GPUBuffer | null = null;
+			try {
+				for (let i = 0; i < cap; i++) {
+					if (req.signal?.aborted) break;
+					this.ops.setPos(prefixLen + i, i);
+					const { cmd, stopRead } = next!;
+					next = null;
+					curStopRead = stopRead;
+					dev.queue.submit([cmd]);
+					if (i + 1 < cap) next = encodePatch(i + 1);
+					let stops: Uint32Array;
+					let mapped = false;
+					try {
+						await stopRead.mapAsync(GPUMapMode.READ);
+						mapped = true;
+						stops = new Uint32Array(stopRead.getMappedRange().slice(0));
+					} finally {
+						if (mapped) stopRead.unmap();
+						stopRead.destroy();
+						curStopRead = null;
+					}
+					n = i + 1;
+
+					for (let k = 0; k < B; k++) {
+						if (!done[k]) {
+							lengths[k] = n;
+							if (i > 2 && stops[k] === 1) {
+								done[k] = true;
+								finishLens.push(n);
+							}
+						}
+					}
+					yield {
+						type: 'progress',
+						seconds: (n * this.model.cfg.patch_size * hop) / SAMPLE_RATE,
+						finished: finishLens.length,
+						total: B
+					};
+
+					if (done.every(Boolean)) break;
+					if (finishLens.length >= Math.floor((B + 1) / 2)) {
+						const sorted = [...finishLens].sort((a, b) => a - b);
+						const mid = sorted.length >> 1;
+						const med = sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+						runawayCap = Math.min(cap, Math.floor(med * 1.35) + 4);
+					}
+					if (n >= runawayCap) break;
+				}
+			} finally {
+				curStopRead?.destroy();
+				next?.stopRead.destroy();
+			}
 		}
+
 		if (req.signal?.aborted || n === 0) {
 			yield emptyDone(tPrefill - t0);
 			return;
@@ -552,7 +702,8 @@ export class CaramelEngine {
 	destroy(): void {
 		for (const g of this.gens.values()) g.destroy();
 		this.gens.clear();
-		this.ops.arena.destroy();
+		this.vstream.destroy();
+		this.ops.destroy();
 		this.gpu.destroy();
 	}
 }

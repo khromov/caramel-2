@@ -1,9 +1,12 @@
-import { Gpu, Program, UniformArena, type Grid, type View } from './gpu';
+import { Gpu, Program, UniformArena, type Grid, type PerfOpts, type Q8Mode, type View, type VocMode } from './gpu';
 import * as K from './kernels';
+import * as KF from './kernels_fast';
+
+export type LinearFmt = K.WFmt | 'f16';
 
 /** A linear layer y = x W^T (+ b). W is [N, K] in one of the supported formats. */
 export interface Linear {
-	fmt: K.WFmt;
+	fmt: LinearFmt;
 	N: number;
 	K: number;
 	w: GPUBuffer;
@@ -12,6 +15,8 @@ export interface Linear {
 	G?: number;
 	/** f32 bias [N]. */
 	bias?: GPUBuffer;
+	/** Set when W (and scales) were repacked into coalesced [ceil(N, tn*wgX), ..., tn, wgX] layout. */
+	repack?: { tn: number; wgX: number };
 }
 
 export interface Rope {
@@ -37,20 +42,59 @@ export class Ops {
 	readonly gpu: Gpu;
 	arena: UniformArena;
 	readonly pos: GPUBuffer;
+	readonly vocMode: VocMode;
+	readonly q8Mode: Q8Mode;
 	/** Tuning knobs for the skinny linear kernel (rows per thread by M). */
 	rpt = (M: number) => (M === 1 ? 4 : 2);
 
 	/** Shared split-K partial sums (ops run in order, so one buffer serves them all). */
 	private part: GPUBuffer;
 	private static PART_FLOATS = 4 * 1024 * 1024;
+	/** Shared dynamic int8 X buffers for SDOT kernels (ops run sequentially). */
+	private xq: GPUBuffer | null = null;
+	private xs: GPUBuffer | null = null;
+	/** Outgrown xq/xs buffers: programs recorded earlier still bind them, so they live until destroy(). */
+	private retired: GPUBuffer[] = [];
 	/** Target workgroups per linear before split-K kicks in. */
 	targetWgs = 80;
 
-	constructor(gpu: Gpu) {
+	constructor(gpu: Gpu, perf: PerfOpts = {}) {
 		this.gpu = gpu;
 		this.arena = new UniformArena(gpu);
 		this.pos = gpu.buffer(16, 'pos');
 		this.part = gpu.f32(Ops.PART_FLOATS, 'splitk_part');
+		this.vocMode = perf.vocMode ?? 'baseline';
+		this.q8Mode = perf.q8Mode ?? 'baseline';
+	}
+
+	destroy(): void {
+		if (this.xq) {
+			this.gpu.release(this.xq);
+			this.xq = null;
+		}
+		if (this.xs) {
+			this.gpu.release(this.xs);
+			this.xs = null;
+		}
+		for (const b of this.retired) this.gpu.release(b);
+		this.retired = [];
+		this.gpu.release(this.pos);
+		this.gpu.release(this.part);
+		this.arena.destroy();
+	}
+
+	private ensureXq(M: number, Kval: number): { xq: GPUBuffer; xs: GPUBuffer } {
+		const needQ = Math.max(16, M * Kval);
+		const needS = Math.max(16, (M * Kval * 4) / 64);
+		if (!this.xq || this.xq.size < needQ) {
+			if (this.xq) this.retired.push(this.xq);
+			this.xq = this.gpu.buffer(Math.max(needQ, 128 * 4096), 'sdot_xq');
+		}
+		if (!this.xs || this.xs.size < needS) {
+			if (this.xs) this.retired.push(this.xs);
+			this.xs = this.gpu.buffer(Math.max(needS, 128 * 128 * 4), 'sdot_xs');
+		}
+		return { xq: this.xq, xs: this.xs };
 	}
 
 	/** Run `fn` allocating uniforms from `arena` instead of the persistent arena. */
@@ -90,23 +134,212 @@ export class Ops {
 		const act = o.act ?? 'none';
 		const acc = !!o.acc;
 		const label = o.label ?? `linear ${lin.N}x${lin.K}`;
-		if (lin.fmt === 'f32' && M > 32 && act === 'none') {
-			const code = K.gemmWGSL({ bias: !!lin.bias, acc });
+
+		// ---- Vocoder f16 path ----
+		if (lin.fmt === 'f16') {
+			// The f16 and repacked kernels have no activation or FSQ epilogue, and no other kernel reads these layouts.
+			if (act !== 'none' || o.fsqScale) throw new Error(`${label}: f16 linear supports no act/fsqScale`);
+			if (x.stride % 4 || x.off % 4) throw new Error(`${label}: f16 linear requires 4-aligned x`);
+			if (lin.repack) {
+				const { tn, wgX } = lin.repack;
+				const wgY = 8;
+				const code = KF.v3DirectF16WGSL({ tm: 4, tn, wgX, wgY, repack: true, bias: !!lin.bias, acc });
+				const u = this.arena.alloc([M, lin.N, lin.K, x.stride, x.off, y.stride, y.off, 0]);
+				const b: (GPUBuffer | GPUBufferBinding)[] = [u, x.buf, lin.w, y.buf];
+				if (lin.bias) b.push(lin.bias);
+				this.d(prog, code, label, b, [ceil(lin.N, tn * wgX), ceil(M, 4 * wgY), 1]);
+				return;
+			}
+			if (M <= 16 && this.gpu.subgroups && lin.K % 4 === 0) {
+				const mt = M <= 4 ? M : Math.min(8, M);
+				const rpt = 2;
+				const sgsPerWg = 4;
+				const code = KF.v3SgF16WGSL({ mt, rpt, sgsPerWg, sgSize: this.gpu.subgroupSize, bias: !!lin.bias, acc });
+				const u = this.arena.alloc([M, lin.N, lin.K, x.stride, x.off, y.stride, y.off, 0]);
+				const b: (GPUBuffer | GPUBufferBinding)[] = [u, x.buf, lin.w, y.buf];
+				if (lin.bias) b.push(lin.bias);
+				this.d(prog, code, label, b, [ceil(lin.N, sgsPerWg * rpt), ceil(M, mt), 1]);
+				return;
+			}
+			const code = KF.v3DirectF16WGSL({ tm: 4, tn: 4, wgX: 8, wgY: 8, repack: false, bias: !!lin.bias, acc });
 			const u = this.arena.alloc([M, lin.N, lin.K, x.stride, x.off, y.stride, y.off, 0]);
 			const b: (GPUBuffer | GPUBufferBinding)[] = [u, x.buf, lin.w, y.buf];
 			if (lin.bias) b.push(lin.bias);
-			this.d(prog, code, label, b, [ceil(lin.N, 64), ceil(M, 64), 1]);
+			this.d(prog, code, label, b, [ceil(lin.N, 32), ceil(M, 32), 1]);
 			return;
 		}
+
+		// ---- Vocoder f32_repack path ----
+		if (lin.fmt === 'f32') {
+			if (lin.repack) {
+				if (act !== 'none' || o.fsqScale) throw new Error(`${label}: repacked f32 linear supports no act/fsqScale`);
+				const { tn, wgX } = lin.repack;
+				const wgY = 8;
+				const code = KF.v2RepackF32WGSL({ tm: 4, tn, wgX, wgY, bias: !!lin.bias, acc });
+				const u = this.arena.alloc([M, lin.N, lin.K, x.stride, x.off, y.stride, y.off, 0]);
+				const b: (GPUBuffer | GPUBufferBinding)[] = [u, x.buf, lin.w, y.buf];
+				if (lin.bias) b.push(lin.bias);
+				this.d(prog, code, label, b, [ceil(lin.N, tn * wgX), ceil(M, 4 * wgY), 1]);
+				return;
+			}
+			if (this.vocMode === 'f32_repack' && act === 'none' && !o.fsqScale && M <= 16 && this.gpu.subgroups && lin.K % 4 === 0 && x.stride % 4 === 0 && x.off % 4 === 0) {
+				const mt = M <= 4 ? M : Math.min(8, M);
+				const rpt = 2;
+				const sgsPerWg = 4;
+				const code = KF.v2SgF32WGSL({ mt, rpt, sgsPerWg, sgSize: this.gpu.subgroupSize, bias: !!lin.bias, acc });
+				const u = this.arena.alloc([M, lin.N, lin.K, x.stride, x.off, y.stride, y.off, 0]);
+				const b: (GPUBuffer | GPUBufferBinding)[] = [u, x.buf, lin.w, y.buf];
+				if (lin.bias) b.push(lin.bias);
+				this.d(prog, code, label, b, [ceil(lin.N, sgsPerWg * rpt), ceil(M, mt), 1]);
+				return;
+			}
+			if (M > 32 && act === 'none') {
+				const code = K.gemmWGSL({ bias: !!lin.bias, acc });
+				const u = this.arena.alloc([M, lin.N, lin.K, x.stride, x.off, y.stride, y.off, 0]);
+				const b: (GPUBuffer | GPUBufferBinding)[] = [u, x.buf, lin.w, y.buf];
+				if (lin.bias) b.push(lin.bias);
+				this.d(prog, code, label, b, [ceil(lin.N, 64), ceil(M, 64), 1]);
+				return;
+			}
+		}
+
+		// ---- Q8 fast paths (sdot / f16_sg) ----
+		if (lin.fmt === 'q8') {
+			const aligned4 = x.stride % 4 === 0 && x.off % 4 === 0;
+			if (lin.repack) {
+				if (!this.gpu.sdot || !this.gpu.subgroups || lin.K % 64 !== 0 || !aligned4) {
+					throw new Error(`${label}: repacked q8 requires sdot, subgroups, K%64, 4-aligned x`);
+				}
+				const nG = lin.K / 64;
+				const { xq, xs } = this.ensureXq(M, lin.K);
+				const uq = this.arena.alloc([M, lin.K, nG, x.stride, x.off, 0, 0, 0]);
+				this.d(prog, KF.quantizeX64WGSL(this.gpu.subgroupSize), `${label} quantX`, [uq, x.buf, xq, xs], [ceil(nG, 4), M, 1]);
+
+				const { tn, wgX } = lin.repack;
+				let tm = 4;
+				let wgY = wgX === 8 ? 8 : 4;
+				if (M === 20) {
+					tm = 2;
+					wgY = 5;
+				} else if (M <= 4) {
+					tm = M;
+					wgY = 1;
+				} else if (M <= 8) {
+					tm = 2;
+					wgY = 4;
+				}
+				const code = KF.q5SdotDirectQ8WGSL({
+					tm,
+					wgX,
+					wgY,
+					repack: true,
+					splitK: 1,
+					bias: !!lin.bias,
+					act,
+					acc,
+					fsqScale: o.fsqScale
+				});
+				const u = this.arena.alloc([M, lin.N, lin.K, lin.K, 0, y.stride, y.off, lin.K]);
+				const b: (GPUBuffer | GPUBufferBinding)[] = [u, xq, lin.w, y.buf, lin.scales!, xs];
+				if (lin.bias) b.push(lin.bias);
+				this.d(prog, code, label, b, [ceil(lin.N, tn * wgX), ceil(M, tm * wgY), 1]);
+				return;
+			}
+
+			if (this.q8Mode === 'sdot' && this.gpu.sdot && this.gpu.subgroups && M <= 4 && lin.K % 256 === 0 && aligned4) {
+				const nG = lin.K / 64;
+				const { xq, xs } = this.ensureXq(M, lin.K);
+				const uq = this.arena.alloc([M, lin.K, nG, x.stride, x.off, 0, 0, 0]);
+				this.d(prog, KF.quantizeX64WGSL(this.gpu.subgroupSize), `${label} quantX`, [uq, x.buf, xq, xs], [ceil(nG, 4), M, 1]);
+				const rpt = lin.N >= 4096 ? 1 : 2;
+				const sgsPerWg = 4;
+				const code = KF.q5SdotSgQ8WGSL({
+					mt: M,
+					rpt,
+					sgsPerWg,
+					sgSize: this.gpu.subgroupSize,
+					bias: !!lin.bias,
+					act,
+					acc,
+					fsqScale: o.fsqScale
+				});
+				const u = this.arena.alloc([M, lin.N, lin.K, lin.K, 0, y.stride, y.off, 0]);
+				const b: (GPUBuffer | GPUBufferBinding)[] = [u, xq, lin.w, y.buf, lin.scales!, xs];
+				if (lin.bias) b.push(lin.bias);
+				this.d(prog, code, label, b, [ceil(lin.N, sgsPerWg * rpt), 1, 1]);
+				return;
+			}
+
+			if (this.q8Mode === 'f16_sg' || this.q8Mode === 'sdot') {
+				if (M <= 4 && this.gpu.subgroups && lin.K % 256 === 0 && aligned4) {
+					const rpt = 4;
+					const sgsPerWg = 4;
+					const mode = lin.N >= 4096 ? '64' : '256';
+					const code = KF.q4SgQ8WGSL({
+						mt: M,
+						rpt,
+						sgsPerWg,
+						mode,
+						useF16: false,
+						sgSize: this.gpu.subgroupSize,
+						bias: !!lin.bias,
+						act,
+						acc,
+						fsqScale: o.fsqScale
+					});
+					const u = this.arena.alloc([M, lin.N, lin.K, x.stride, x.off, y.stride, y.off, 0]);
+					const b: (GPUBuffer | GPUBufferBinding)[] = [u, x.buf, lin.w, y.buf, lin.scales!];
+					if (lin.bias) b.push(lin.bias);
+					this.d(prog, code, label, b, [ceil(lin.N, sgsPerWg * rpt), 1, 1]);
+					return;
+				}
+				if (M > 4 && lin.K % 32 === 0) {
+					const MQ = M % 44 === 0 ? 11 : M <= 20 ? Math.ceil(M / 4) : M <= 24 ? 6 : 8;
+					const nT = ceil(lin.N, 64);
+					const mT = ceil(M, 4 * MQ);
+					const kTiles = lin.K / 32;
+					let splits = nT * mT >= 24 ? 1 : Math.max(1, Math.min(2, Math.floor(kTiles / 4)));
+					const kPer = Math.ceil(kTiles / splits) * 32;
+					splits = Math.ceil(lin.K / kPer);
+					const split = splits > 1;
+					if (split && splits * M * lin.N > Ops.PART_FLOATS) throw new Error(`${label}: split-K scratch too small`);
+					const code = KF.q1TiledF16WGSL({
+						MQ,
+						useF16: this.gpu.f16,
+						bias: !!lin.bias,
+						act,
+						acc,
+						split,
+						fsqScale: o.fsqScale
+					});
+					const u = this.arena.alloc([M, lin.N, lin.K, x.stride, x.off, y.stride, y.off, kPer]);
+					const b: (GPUBuffer | GPUBufferBinding)[] = [u, x.buf, lin.w, split ? this.part : y.buf, lin.scales!];
+					if (lin.bias && !split) b.push(lin.bias);
+					this.d(prog, code, label, b, [nT, mT, splits]);
+					if (split) {
+						const ur = this.arena.alloc([M, lin.N, splits, y.stride, y.off, 0, 0, 0]);
+						const rb: (GPUBuffer | GPUBufferBinding)[] = [ur, this.part, y.buf];
+						if (lin.bias) rb.push(lin.bias);
+						this.d(prog, K.splitReduceWGSL({ bias: !!lin.bias, act, acc, fsqScale: o.fsqScale }), `${label} reduce`, rb, [ceil(lin.N, 256), M, 1]);
+					}
+					return;
+				}
+			}
+		}
+
+		// ---- Baseline path (bf16 / q4 / f32<=32 / q8 baseline) ----
+		const baseFmt = lin.fmt as K.WFmt;
 		if (M >= 2) {
-			this.tiled(prog, x, lin, y, M, act, acc, label, o.fsqScale);
+			this.tiled(prog, x, lin, baseFmt, y, M, act, acc, label, o.fsqScale);
 			return;
 		}
 		const MT = Ops.pickMT(M);
 		const RPT = this.rpt(M);
-		const align = lin.fmt === 'q4' ? 8 : lin.fmt === 'q8' ? 4 : 2;
+		const align = baseFmt === 'q4' ? 8 : baseFmt === 'q8' ? 4 : 2;
 		if (x.stride % align || x.off % align) throw new Error(`${label}: x view not ${align}-aligned`);
-		const code = K.linearWGSL({ fmt: lin.fmt, MT, RPT, bias: !!lin.bias, act, acc, sg: this.gpu.subgroups, G: lin.G, fsqScale: o.fsqScale });
+		// Baseline linearWGSL uses LANES = 32, so only enable subgroups when hardware subgroupSize === 32.
+		const sg32 = this.gpu.subgroups && this.gpu.subgroupSize === 32;
+		const code = K.linearWGSL({ fmt: baseFmt, MT, RPT, bias: !!lin.bias, act, acc, sg: sg32, G: lin.G, fsqScale: o.fsqScale });
 		const u = this.arena.alloc([M, lin.N, lin.K, x.stride, x.off, y.stride, y.off, 0]);
 		const b: (GPUBuffer | GPUBufferBinding)[] = [u, x.buf, lin.w, y.buf];
 		if (lin.scales) b.push(lin.scales);
@@ -131,13 +364,13 @@ export class Ops {
 		return { MQ, NO, nT, mT, splits, kPer };
 	}
 
-	private tiled(prog: Program, x: View, lin: Linear, y: View, M: number, act: K.Act, acc: boolean, label: string, fsqScale?: number) {
+	private tiled(prog: Program, x: View, lin: Linear, fmt: K.WFmt, y: View, M: number, act: K.Act, acc: boolean, label: string, fsqScale?: number) {
 		if (lin.K % 32) throw new Error(`${label}: K=${lin.K} not a multiple of 32`);
 		const maxWg = this.gpu.device.limits.maxComputeWorkgroupStorageSize;
 		const { MQ, NO, nT, mT, splits, kPer } = Ops.tileShape(M, lin.N, lin.K, this.targetWgs, maxWg);
 		const split = splits > 1;
 		if (split && splits * M * lin.N > Ops.PART_FLOATS) throw new Error(`${label}: split-K scratch too small`);
-		const code = K.tiledWGSL({ fmt: lin.fmt, bias: !!lin.bias, act, acc, split, MQ, NO, G: lin.G, fsqScale });
+		const code = K.tiledWGSL({ fmt, bias: !!lin.bias, act, acc, split, MQ, NO, G: lin.G, fsqScale });
 		const u = this.arena.alloc([M, lin.N, lin.K, x.stride, x.off, y.stride, y.off, kPer]);
 		const b: (GPUBuffer | GPUBufferBinding)[] = [u, x.buf, lin.w, split ? this.part : y.buf];
 		if (lin.scales) b.push(lin.scales);
@@ -158,9 +391,41 @@ export class Ops {
 		this.d(prog, K.quantizeWGSL(fmt, G), 'quantize', [u, src, words, scales], grid1(groups, 64));
 	}
 
+	/** Repack/convert f32 [N, K] vocoder weights on GPU. */
+	repackVocoder(
+		prog: Program,
+		src: GPUBuffer,
+		dst: GPUBuffer,
+		N: number,
+		Kval: number,
+		kind: 'f32_repack' | 'f16_direct' | 'f16_repack',
+		tn = 4,
+		wgX = 8
+	) {
+		const tileN = tn * wgX;
+		const nTiles = ceil(N, tileN);
+		const kindId = kind === 'f32_repack' ? 0 : kind === 'f16_direct' ? 1 : 2;
+		const total = kind === 'f16_direct' ? N * (Kval / 4) : nTiles * (Kval / 4) * tileN;
+		const u = this.arena.alloc([N, Kval, tileN, tn, wgX, nTiles, kindId, 0]);
+		this.d(prog, KF.repackVocoderWGSL(kind !== 'f32_repack'), 'repack_voc', [u, src, dst], grid1(total, 64));
+	}
+
+	/** Repack q8 [N, K] weights + scales into [ceil(N, tn*wgX), K/16, tn, wgX] layout. */
+	repackQ8(prog: Program, srcW: GPUBuffer, srcS: GPUBuffer, dstW: GPUBuffer, dstS: GPUBuffer, N: number, Kval: number, tn = 4, wgX = 16) {
+		const tileN = tn * wgX;
+		const nTiles = ceil(N, tileN);
+		const total = nTiles * (Kval / 16) * tileN;
+		const u = this.arena.alloc([N, Kval, tileN, tn, wgX, nTiles, 0, 0]);
+		this.d(prog, KF.repackQ8WGSL, 'repack_q8', [u, srcW, dstW, srcS, dstS], grid1(total, 64));
+	}
+
 	rmsnorm(prog: Program, x: View, w: GPUBuffer, y: View, M: number, N: number, eps: number): void {
 		const u = this.arena.alloc([N, x.stride, x.off, y.stride, y.off, { f: eps }, 0, 0]);
-		this.d(prog, K.rmsnormWGSL(false), 'rmsnorm', [u, x.buf, w, y.buf], [M, 1, 1]);
+		const code =
+			this.q8Mode !== 'baseline' && this.gpu.subgroups
+				? KF.rmsnormSgWGSL(this.gpu.subgroupSize)
+				: K.rmsnormWGSL(false);
+		this.d(prog, code, 'rmsnorm', [u, x.buf, w, y.buf], [M, 1, 1]);
 	}
 
 	/** RoPE on the q and k heads of fused qkv rows (row stride = qkv width). */
@@ -213,6 +478,7 @@ export class Ops {
 			causal: boolean;
 			past: number;
 			usePos: boolean;
+			qBatchStride?: number;
 			cache?: { k: GPUBuffer; v: GPUBuffer; len: number };
 		}
 	): void {
@@ -227,12 +493,13 @@ export class Ops {
 			v = { buf: a.cache.v, s: 128, o: 0, b: bStride, h: a.cache.len * 128 };
 		} else {
 			const st = a.qkv.stride;
-			k = { buf: a.qkv.buf, s: st, o: qDim, b: a.L * st, h: 128 };
-			v = { buf: a.qkv.buf, s: st, o: qDim + a.kvh * 128, b: a.L * st, h: 128 };
+			k = { buf: a.qkv.buf, s: st, o: qDim, b: a.S * st, h: 128 };
+			v = { buf: a.qkv.buf, s: st, o: qDim + a.kvh * 128, b: a.S * st, h: 128 };
 		}
+		const qb = a.qBatchStride ?? a.L * a.qkv.stride;
 		const us = this.arena.alloc([
 			a.L, a.S, a.H, group, a.causal ? 1 : 0, a.past, a.usePos ? 1 : 0, a.qkv.stride,
-			a.qkv.off, k.s, k.o, k.b, k.h, { f: scale }, 0, 0
+			a.qkv.off, k.s, k.o, k.b, k.h, { f: scale }, qb, 0
 		]);
 		this.d(prog, K.attnScoresWGSL, 'attn_scores', [us, a.qkv.buf, k.buf, a.scores, this.pos], [
 			ceil(a.S, 64),
@@ -270,7 +537,11 @@ export class Ops {
 
 	guidance(prog: Program, vel: GPUBuffer, x: GPUBuffer, posRow: number, negRow: number, w: number, dt: number, B = 1, seq = 0) {
 		const u = this.arena.alloc([posRow, negRow, { f: w }, { f: dt }, seq, 0, 0, 0]);
-		this.d(prog, K.guidanceWGSL(false), 'guidance', [u, vel, x], [B, 1, 1]);
+		const code =
+			this.q8Mode !== 'baseline' && this.gpu.subgroups
+				? KF.guidanceSgWGSL(this.gpu.subgroupSize)
+				: K.guidanceWGSL(false);
+		this.d(prog, code, 'guidance', [u, vel, x], [B, 1, 1]);
 	}
 
 	// ---- vocoder primitives -------------------------------------------------------------

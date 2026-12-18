@@ -13,16 +13,62 @@ export interface Dispatch {
 	label: string;
 }
 
-export interface GpuOptions {
-	/** Use subgroup reductions when the adapter offers 32-wide subgroups. Default: true. */
+export type VocMode = 'baseline' | 'f32_repack' | 'f16_repack';
+export type Q8Mode = 'baseline' | 'f16_sg' | 'sdot';
+
+export interface PerfOpts {
+	vocMode?: VocMode;
+	q8Mode?: Q8Mode;
+	l11Prune?: boolean;
+	pipelineSync?: boolean;
+}
+
+export interface GpuOptions extends PerfOpts {
+	/** Use subgroup reductions when the adapter offers 16- or 32-wide subgroups. Default: true. */
 	subgroups?: boolean;
 	/** Request timestamp queries (profiling). Default: false. */
 	timestamps?: boolean;
 }
 
+export function defaultPerfOpts(gpu: Gpu): Required<PerfOpts> {
+	const vendor = (gpu.info.vendor ?? '').toLowerCase();
+	return {
+		vocMode: gpu.f16 ? 'f16_repack' : 'f32_repack',
+		q8Mode:
+			gpu.sdot && gpu.subgroups && (vendor.includes('arm') || gpu.subgroupSize === 16)
+				? 'sdot'
+				: gpu.f16 || gpu.subgroups
+					? 'f16_sg'
+					: 'baseline',
+		l11Prune: true,
+		pipelineSync: true
+	};
+}
+
+/**
+ * Fill unset options with `defaultPerfOpts` and downgrade choices the device cannot run to the
+ * kernels that actually execute, so the result describes the engine as built: `f16_repack`
+ * without `shader-f16` runs `f32_repack`, and `sdot` without packed dot + subgroups runs the
+ * `f16_sg` kernels.
+ */
+export function resolvePerfOpts(gpu: Gpu, opts: PerfOpts = {}): Required<PerfOpts> {
+	const d = defaultPerfOpts(gpu);
+	const vocMode = opts.vocMode ?? d.vocMode;
+	const q8Mode = opts.q8Mode ?? d.q8Mode;
+	return {
+		vocMode: vocMode === 'f16_repack' && !gpu.f16 ? 'f32_repack' : vocMode,
+		q8Mode: q8Mode === 'sdot' && !(gpu.sdot && gpu.subgroups) ? 'f16_sg' : q8Mode,
+		l11Prune: opts.l11Prune ?? d.l11Prune,
+		pipelineSync: opts.pipelineSync ?? d.pipelineSync
+	};
+}
+
 export class Gpu {
 	readonly device: GPUDevice;
 	readonly subgroups: boolean;
+	readonly subgroupSize: number;
+	readonly f16: boolean;
+	readonly sdot: boolean;
 	readonly timestamps: boolean;
 	readonly info: GPUAdapterInfo;
 	private pipelines = new Map<string, GPUComputePipeline>();
@@ -37,6 +83,9 @@ export class Gpu {
 		device: GPUDevice,
 		info: GPUAdapterInfo,
 		subgroups: boolean,
+		subgroupSize: number,
+		f16: boolean,
+		sdot: boolean,
 		timestamps: boolean,
 		keepAlive: unknown[]
 	) {
@@ -44,22 +93,26 @@ export class Gpu {
 		this.device = device;
 		this.info = info;
 		this.subgroups = subgroups;
+		this.subgroupSize = subgroupSize;
+		this.f16 = f16;
+		this.sdot = sdot;
 		this.timestamps = timestamps;
 	}
 
 	static async create(gpu: GPU, opts: GpuOptions = {}): Promise<Gpu> {
 		const adapter = await gpu.requestAdapter({ powerPreference: 'high-performance' });
 		if (!adapter) throw new Error('WebGPU is available but no GPU adapter was found.');
-		const info = adapter.info;
+		const info = adapter.info as GPUAdapterInfo & { subgroupMinSize?: number; subgroupMaxSize?: number };
 		const want = opts.subgroups ?? true;
-		const sgOk =
-			want &&
-			adapter.features.has('subgroups') &&
-			// Reductions assume one 32-lane subgroup per row group.
-			(info as GPUAdapterInfo & { subgroupMinSize?: number }).subgroupMinSize === 32 &&
-			(info as GPUAdapterInfo & { subgroupMaxSize?: number }).subgroupMaxSize === 32;
+		const minSg = info.subgroupMinSize ?? 0;
+		const maxSg = info.subgroupMaxSize ?? 0;
+		const sgSize = minSg === maxSg && (minSg === 16 || minSg === 32) ? minSg : 0;
+		const sgOk = want && adapter.features.has('subgroups') && sgSize > 0;
+		const f16Ok = adapter.features.has('shader-f16');
+		const sdotOk = !!gpu.wgslLanguageFeatures?.has('packed_4x8_integer_dot_product');
 		const tsOk = !!opts.timestamps && adapter.features.has('timestamp-query');
 		const features: GPUFeatureName[] = [];
+		if (f16Ok) features.push('shader-f16');
 		if (sgOk) features.push('subgroups' as GPUFeatureName);
 		if (tsOk) features.push('timestamp-query');
 		const L = adapter.limits;
@@ -77,7 +130,7 @@ export class Gpu {
 		device.lost.then((e) => {
 			if (e.reason !== 'destroyed') console.error('WebGPU device lost:', e.message);
 		});
-		return new Gpu(device, info, sgOk, tsOk, [gpu, adapter]);
+		return new Gpu(device, info, sgOk, sgOk ? sgSize : 0, f16Ok, sdotOk, tsOk, [gpu, adapter]);
 	}
 
 	pipeline(code: string, label = 'kernel'): GPUComputePipeline {
