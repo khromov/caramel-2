@@ -77,3 +77,19 @@ jobs:
           "
       - name: Kernel tests vs CPU reference
         run: npx vitest run --reporter=verbose src/lib/caramel/tests/linear.spec.ts
+      - name: Show the WebGPU adapter (512-bit lavapipe)
+        env:
+          LP_NATIVE_VECTOR_WIDTH: 512
+        run: |
+          lscpu | grep 'Model name'; grep -o -m1 'avx512f' /proc/cpuinfo || echo 'no avx512f'
+          node --input-type=module -e "
+          import { create, globals } from 'webgpu';
+          Object.assign(globalThis, globals);
+          const a = await create([]).requestAdapter({ powerPreference: 'high-performance' });
+          console.log(a.info.device, a.info.subgroupMinSize, a.info.subgroupMaxSize);
+          process.exit(0);
+          "
+      - name: Kernel tests vs CPU reference (16-wide subgroups)
+        env:
+          LP_NATIVE_VECTOR_WIDTH: 512
+        run: npx vitest run --reporter=verbose src/lib/caramel/tests/linear.spec.ts
