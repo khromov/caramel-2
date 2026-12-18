@@ -40,6 +40,29 @@ jobs:
       - name: Unit tests (all specs except the WebGPU kernel suite)
         run: npx vitest run --reporter=verbose $(git ls-files 'src/*.spec.ts' 'src/*.test.ts' | grep -v 'linear\.spec\.ts$')
 
+  # The built app in headless Chromium with ?mock (stand-in engine: no GPU, no model download).
+  # The full e2e test (page.svelte.e2e.ts) needs real Chrome, a GPU and 2.4 GB from Hugging Face.
+  app-smoke:
+    name: App smoke test (?mock, Chromium)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: webgpu
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: webgpu/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Install headless Chromium
+        run: npx playwright install --with-deps --only-shell chromium
+      - name: Build, serve and smoke test in mock mode
+        run: npx playwright test src/routes/mock.e2e.ts
+
   # linear.spec.ts through Dawn's Vulkan backend on Mesa lavapipe (CPU). lavapipe's subgroup
   # size is its vector width / 32, and Gpu.create only enables subgroups at 16 or 32 wide, so:
   #  - 256-bit: subgroups 8 (disabled) -> baseline and f16 kernels; subgroup/sdot tests skip
