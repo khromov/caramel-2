@@ -1,6 +1,6 @@
 /** Every linear-kernel path (baseline + fast safe Z2/Z3 kernels) vs a CPU reference. */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { defaultPerfOpts, Gpu, Program, view } from '../gpu';
+import { defaultPerfOpts, Gpu, Program, resolvePerfOpts, view } from '../gpu';
 import { Ops, type Linear } from '../ops';
 import { quantize, type QuantFmt } from '../quant';
 import { webgpu } from './harness';
@@ -164,6 +164,44 @@ describe('fast safe Z2/Z3 kernels', () => {
 			l11Prune: true,
 			pipelineSync: true
 		});
+	});
+
+	it('resolvePerfOpts reports the modes that actually run', () => {
+		const mk = (overrides: Partial<Gpu>) => ({ f16: false, subgroups: false, subgroupSize: 0, sdot: false, info: { vendor: '' }, ...overrides }) as Gpu;
+		const mali = mk({ f16: true, subgroups: true, subgroupSize: 16, sdot: true, info: { vendor: 'arm' } as GPUAdapterInfo });
+		expect(resolvePerfOpts(mali)).toEqual(defaultPerfOpts(mali));
+		expect(resolvePerfOpts(mali, { q8Mode: 'baseline', l11Prune: false })).toEqual({
+			vocMode: 'f16_repack',
+			q8Mode: 'baseline',
+			l11Prune: false,
+			pipelineSync: true
+		});
+		// Explicit choices the device cannot run are downgraded to the kernels that do run.
+		const plain = mk({ subgroups: true, subgroupSize: 32 });
+		expect(resolvePerfOpts(plain, { vocMode: 'f16_repack', q8Mode: 'sdot' })).toMatchObject({ vocMode: 'f32_repack', q8Mode: 'f16_sg' });
+		expect(resolvePerfOpts(mk({ sdot: true }), { q8Mode: 'sdot' }).q8Mode).toBe('f16_sg');
+	});
+
+	it('vocoder fast linears never drop an activation', async () => {
+		const vocOps = new Ops(gpu, { vocMode: 'f32_repack' });
+		try {
+			const M = 8, N = 64, K = 64;
+			const wf = rand(N * K, 7), x = rand(M * K, 8), bias = rand(N, 9), y0 = new Float32Array(M * N);
+			const prog = new Program();
+			const ybuf = gpu.upload(y0);
+			const lin: Linear = { fmt: 'f32', N, K, w: gpu.upload(wf), bias: gpu.upload(bias) };
+			vocOps.linear(prog, view(gpu.upload(x), K), lin, view(ybuf, N), M, { act: 'silu' });
+			await prog.run(gpu);
+			const got = await gpu.readF32(ybuf, M * N);
+			const want = cpuLinear(x, wf, bias, y0, M, N, K, 'silu', false);
+			let maxErr = 0;
+			for (let i = 0; i < want.length; i++) maxErr = Math.max(maxErr, Math.abs(got[i] - want[i]) / (1 + Math.abs(want[i])));
+			expect(maxErr).toBeLessThan(2e-5);
+			const f16: Linear = { fmt: 'f16', N, K, w: gpu.buffer(N * K * 2) };
+			expect(() => vocOps.linear(new Program(), view(gpu.upload(x), K), f16, view(ybuf, N), M, { act: 'silu' })).toThrow(/act/);
+		} finally {
+			vocOps.destroy();
+		}
 	});
 
 	it.each([

@@ -1,4 +1,4 @@
-import { defaultPerfOpts, Gpu, type GpuOptions, type PerfOpts, type Q8Mode, type VocMode } from './gpu';
+import { Gpu, resolvePerfOpts, type GpuOptions, type PerfOpts, type Q8Mode, type VocMode } from './gpu';
 import { Helpers } from './helpers';
 import { bf16ToF32, type ScheduleName } from './math';
 import { AcousticModel, Generator, type CaramelConfig, type LoadProgress, type WeightFormat } from './model';
@@ -25,7 +25,12 @@ export interface LoadOptions extends GpuOptions {
 	signal?: AbortSignal;
 }
 
-export interface SpeakRequest extends PerfOpts {
+/**
+ * Per-request overrides of the load-time `PerfOpts`. Only options that can change between
+ * requests are here: the weight layout and vocoder kernels (`q8Mode`, `vocMode`) are fixed when
+ * the engine loads (see `LoadOptions`).
+ */
+export interface SpeakRequest extends Pick<PerfOpts, 'l11Prune' | 'pipelineSync'> {
 	text: string;
 	voice?: string;
 	style?: Style;
@@ -97,13 +102,7 @@ export class CaramelEngine {
 
 	static async load(gpuApi: GPU, src: EngineSources, opts: LoadOptions = {}): Promise<CaramelEngine> {
 		const gpu = await Gpu.create(gpuApi, opts);
-		const defaults = defaultPerfOpts(gpu);
-		const perf: Required<PerfOpts> = {
-			vocMode: opts.vocMode ?? defaults.vocMode,
-			q8Mode: opts.q8Mode ?? defaults.q8Mode,
-			l11Prune: opts.l11Prune ?? defaults.l11Prune,
-			pipelineSync: opts.pipelineSync ?? defaults.pipelineSync
-		};
+		const perf = resolvePerfOpts(gpu, opts);
 		try {
 			const ops = new Ops(gpu, perf);
 			const helpers = await Helpers.load(src.wasm);
@@ -160,10 +159,9 @@ export class CaramelEngine {
 		steps: number,
 		schedule: ScheduleName = 'cosine125_180',
 		batchSize = 1,
-		l11Prune = this.perf.l11Prune,
-		q8Mode = this.perf.q8Mode
+		l11Prune = this.perf.l11Prune
 	): Generator {
-		const key = `${cacheLen}:${steps}:${schedule}:${batchSize}:${q8Mode}:${l11Prune}`;
+		const key = `${cacheLen}:${steps}:${schedule}:${batchSize}:${l11Prune}`;
 		let g = this.gens.get(key);
 		if (g) {
 			// Refresh LRU position.
@@ -182,7 +180,6 @@ export class CaramelEngine {
 			this.gens.get(oldestKey)!.destroy();
 			this.gens.delete(oldestKey);
 		}
-		this.ops.q8Mode = q8Mode;
 		g = new Generator(this.model, cacheLen, steps, schedule, batchSize, l11Prune);
 		this.gens.set(key, g);
 		return g;
@@ -230,7 +227,6 @@ export class CaramelEngine {
 		const seed = req.seed ?? 697;
 		const steps = req.steps ?? 16;
 		const schedule = req.schedule ?? 'cosine125_180';
-		const q8Mode = req.q8Mode ?? this.perf.q8Mode;
 		const l11Prune = req.l11Prune ?? this.perf.l11Prune;
 		const pipelineSync = req.pipelineSync ?? this.perf.pipelineSync;
 		if (steps < 2) throw new Error('steps must be at least 2');
@@ -245,8 +241,7 @@ export class CaramelEngine {
 			};
 			return;
 		}
-		this.ops.q8Mode = q8Mode;
-		const gen = this.generator(cacheLen, steps, schedule, 1, l11Prune, q8Mode);
+		const gen = this.generator(cacheLen, steps, schedule, 1, l11Prune);
 		await gen.buildTables();
 		if (req.signal?.aborted) {
 			const t1 = performance.now();
@@ -409,7 +404,6 @@ export class CaramelEngine {
 		const seed = req.seed ?? 697;
 		const steps = req.steps ?? 16;
 		const schedule = req.schedule ?? 'cosine125_180';
-		const q8Mode = req.q8Mode ?? this.perf.q8Mode;
 		const l11Prune = req.l11Prune ?? this.perf.l11Prune;
 		const pipelineSync = req.pipelineSync ?? this.perf.pipelineSync;
 		if (steps < 2) throw new Error('steps must be at least 2');
@@ -436,8 +430,7 @@ export class CaramelEngine {
 			yield emptyDone();
 			return;
 		}
-		this.ops.q8Mode = q8Mode;
-		const gen = this.generator(cacheLen, steps, schedule, B, l11Prune, q8Mode);
+		const gen = this.generator(cacheLen, steps, schedule, B, l11Prune);
 		await gen.buildTables();
 		if (req.signal?.aborted) {
 			yield emptyDone();

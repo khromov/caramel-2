@@ -45,6 +45,24 @@ export function defaultPerfOpts(gpu: Gpu): Required<PerfOpts> {
 	};
 }
 
+/**
+ * Fill unset options with `defaultPerfOpts` and downgrade choices the device cannot run to the
+ * kernels that actually execute, so the result describes the engine as built: `f16_repack`
+ * without `shader-f16` runs `f32_repack`, and `sdot` without packed dot + subgroups runs the
+ * `f16_sg` kernels.
+ */
+export function resolvePerfOpts(gpu: Gpu, opts: PerfOpts = {}): Required<PerfOpts> {
+	const d = defaultPerfOpts(gpu);
+	const vocMode = opts.vocMode ?? d.vocMode;
+	const q8Mode = opts.q8Mode ?? d.q8Mode;
+	return {
+		vocMode: vocMode === 'f16_repack' && !gpu.f16 ? 'f32_repack' : vocMode,
+		q8Mode: q8Mode === 'sdot' && !(gpu.sdot && gpu.subgroups) ? 'f16_sg' : q8Mode,
+		l11Prune: opts.l11Prune ?? d.l11Prune,
+		pipelineSync: opts.pipelineSync ?? d.pipelineSync
+	};
+}
+
 export class Gpu {
 	readonly device: GPUDevice;
 	readonly subgroups: boolean;

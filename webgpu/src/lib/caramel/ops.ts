@@ -42,8 +42,8 @@ export class Ops {
 	readonly gpu: Gpu;
 	arena: UniformArena;
 	readonly pos: GPUBuffer;
-	vocMode: VocMode;
-	q8Mode: Q8Mode;
+	readonly vocMode: VocMode;
+	readonly q8Mode: Q8Mode;
 	/** Tuning knobs for the skinny linear kernel (rows per thread by M). */
 	rpt = (M: number) => (M === 1 ? 4 : 2);
 
@@ -53,6 +53,8 @@ export class Ops {
 	/** Shared dynamic int8 X buffers for SDOT kernels (ops run sequentially). */
 	private xq: GPUBuffer | null = null;
 	private xs: GPUBuffer | null = null;
+	/** Outgrown xq/xs buffers: programs recorded earlier still bind them, so they live until destroy(). */
+	private retired: GPUBuffer[] = [];
 	/** Target workgroups per linear before split-K kicks in. */
 	targetWgs = 80;
 
@@ -74,6 +76,8 @@ export class Ops {
 			this.gpu.release(this.xs);
 			this.xs = null;
 		}
+		for (const b of this.retired) this.gpu.release(b);
+		this.retired = [];
 		this.gpu.release(this.pos);
 		this.gpu.release(this.part);
 		this.arena.destroy();
@@ -83,11 +87,11 @@ export class Ops {
 		const needQ = Math.max(16, M * Kval);
 		const needS = Math.max(16, (M * Kval * 4) / 64);
 		if (!this.xq || this.xq.size < needQ) {
-			if (this.xq) this.gpu.release(this.xq);
+			if (this.xq) this.retired.push(this.xq);
 			this.xq = this.gpu.buffer(Math.max(needQ, 128 * 4096), 'sdot_xq');
 		}
 		if (!this.xs || this.xs.size < needS) {
-			if (this.xs) this.gpu.release(this.xs);
+			if (this.xs) this.retired.push(this.xs);
 			this.xs = this.gpu.buffer(Math.max(needS, 128 * 128 * 4), 'sdot_xs');
 		}
 		return { xq: this.xq, xs: this.xs };
@@ -133,6 +137,8 @@ export class Ops {
 
 		// ---- Vocoder f16 path ----
 		if (lin.fmt === 'f16') {
+			// The f16 and repacked kernels have no activation or FSQ epilogue, and no other kernel reads these layouts.
+			if (act !== 'none' || o.fsqScale) throw new Error(`${label}: f16 linear supports no act/fsqScale`);
 			if (x.stride % 4 || x.off % 4) throw new Error(`${label}: f16 linear requires 4-aligned x`);
 			if (lin.repack) {
 				const { tn, wgX } = lin.repack;
@@ -166,6 +172,7 @@ export class Ops {
 		// ---- Vocoder f32_repack path ----
 		if (lin.fmt === 'f32') {
 			if (lin.repack) {
+				if (act !== 'none' || o.fsqScale) throw new Error(`${label}: repacked f32 linear supports no act/fsqScale`);
 				const { tn, wgX } = lin.repack;
 				const wgY = 8;
 				const code = KF.v2RepackF32WGSL({ tm: 4, tn, wgX, wgY, bias: !!lin.bias, acc });
@@ -175,7 +182,7 @@ export class Ops {
 				this.d(prog, code, label, b, [ceil(lin.N, tn * wgX), ceil(M, 4 * wgY), 1]);
 				return;
 			}
-			if (this.vocMode === 'f32_repack' && M <= 16 && this.gpu.subgroups && lin.K % 4 === 0 && x.stride % 4 === 0 && x.off % 4 === 0) {
+			if (this.vocMode === 'f32_repack' && act === 'none' && !o.fsqScale && M <= 16 && this.gpu.subgroups && lin.K % 4 === 0 && x.stride % 4 === 0 && x.off % 4 === 0) {
 				const mt = M <= 4 ? M : Math.min(8, M);
 				const rpt = 2;
 				const sgsPerWg = 4;

@@ -822,6 +822,7 @@ struct P { N: u32, xs: u32, xo: u32, ys: u32, yo: u32, eps: f32, _a: u32, _b: u3
 @group(0) @binding(2) var<storage, read> Wn: array<f32>;
 @group(0) @binding(3) var<storage, read_write> Y: array<f32>;
 var<workgroup> part: array<f32, ${numSgs}>;
+var<workgroup> total: f32;
 
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) li: u32) {
@@ -836,9 +837,10 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
   workgroupBarrier();
   var tot = select(0.0, part[lane], lane < ${numSgs}u);
   tot = subgroupAdd(tot);
-  if (li == 0u) { part[0] = tot; }
+  // Separate slot: other subgroups may still be reading part[0] here.
+  if (li == 0u) { total = tot; }
   workgroupBarrier();
-  let inv = inverseSqrt(part[0] / f32(p.N) + p.eps);
+  let inv = inverseSqrt(total / f32(p.N) + p.eps);
   for (var i = li; i < p.N; i += 256u) { Y[yb + i] = X[xb + i] * inv * Wn[i]; }
 }`;
 }
@@ -855,6 +857,7 @@ struct P { posRow: u32, negRow: u32, w: f32, dt: f32, seq: u32, _a: u32, _b: u32
 @group(0) @binding(2) var<storage, read_write> X: array<f32>;
 var<workgroup> r1: array<f32, ${numSgs}>;
 var<workgroup> r2: array<f32, ${numSgs}>;
+var<workgroup> tots: vec2<f32>;
 
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) i: u32) {
@@ -871,9 +874,10 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
   var t2 = select(0.0, r2[lane], lane < ${numSgs}u);
   t1 = subgroupAdd(t1);
   t2 = subgroupAdd(t2);
-  if (i == 0u) { r1[0] = t1; r2[0] = t2; }
+  // Separate slot: other subgroups may still be reading r1[0]/r2[0] here.
+  if (i == 0u) { tots = vec2<f32>(t1, t2); }
   workgroupBarrier();
-  let st = r1[0] / (r2[0] + 1e-8);
+  let st = tots.x / (tots.y + 1e-8);
   let base = nv * st;
   let guided = base + p.w * (pv - base);
   X[b * 256u + i] = X[b * 256u + i] - p.dt * guided;
