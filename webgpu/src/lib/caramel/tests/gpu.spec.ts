@@ -31,6 +31,25 @@ describe.skipIf(!haveWeights)(`WebGPU runtime (${FORMAT}) vs MLX`, () => {
 		expect(got.length).toBe(wav.length);
 		expect(c.relL2).toBeLessThan(engine.perf.vocMode === 'f16_repack' ? 2e-3 : 1e-4);
 		expect(c.cos).toBeGreaterThan(0.99999);
+
+		const vsBatch8 = engine.vocoder.stream(8);
+		vsBatch8.reset();
+		const gotBatch8 = await vsBatch8.decodeBatch(pred);
+		vsBatch8.destroy();
+		const c8 = compare(gotBatch8, got);
+		expect(gotBatch8.length).toBe(got.length);
+		expect(c8.relL2).toBeLessThan(1e-6);
+
+		const vsBatch = engine.vocoder.stream(32);
+		vsBatch.reset();
+		const gotBatch = await vsBatch.decodeBatch(pred);
+		vsBatch.destroy();
+		vs.destroy();
+		const cb = compare(gotBatch, wav);
+		console.log(`[${name}] vocoder batch32 ${fmt(cb)}`);
+		expect(gotBatch.length).toBe(wav.length);
+		expect(cb.relL2).toBeLessThan(engine.perf.vocMode === 'f16_repack' ? 2e-3 : 1e-4);
+		expect(cb.cos).toBeGreaterThan(0.99999);
 	}, 120_000);
 
 	describe.each(CASES)('%s', (name) => {

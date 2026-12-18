@@ -1,6 +1,7 @@
 /** Every linear-kernel path (baseline + fast safe Z2/Z3 kernels) vs a CPU reference. */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { defaultPerfOpts, Gpu, Program, view } from '../gpu';
+import * as KF from '../kernels_fast';
 import { Ops, type Linear } from '../ops';
 import { quantize, type QuantFmt } from '../quant';
 import { webgpu } from './harness';
@@ -124,6 +125,22 @@ describe('GPU quantiser', () => {
 		for (let i = 0; i < a.length; i++) if (Math.abs(a[i] - b[i]) > 1e-6 * (1 + Math.abs(b[i]))) diff++;
 		// f32 vs f64 rounding can flip an exact tie; anything more is a bug.
 		expect(diff / a.length).toBeLessThan(1e-3);
+	});
+
+	it('f32 -> q8 GPU quantiser matches CPU', async () => {
+		const N = 64, K = 512;
+		const wf = rand(N * K, 11);
+		const words = gpu.buffer(N * K);
+		const scales = gpu.buffer((N * K * 4) / 64);
+		const prog = new Program();
+		ops.quantizeF32toQ8(prog, gpu.upload(wf), words, scales, N * K);
+		await prog.run(gpu);
+		const gs = new Float32Array(await gpu.read(scales, (N * K * 4) / 64));
+		const gw = new Uint32Array(await gpu.read(words, N * K));
+		const deq = dequant(gw, gs, N, K, 'q8', 64);
+		let err = 0, norm = 0;
+		for (let i = 0; i < wf.length; i++) { err += (deq[i] - wf[i]) ** 2; norm += wf[i] ** 2; }
+		expect(Math.sqrt(err / norm)).toBeLessThan(0.01);
 	});
 });
 
@@ -378,6 +395,176 @@ describe('fast safe Z2/Z3 kernels', () => {
 			for (let i = 0; i < gb.length; i++) gDiff = Math.max(gDiff, Math.abs(gb[i] - gs[i]));
 			expect(gDiff).toBeLessThan(1e-5);
 		} finally {
+			sgOps.destroy();
+		}
+	});
+
+	it('fused rmsnormQuantX64 and siluMulQuantX64 match unfused quantizeX64 (sgSize 16 & 32)', async () => {
+		if (!gpu.subgroups) return;
+		// Verify both sgSize=16 and sgSize=32 shader variants compile cleanly.
+		for (const sg of [16, 32]) {
+			gpu.pipeline(KF.rmsnormQuantX64WGSL(sg), `rmsnorm_q_sg${sg}`);
+			gpu.pipeline(KF.siluMulQuantX64WGSL(sg), `silu_q_sg${sg}`);
+		}
+		const sgOps = new Ops(gpu, { q8Mode: 'sdot' });
+		try {
+			// 1. rmsnormQuantX64 vs rmsnorm + quantizeX64
+			for (const [M, N] of [[4, 2048], [22, 1024], [5, 512]] as const) {
+				const x = rand(M * N, M * 17 + N);
+				const w = rand(N, N + 13);
+				const xBuf = gpu.upload(x);
+				const wBuf = gpu.upload(w);
+				const yRef = gpu.f32(M * N);
+				const nG = N / 64;
+				const xqRef = gpu.buffer(M * N);
+				const xsRef = gpu.f32(M * nG);
+
+				const pUnfused = new Program();
+				sgOps.rmsnorm(pUnfused, view(xBuf, N), wBuf, view(yRef, N), M, N, 1e-5);
+				const pipeQ = gpu.pipeline(KF.quantizeX64WGSL(gpu.subgroupSize), 'quantX64_ref');
+				const uq = sgOps.arena.alloc([M, N, nG, N, 0, 0, 0, 0]);
+				pUnfused.push({
+					pipeline: pipeQ,
+					bindGroup: gpu.bind(pipeQ, [uq, yRef, xqRef, xsRef], 'quantX64_ref'),
+					grid: [Math.ceil(nG / 4), M, 1],
+					label: 'quantX64_ref'
+				});
+				await pUnfused.run(gpu);
+				const refQ = new Uint32Array(await gpu.read(xqRef, M * N));
+				const refS = await gpu.readF32(xsRef, M * nG);
+
+				const pFused = new Program();
+				sgOps.rmsnormQuantX64(pFused, view(xBuf, N), wBuf, M, N, 1e-5);
+				await pFused.run(gpu);
+				const gotQ = new Uint32Array(await gpu.read(sgOps.quantX.xq!, M * N));
+				const gotS = await gpu.readF32(sgOps.quantX.xs!, M * nG);
+
+				for (let i = 0; i < refS.length; i++) {
+					expect(Math.abs(gotS[i] - refS[i])).toBeLessThanOrEqual(1e-6 * (1 + Math.abs(refS[i])));
+				}
+				const dRef = dequant(refQ, refS, M, N, 'q8', 64);
+				const dGot = dequant(gotQ, gotS, M, N, 'q8', 64);
+				let maxDiff = 0;
+				for (let i = 0; i < dRef.length; i++) maxDiff = Math.max(maxDiff, Math.abs(dGot[i] - dRef[i]));
+				expect(maxDiff).toBeLessThan(1e-5);
+			}
+
+			// 2. siluMulQuantX64 vs siluMul + quantizeX64 (and preQuantized linear parity if sdot)
+			for (const [M, I] of [[4, 4096], [22, 2048], [5, 1024]] as const) {
+				const gu = rand(M * 2 * I, M * 23 + I);
+				const guBuf = gpu.upload(gu);
+				const actRef = gpu.f32(M * I);
+				const nG = I / 64;
+				const xqRef = gpu.buffer(M * I);
+				const xsRef = gpu.f32(M * nG);
+
+				const pUnfused = new Program();
+				sgOps.siluMul(pUnfused, guBuf, actRef, M, I);
+				const pipeQ = gpu.pipeline(KF.quantizeX64WGSL(gpu.subgroupSize), 'quantX64_ref2');
+				const uq = sgOps.arena.alloc([M, I, nG, I, 0, 0, 0, 0]);
+				pUnfused.push({
+					pipeline: pipeQ,
+					bindGroup: gpu.bind(pipeQ, [uq, actRef, xqRef, xsRef], 'quantX64_ref2'),
+					grid: [Math.ceil(nG / 4), M, 1],
+					label: 'quantX64_ref2'
+				});
+				await pUnfused.run(gpu);
+				const refQ = new Uint32Array(await gpu.read(xqRef, M * I));
+				const refS = await gpu.readF32(xsRef, M * nG);
+
+				const pFused = new Program();
+				sgOps.siluMulQuantX64(pFused, guBuf, M, I);
+				await pFused.run(gpu);
+				const gotQ = new Uint32Array(await gpu.read(sgOps.quantX.xq!, M * I));
+				const gotS = await gpu.readF32(sgOps.quantX.xs!, M * nG);
+
+				for (let i = 0; i < refS.length; i++) {
+					expect(Math.abs(gotS[i] - refS[i])).toBeLessThanOrEqual(1e-6 * (1 + Math.abs(refS[i])));
+				}
+				const dRef = dequant(refQ, refS, M, I, 'q8', 64);
+				const dGot = dequant(gotQ, gotS, M, I, 'q8', 64);
+				let maxDiff = 0;
+				for (let i = 0; i < dRef.length; i++) maxDiff = Math.max(maxDiff, Math.abs(dGot[i] - dRef[i]));
+				expect(maxDiff).toBeLessThan(1e-5);
+			}
+		} finally {
+			sgOps.destroy();
+		}
+	});
+
+	it('flashAttnSmallWGSL matches attnScores + attnPv for S=11 and S=5 (full & pruned)', async () => {
+		if (!gpu.subgroups) return;
+		for (const sg of [16, 32]) {
+			gpu.pipeline(KF.flashAttnSmallWGSL({ S: 11, sgSize: sg }), `flash_s11_sg${sg}`);
+			gpu.pipeline(KF.flashAttnSmallWGSL({ S: 5, sgSize: sg }), `flash_s5_sg${sg}`);
+		}
+		const baseOps = new Ops(gpu, { q8Mode: 'baseline' });
+		const sgOps = new Ops(gpu, { q8Mode: 'f16_sg' });
+		// Force baseline path by disabling subgroups on baseOps.gpu view via a shallow wrapper:
+		const noSgGpu = Object.create(gpu, { subgroups: { value: false } }) as Gpu;
+		const refOps = new Ops(noSgGpu, { q8Mode: 'baseline' });
+		try {
+			for (const [B, H, kvh, S, L, pruneStart] of [
+				[2, 16, 8, 11, 11, 0],
+				[4, 16, 8, 11, 4, 7],
+				[4, 8, 4, 5, 5, 0],
+				[4, 8, 4, 5, 1, 0]
+			] as const) {
+				const qkvDim = (H + 2 * kvh) * 128;
+				const qkv = rand(B * S * qkvDim, B * 101 + S * 7 + L);
+				const qkvBuf = gpu.upload(qkv);
+				const outRef = gpu.f32(B * L * H * 128);
+				const outFast = gpu.f32(B * L * H * 128);
+				const scores = gpu.f32(B * H * L * S);
+				const qkvView = { buf: qkvBuf, stride: qkvDim, off: pruneStart * qkvDim };
+				const qBatchStride = S * qkvDim;
+
+				const pRef = new Program();
+				refOps.attention(pRef, {
+					qkv: qkvView,
+					out: view(outRef, H * 128),
+					scores,
+					B,
+					L,
+					H,
+					kvh,
+					S,
+					causal: false,
+					past: 0,
+					usePos: false,
+					qBatchStride: pruneStart > 0 || L < S ? qBatchStride : undefined
+				});
+				await pRef.run(gpu);
+
+				const pFast = new Program();
+				sgOps.attention(pFast, {
+					qkv: qkvView,
+					out: view(outFast, H * 128),
+					scores,
+					B,
+					L,
+					H,
+					kvh,
+					S,
+					causal: false,
+					past: 0,
+					usePos: false,
+					qBatchStride: pruneStart > 0 || L < S ? qBatchStride : undefined
+				});
+				await pFast.run(gpu);
+
+				const gotRef = await gpu.readF32(outRef, B * L * H * 128);
+				const gotFast = await gpu.readF32(outFast, B * L * H * 128);
+				let err = 0, norm = 0;
+				for (let i = 0; i < gotRef.length; i++) {
+					err += (gotFast[i] - gotRef[i]) ** 2;
+					norm += gotRef[i] ** 2;
+				}
+				expect(Math.sqrt(err / norm)).toBeLessThan(1e-5);
+			}
+		} finally {
+			refOps.destroy();
+			baseOps.destroy();
 			sgOps.destroy();
 		}
 	});

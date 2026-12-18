@@ -338,7 +338,7 @@ export class AcousticModel {
 		const b = cfg.backbone;
 		const kvh = b.num_kv_heads;
 		const doSdotRepack = format === 'q8' && q8Mode === 'sdot' && gpu.sdot && gpu.subgroups;
-		m.base = await L.stack('base_lm', b, kvh, b.rms_eps);
+		m.base = await L.stack('base_lm', b, kvh, b.rms_eps, b.num_layers);
 		m.residual = await L.stack('residual_lm', b, kvh, b.rms_eps, b.residual_layers);
 		m.encoder = await L.stack('feat_encoder.encoder', cfg.encoder, kvh, b.rms_eps, cfg.encoder.num_layers, doSdotRepack ? 'encoder' : 'none');
 		m.decoder = await L.stack('feat_decoder.estimator.decoder', cfg.flow, kvh, b.rms_eps, cfg.flow.num_layers, doSdotRepack ? 'decoder' : 'none');
@@ -432,6 +432,7 @@ export class AcousticModel {
 			past: number;
 			normRows?: number;
 			pruneLast?: { start: number; count: number };
+			quantizeOut?: boolean;
 			kv?: { caches: { k: GPUBuffer; v: GPUBuffer }[]; len: number; pos: Pos; S: number };
 		}
 	): void {
@@ -447,8 +448,10 @@ export class AcousticModel {
 		let finalM = a.normRows ?? M;
 		for (let li = 0; li < st.layers.length; li++) {
 			const ly = st.layers[li];
-			ops.rmsnorm(prog, x, ly.ln1, hn, M, st.hidden, st.eps);
-			ops.linear(prog, hn, ly.qkv, qkv, M, { label: 'qkv' });
+			const qkvQuant = ops.canSdotQ8(ly.qkv, M, st.hidden, 0);
+			if (qkvQuant) ops.rmsnormQuantX64(prog, x, ly.ln1, M, st.hidden, st.eps);
+			else ops.rmsnorm(prog, x, ly.ln1, hn, M, st.hidden, st.eps);
+			ops.linear(prog, hn, ly.qkv, qkv, M, { label: 'qkv', preQuantized: qkvQuant });
 			if (a.rope) ops.rope(prog, qkv, M, a.L, H + st.kvh, a.rope, a.ropePos);
 			const prune = a.pruneLast && !a.kv && li === st.layers.length - 1 ? a.pruneLast : null;
 			if (prune) {
@@ -476,10 +479,14 @@ export class AcousticModel {
 					prune.count * st.hidden
 				);
 				ops.linear(prog, attn, ly.o, xp, Mp, { acc: true, label: 'o_proj' });
-				ops.rmsnorm(prog, xp, ly.ln2, hn, Mp, st.hidden, st.eps);
-				ops.linear(prog, hn, ly.gu, view(sc.gu, 2 * st.inter), Mp, { label: 'gate_up' });
-				ops.siluMul(prog, sc.gu, sc.act, Mp, st.inter);
-				ops.linear(prog, view(sc.act, st.inter), ly.down, xp, Mp, { acc: true, label: 'down' });
+				const guQuant = ops.canSdotQ8(ly.gu, Mp, st.hidden, 0);
+				if (guQuant) ops.rmsnormQuantX64(prog, xp, ly.ln2, Mp, st.hidden, st.eps);
+				else ops.rmsnorm(prog, xp, ly.ln2, hn, Mp, st.hidden, st.eps);
+				ops.linear(prog, hn, ly.gu, view(sc.gu, 2 * st.inter), Mp, { label: 'gate_up', preQuantized: guQuant });
+				const downQuant = ops.canSdotQ8(ly.down, Mp, st.inter, 0);
+				if (downQuant) ops.siluMulQuantX64(prog, sc.gu, Mp, st.inter);
+				else ops.siluMul(prog, sc.gu, sc.act, Mp, st.inter);
+				ops.linear(prog, view(sc.act, st.inter), ly.down, xp, Mp, { acc: true, label: 'down', preQuantized: downQuant });
 				finalX = xp;
 				finalM = Mp;
 				break;
@@ -498,12 +505,17 @@ export class AcousticModel {
 				});
 			}
 			ops.linear(prog, attn, ly.o, x, M, { acc: true, label: 'o_proj' });
-			ops.rmsnorm(prog, x, ly.ln2, hn, M, st.hidden, st.eps);
-			ops.linear(prog, hn, ly.gu, view(sc.gu, 2 * st.inter), M, { label: 'gate_up' });
-			ops.siluMul(prog, sc.gu, sc.act, M, st.inter);
-			ops.linear(prog, view(sc.act, st.inter), ly.down, x, M, { acc: true, label: 'down' });
+			const guQuant = ops.canSdotQ8(ly.gu, M, st.hidden, 0);
+			if (guQuant) ops.rmsnormQuantX64(prog, x, ly.ln2, M, st.hidden, st.eps);
+			else ops.rmsnorm(prog, x, ly.ln2, hn, M, st.hidden, st.eps);
+			ops.linear(prog, hn, ly.gu, view(sc.gu, 2 * st.inter), M, { label: 'gate_up', preQuantized: guQuant });
+			const downQuant = ops.canSdotQ8(ly.down, M, st.inter, 0);
+			if (downQuant) ops.siluMulQuantX64(prog, sc.gu, M, st.inter);
+			else ops.siluMul(prog, sc.gu, sc.act, M, st.inter);
+			ops.linear(prog, view(sc.act, st.inter), ly.down, x, M, { acc: true, label: 'down', preQuantized: downQuant });
 		}
-		ops.rmsnorm(prog, finalX, st.norm, out, finalM, st.hidden, st.eps);
+		if (a.quantizeOut) ops.rmsnormQuantX64(prog, finalX, st.norm, finalM, st.hidden, st.eps);
+		else ops.rmsnorm(prog, finalX, st.norm, out, finalM, st.hidden, st.eps);
 	}
 
 	/** Generation limits exactly as CaramelEngine._prepare_prefix computes them. */
@@ -536,6 +548,7 @@ export class Generator {
 	readonly steps: number;
 	readonly batchSize: number;
 	readonly l11Prune: boolean;
+	readonly zeroStep: number | undefined;
 	readonly maxPatches: number;
 	readonly baseCaches: { k: GPUBuffer; v: GPUBuffer }[];
 	readonly resCaches: { k: GPUBuffer; v: GPUBuffer }[];
@@ -562,7 +575,8 @@ export class Generator {
 		steps: number,
 		scheduleName: ScheduleName = 'cosine125_180',
 		batchSize = 1,
-		l11Prune = true
+		l11Prune = true,
+		zeroStep?: number
 	) {
 		const g = m.gpu;
 		const c = m.cfg;
@@ -573,6 +587,7 @@ export class Generator {
 		this.steps = steps;
 		this.batchSize = B;
 		this.l11Prune = l11Prune;
+		this.zeroStep = zeroStep;
 		this.maxPatches = Math.min(4096, cacheLen);
 		this.arena = new UniformArena(g);
 		const track = (buf: GPUBuffer) => {
@@ -598,7 +613,7 @@ export class Generator {
 			this.noise = track(g.f32(this.maxPatches * B * P, 'noise'));
 			this.stopFlags = track(g.f32(this.maxPatches * B, 'stop'));
 			this.tEmbs = track(g.f32(steps * c.flow.hidden_size, 't_embs'));
-			this.schedule = guidanceSchedule(steps, scheduleName);
+			this.schedule = guidanceSchedule(steps, scheduleName, zeroStep);
 			[this.flowProgram, this.arProgram] = m.ops.withArena(this.arena, () => this.recordPatch(track));
 		} catch (e) {
 			this.destroy();
@@ -704,13 +719,11 @@ export class Generator {
 				past: 0,
 				pruneLast: this.l11Prune ? { start: 3 + P, count: P } : undefined
 			});
-			if (this.l11Prune) {
-				ops.linear(prog, view(normed, D), m.est.outProj, view(vel, F), 2 * B * P, { label: 'flow_out' });
-				ops.guidance(prog, vel, this.x, 0, B * P, w[j], dts[j], B, P);
-			} else {
-				ops.linear(prog, view(normed, D), m.est.outProj, view(vel, F), 2 * B * SEQ, { label: 'flow_out' });
-				ops.guidance(prog, vel, this.x, 3 + P, B * SEQ + 3 + P, w[j], dts[j], B, SEQ);
-			}
+			const rows = this.l11Prune ? P : SEQ;
+			ops.linear(prog, view(normed, D), m.est.outProj, view(vel, F), 2 * B * rows, { label: 'flow_out' });
+			const posOff = this.l11Prune ? 0 : 3 + P;
+			const negOff = this.l11Prune ? B * P : B * SEQ + 3 + P;
+			ops.guidance(prog, vel, this.x, posOff, negOff, w[j], dts[j], B, rows);
 		}
 		ops.copy(prog, view(this.x, 0), view(this.patches, 0), 1, B * P * F, { dm: B * P * F });
 		ops.copy(prog, view(this.x, 0), view(this.prefixCond, 0), 1, B * P * F);
@@ -726,6 +739,7 @@ export class Generator {
 		ops.copy(prog, view(m.enc.special, 0), { buf: encSeq, stride: (P + 1) * E, off: 0 }, B, E);
 		ops.linear(prog, view(this.x, F), m.enc.inProj, view(encInTmp, E), B * P, { label: 'enc_in' });
 		ops.copy(prog, { buf: encInTmp, stride: P * E, off: 0 }, { buf: encSeq, stride: (P + 1) * E, off: E }, B, P * E);
+		const encToLmQuant = (this.l11Prune || B === 1) && ops.canSdotQ8(m.encToLm, B, E, 0);
 		m.recordStack(prog, m.encoder, view(encSeq, E), view(encNorm, E), esc, {
 			B,
 			L: P + 1,
@@ -734,7 +748,8 @@ export class Generator {
 			causal: false,
 			past: 0,
 			normRows: B === 1 ? 1 : B * (P + 1),
-			pruneLast: this.l11Prune ? { start: 0, count: 1 } : undefined
+			pruneLast: this.l11Prune ? { start: 0, count: 1 } : undefined,
+			quantizeOut: encToLmQuant
 		});
 		const cat = track(g.f32(B * 2 * H, 'cat'));
 		ops.linear(
@@ -743,7 +758,7 @@ export class Generator {
 			m.encToLm,
 			cols(view(cat, 2 * H), H),
 			B,
-			{ label: 'enc_to_lm' }
+			{ label: 'enc_to_lm', preQuantized: encToLmQuant }
 		);
 
 		const bx = track(g.f32(B * H, 'bx'));

@@ -13,3 +13,4 @@ export {
 export { VOICES, STYLES, type Style, type Voice } from './caramel/text';
 export { masterAudio } from './caramel/master';
 export { encodeWav } from './caramel/wav';
+export { scoreCandidateDetailed, type ScoreBreakdown } from './caramel/score';

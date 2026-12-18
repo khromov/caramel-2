@@ -60,7 +60,8 @@ export class Vocoder {
 		rates: number[],
 		progress?: VocoderLoadProgress,
 		signal?: AbortSignal,
-		vocMode: VocMode = ops.vocMode
+		vocMode: VocMode = ops.vocMode,
+		vocQ8B01 = false
 	): Promise<Vocoder> {
 		const mode: VocMode = vocMode === 'f16_repack' && !gpu.f16 ? 'f32_repack' : vocMode;
 		const v = new Vocoder(gpu, ops, rates);
@@ -82,8 +83,43 @@ export class Vocoder {
 			raw: Float32Array,
 			label: string,
 			repackTile: boolean,
-			bias?: GPUBuffer
+			bias?: GPUBuffer,
+			forceQ8 = false
 		): Promise<Linear> => {
+			if (forceQ8 && K % 64 === 0) {
+				const G = 64;
+				const doRepack = repackTile && gpu.sdot && gpu.subgroups;
+				const src = gpu.upload(raw, 'voc_tmp');
+				const wRaw = doRepack
+					? gpu.device.createBuffer({ size: Math.max(16, N * K), usage: GPUBufferUsage.STORAGE, label: 'voc-q8-w' })
+					: gpu.buffer(N * K, label + '.q');
+				const sRaw = doRepack
+					? gpu.device.createBuffer({ size: Math.max(16, (N * K * 4) / G), usage: GPUBufferUsage.STORAGE, label: 'voc-q8-s' })
+					: gpu.buffer((N * K * 4) / G, label + '.s');
+				const tn = 4;
+				const wgX = 8;
+				const tileN = tn * wgX;
+				const nTiles = Math.ceil(N / tileN);
+				const wDst = doRepack ? gpu.buffer(nTiles * (K / 16) * tileN * 16, label + '.qr') : wRaw;
+				const sDst = doRepack ? gpu.buffer(nTiles * (K / 64) * tileN * 4, label + '.sr') : sRaw;
+				const arena = new UniformArena(gpu);
+				const prog = new Program();
+				try {
+					ops.withArena(arena, () => {
+						ops.quantizeF32toQ8(prog, src, wRaw, sRaw, N * K);
+						if (doRepack) ops.repackQ8(prog, wRaw, sRaw, wDst, sDst, N, K, tn, wgX);
+					});
+					await prog.run(gpu);
+				} finally {
+					gpu.release(src);
+					if (doRepack) {
+						wRaw.destroy();
+						sRaw.destroy();
+					}
+					arena.destroy();
+				}
+				return { fmt: 'q8', N, K, G, w: wDst, scales: sDst, bias, repack: doRepack ? { tn, wgX } : undefined };
+			}
 			if (mode === 'baseline' || (!repackTile && mode === 'f32_repack')) {
 				return { fmt: 'f32', N, K, w: gpu.upload(raw, label), bias };
 			}
@@ -132,7 +168,7 @@ export class Vocoder {
 			for (let co = 0; co < cout; co++)
 				for (let k = 0; k < kk; k++)
 					perm.set(raw.subarray((co * kk + k) * cin, (co * kk + k + 1) * cin), (k * cout + co) * cin);
-			const upLin = await makeLinear(kk * cout, cin, perm, `${p}.up_w`, bi > 0);
+			const upLin = await makeLinear(kk * cout, cin, perm, `${p}.up_w`, vocQ8B01 && bi === 0 ? true : bi > 0, undefined, vocQ8B01 && bi <= 1);
 			const res: ResUnit[] = [];
 			for (let ri = 0; ri < 3; ri++) {
 				const r = `${p}.r${ri}`;
@@ -145,7 +181,7 @@ export class Vocoder {
 					b1: await up(`${r}.b1`),
 					dil: [1, 3, 9][ri],
 					a2: await up(`${r}.a2`),
-					w3: await makeLinear(c, c, w3Raw, `${r}.w3`, true, b3Buf)
+					w3: await makeLinear(c, c, w3Raw, `${r}.w3`, true, b3Buf, vocQ8B01 && bi === 0)
 				});
 			}
 			v.blocks.push({
@@ -228,7 +264,15 @@ export class VocoderStream {
 	}
 
 	destroy(): void {
+		const g = this.voc.gpu;
 		this.staging.destroy();
+		g.release(this.lat);
+		g.release(this.audio);
+		g.release(this.vpos);
+		for (const b of Object.values(this.bufs)) g.release(b);
+		for (const b of this.state) g.release(b);
+		this.state = [];
+		this.progs.clear();
 	}
 
 	/** Zero the convolution history (start of a new utterance). */
@@ -320,5 +364,47 @@ export class VocoderStream {
 			}
 		}
 		return out;
+	}
+
+	/**
+	 * Decode all `[frames, 64]` latents in one CommandEncoder using up to `maxFrames` chunks
+	 * and a single staging `mapAsync` readback.
+	 */
+	async decodeBatch(latents: Float32Array, signal?: AbortSignal): Promise<Float32Array> {
+		const g = this.voc.gpu;
+		const C = this.voc.latDim;
+		const frames = latents.length / C;
+		if (frames === 0 || signal?.aborted) return new Float32Array(0);
+		const totalBytes = frames * this.voc.hop * 4;
+		const latBuf = g.upload(latents, 'voc_batch_lat');
+		const staging = g.device.createBuffer({
+			size: Math.max(4, totalBytes),
+			usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+			label: 'voc_batch_staging'
+		});
+		let mapped = false;
+		let submitted = false;
+		try {
+			const enc = g.device.createCommandEncoder();
+			for (let f0 = 0; f0 < frames; f0 += this.maxFrames) {
+				const n = Math.min(this.maxFrames, frames - f0);
+				enc.copyBufferToBuffer(latBuf, f0 * C * 4, this.lat, 0, n * C * 4);
+				const pass = enc.beginComputePass();
+				this.program(n).encode(pass);
+				pass.end();
+				enc.copyBufferToBuffer(this.audio, 0, staging, f0 * this.voc.hop * 4, n * this.voc.hop * 4);
+			}
+			g.device.queue.submit([enc.finish()]);
+			submitted = true;
+			await staging.mapAsync(GPUMapMode.READ, 0, totalBytes);
+			mapped = true;
+			if (signal?.aborted) return new Float32Array(0);
+			return new Float32Array(staging.getMappedRange(0, totalBytes).slice(0));
+		} finally {
+			if (mapped) staging.unmap();
+			if (submitted && !mapped) await g.device.queue.onSubmittedWorkDone().catch(() => {});
+			staging.destroy();
+			g.release(latBuf);
+		}
 	}
 }

@@ -55,7 +55,7 @@ export const SCHEDULES = {
 export type ScheduleName = keyof typeof SCHEDULES;
 
 /** caramel._guidance_schedule: time grid t (n+1), guidance weights w (n), and `zero`. */
-export function guidanceSchedule(nSteps: number, name: ScheduleName = 'cosine125_180') {
+export function guidanceSchedule(nSteps: number, name: ScheduleName = 'cosine125_180', zeroOverride?: number) {
 	const [kind, lo, hi] = SCHEDULES[name];
 	const t = new Float32Array(nSteps + 1);
 	const step = -1 / nSteps;
@@ -65,7 +65,10 @@ export function guidanceSchedule(nSteps: number, name: ScheduleName = 'cosine125
 		const c = f(Math.cos(f(halfPi * t[i])));
 		t[i] = f(t[i] + f(f(c - 1.0) + t[i]));
 	}
-	const zero = Math.max(1, Math.floor((nSteps + 1) * 0.04));
+	const zero =
+		zeroOverride !== undefined
+			? Math.max(0, Math.min(nSteps - 1, Math.floor(zeroOverride)))
+			: Math.max(1, Math.floor((nSteps + 1) * 0.04));
 	const w = new Float32Array(nSteps);
 	for (let i = 0; i < nSteps - zero; i++) {
 		let u = i / Math.max(1, nSteps - zero - 1);

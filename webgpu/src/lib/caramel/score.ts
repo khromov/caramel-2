@@ -18,6 +18,18 @@ export interface ScoreResult {
 	scores: number[];
 }
 
+export interface ScoreBreakdown {
+	score: number;
+	hnr: number;
+	fry: number;
+	bleed: number;
+	bleedPen: number;
+	sim: number;
+	durDev: number;
+	stopPen: number;
+	dur: number;
+}
+
 type SosSection = readonly [number, number, number, number, number, number];
 
 // scipy.signal.butter(3, [80.0, 3400.0], btype="bandpass", fs=48000, output="sos")
@@ -176,14 +188,14 @@ export function medianDuration(durations: readonly number[], stopped: readonly b
 	return percentile(clean.length ? clean : durations, 50);
 }
 
-/** Score a single candidate against a precomputed batch median duration and unit refVec. */
-export function scoreCandidate(
+/** Score a single candidate against a precomputed batch median duration and unit refVec, with component breakdown. */
+export function scoreCandidateDetailed(
 	cand: Candidate,
 	medDur: number,
 	refUnit: Float32Array | null,
 	sr = 48000,
 	scratch?: { re: Float64Array; im: Float64Array }
-): number {
+): ScoreBreakdown {
 	if (sr !== 48000) throw new Error(`scoreCandidate expects sr=48000, got ${sr}`);
 	const { patches, wav, stopped } = cand;
 	const win = Math.trunc(0.03 * sr);
@@ -192,7 +204,9 @@ export function scoreCandidate(
 	const lagHi = Math.trunc(sr / 65);
 	const fryLag = Math.trunc(sr / 79);
 
-	if (wav.length < win * 4 || !allFinite(wav) || !allFinite(patches)) return -Infinity;
+	if (wav.length < win * 4 || !allFinite(wav) || !allFinite(patches)) {
+		return { score: -Infinity, hnr: 0, fry: 1, bleed: 0, bleedPen: 0, sim: 0, durDev: 0, stopPen: stopped ? 0 : 3.5, dur: wav.length / sr };
+	}
 
 	const dur = wav.length / sr;
 	const re = scratch?.re ?? new Float64Array(NFFT);
@@ -221,32 +235,78 @@ export function scoreCandidate(
 	if (voicedIdx.length >= 4) {
 		const peaks = new Float64Array(voicedIdx.length);
 		let fryCount = 0;
-		for (let k = 0; k < voicedIdx.length; k++) {
-			const off = voicedIdx[k] * hop;
-			let mean = 0;
-			for (let i = 0; i < win; i++) mean += band[off + i];
-			mean /= win;
+		const half = NFFT >> 1;
+		for (let k = 0; k < voicedIdx.length; k += 2) {
+			const hasB = k + 1 < voicedIdx.length;
+			const offA = voicedIdx[k] * hop;
+			let meanA = 0;
+			for (let i = 0; i < win; i++) meanA += band[offA + i];
+			meanA /= win;
 			re.fill(0);
 			im.fill(0);
-			for (let i = 0; i < win; i++) re[i] = band[off + i] - mean;
+			for (let i = 0; i < win; i++) re[i] = band[offA + i] - meanA;
+			if (hasB) {
+				const offB = voicedIdx[k + 1] * hop;
+				let meanB = 0;
+				for (let i = 0; i < win; i++) meanB += band[offB + i];
+				meanB /= win;
+				for (let i = 0; i < win; i++) im[i] = band[offB + i] - meanB;
+			}
 			fft4096(re, im, false);
-			for (let i = 0; i < NFFT; i++) {
-				re[i] = re[i] * re[i] + im[i] * im[i];
-				im[i] = 0;
+			const r0 = re[0];
+			const i0 = im[0];
+			re[0] = r0 * r0;
+			im[0] = i0 * i0;
+			const rh = re[half];
+			const ih = im[half];
+			re[half] = rh * rh;
+			im[half] = ih * ih;
+			for (let j = 1; j < half; j++) {
+				const j2 = NFFT - j;
+				const rk = re[j];
+				const ik = im[j];
+				const rk2 = re[j2];
+				const ik2 = im[j2];
+				const ar = rk + rk2;
+				const ai = ik - ik2;
+				const br = ik + ik2;
+				const bi = rk - rk2;
+				const pa = 0.25 * (ar * ar + ai * ai);
+				const pb = 0.25 * (br * br + bi * bi);
+				re[j] = pa;
+				re[j2] = pa;
+				im[j] = pb;
+				im[j2] = pb;
 			}
 			fft4096(re, im, true);
-			const e0 = re[0] + 1e-8;
-			let maxVal = -Infinity;
-			let maxLag = lagLo;
+
+			const e0A = re[0] + 1e-8;
+			let maxValA = -Infinity;
+			let maxLagA = lagLo;
 			for (let lag = lagLo; lag < lagHi; lag++) {
-				const r = re[lag] / e0;
-				if (r > maxVal) {
-					maxVal = r;
-					maxLag = lag;
+				const r = re[lag] / e0A;
+				if (r > maxValA) {
+					maxValA = r;
+					maxLagA = lag;
 				}
 			}
-			peaks[k] = maxVal;
-			if (maxLag > fryLag) fryCount++;
+			peaks[k] = maxValA;
+			if (maxLagA > fryLag) fryCount++;
+
+			if (hasB) {
+				const e0B = im[0] + 1e-8;
+				let maxValB = -Infinity;
+				let maxLagB = lagLo;
+				for (let lag = lagLo; lag < lagHi; lag++) {
+					const r = im[lag] / e0B;
+					if (r > maxValB) {
+						maxValB = r;
+						maxLagB = lag;
+					}
+				}
+				peaks[k + 1] = maxValB;
+				if (maxLagB > fryLag) fryCount++;
+			}
 		}
 		hnr = percentile(peaks, 50);
 		fryFrac = fryCount / voicedIdx.length;
@@ -311,7 +371,28 @@ export function scoreCandidate(
 	const stopPen = stopped ? 0.0 : 3.5;
 
 	const score = 2.6 * hnr - 2.2 * fryFrac - 3.5 * bleedPen + 1.6 * sim - 2.2 * durDev - stopPen;
-	return Number.isFinite(score) ? score : -Infinity;
+	return {
+		score: Number.isFinite(score) ? score : -Infinity,
+		hnr,
+		fry: fryFrac,
+		bleed,
+		bleedPen,
+		sim,
+		durDev,
+		stopPen,
+		dur
+	};
+}
+
+/** Score a single candidate against a precomputed batch median duration and unit refVec. */
+export function scoreCandidate(
+	cand: Candidate,
+	medDur: number,
+	refUnit: Float32Array | null,
+	sr = 48000,
+	scratch?: { re: Float64Array; im: Float64Array }
+): number {
+	return scoreCandidateDetailed(cand, medDur, refUnit, sr, scratch).score;
 }
 
 /** Rank candidates identically to caramel._score_candidates (sr = 48000). */
