@@ -93,6 +93,17 @@ export class Ops {
 		return { xq: this.xq, xs: this.xs };
 	}
 
+	get quantX(): { xq: GPUBuffer | null; xs: GPUBuffer | null } {
+		return { xq: this.xq, xs: this.xs };
+	}
+
+	canSdotQ8(lin: Linear, M: number, xStride = lin.K, xOff = 0): boolean {
+		if (lin.fmt !== 'q8' || !this.gpu.sdot || !this.gpu.subgroups || lin.K % 64 !== 0) return false;
+		if (xStride % 4 !== 0 || xOff % 4 !== 0) return false;
+		if (lin.repack) return true;
+		return this.q8Mode === 'sdot' && M <= 4 && lin.K % 256 === 0;
+	}
+
 	/** Run `fn` allocating uniforms from `arena` instead of the persistent arena. */
 	withArena<T>(arena: UniformArena, fn: () => T): T {
 		const prev = this.arena;
@@ -125,7 +136,7 @@ export class Ops {
 		lin: Linear,
 		y: View,
 		M: number,
-		o: { act?: K.Act; acc?: boolean; label?: string; fsqScale?: number } = {}
+		o: { act?: K.Act; acc?: boolean; label?: string; fsqScale?: number; preQuantized?: boolean } = {}
 	): void {
 		const act = o.act ?? 'none';
 		const acc = !!o.acc;
@@ -203,10 +214,18 @@ export class Ops {
 				if (!this.gpu.sdot || !this.gpu.subgroups || lin.K % 64 !== 0 || !aligned4) {
 					throw new Error(`${label}: repacked q8 requires sdot, subgroups, K%64, 4-aligned x`);
 				}
-				const nG = lin.K / 64;
-				const { xq, xs } = this.ensureXq(M, lin.K);
-				const uq = this.arena.alloc([M, lin.K, nG, x.stride, x.off, 0, 0, 0]);
-				this.d(prog, KF.quantizeX64WGSL(this.gpu.subgroupSize), `${label} quantX`, [uq, x.buf, xq, xs], [ceil(nG, 4), M, 1]);
+				let xq: GPUBuffer;
+				let xs: GPUBuffer;
+				if (o.preQuantized) {
+					if (!this.xq || !this.xs) throw new Error(`${label}: preQuantized requires prior rmsnormQuantX64/siluMulQuantX64`);
+					xq = this.xq;
+					xs = this.xs;
+				} else {
+					const nG = lin.K / 64;
+					({ xq, xs } = this.ensureXq(M, lin.K));
+					const uq = this.arena.alloc([M, lin.K, nG, x.stride, x.off, 0, 0, 0]);
+					this.d(prog, KF.quantizeX64WGSL(this.gpu.subgroupSize), `${label} quantX`, [uq, x.buf, xq, xs], [ceil(nG, 4), M, 1]);
+				}
 
 				const { tn, wgX } = lin.repack;
 				let tm = 4;
@@ -240,10 +259,18 @@ export class Ops {
 			}
 
 			if (this.q8Mode === 'sdot' && this.gpu.sdot && this.gpu.subgroups && M <= 4 && lin.K % 256 === 0 && aligned4) {
-				const nG = lin.K / 64;
-				const { xq, xs } = this.ensureXq(M, lin.K);
-				const uq = this.arena.alloc([M, lin.K, nG, x.stride, x.off, 0, 0, 0]);
-				this.d(prog, KF.quantizeX64WGSL(this.gpu.subgroupSize), `${label} quantX`, [uq, x.buf, xq, xs], [ceil(nG, 4), M, 1]);
+				let xq: GPUBuffer;
+				let xs: GPUBuffer;
+				if (o.preQuantized) {
+					if (!this.xq || !this.xs) throw new Error(`${label}: preQuantized requires prior rmsnormQuantX64/siluMulQuantX64`);
+					xq = this.xq;
+					xs = this.xs;
+				} else {
+					const nG = lin.K / 64;
+					({ xq, xs } = this.ensureXq(M, lin.K));
+					const uq = this.arena.alloc([M, lin.K, nG, x.stride, x.off, 0, 0, 0]);
+					this.d(prog, KF.quantizeX64WGSL(this.gpu.subgroupSize), `${label} quantX`, [uq, x.buf, xq, xs], [ceil(nG, 4), M, 1]);
+				}
 				const rpt = lin.N >= 4096 ? 1 : 2;
 				const sgsPerWg = 4;
 				const code = KF.q5SdotSgQ8WGSL({
@@ -320,37 +347,6 @@ export class Ops {
 			}
 		}
 
-		// ---- Q4 fast SDOT path ----
-		if (lin.fmt === 'q4') {
-			const aligned4 = x.stride % 4 === 0 && x.off % 4 === 0;
-			if (this.q8Mode === 'sdot' && this.gpu.sdot && this.gpu.subgroups && M <= 4 && lin.K % 512 === 0 && aligned4) {
-				const G = lin.G ?? 32;
-				const nG = lin.K / G;
-				if (G === 32) {
-					const { xq, xs } = this.ensureXq(M, lin.K, 32);
-					const uq = this.arena.alloc([M, lin.K, nG, x.stride, x.off, 0, 0, 0]);
-					this.d(prog, KF.quantizeX32WGSL(), `${label} quantX32`, [uq, x.buf, xq, xs], [ceil(nG, 16), M, 1]);
-					const rpt = lin.N >= 4096 ? 1 : 2;
-					const sgsPerWg = 4;
-					const code = KF.q6SdotSgQ4WGSL({
-						mt: M,
-						rpt,
-						sgsPerWg,
-						sgSize: this.gpu.subgroupSize,
-						bias: !!lin.bias,
-						act,
-						acc,
-						fsqScale: o.fsqScale
-					});
-					const u = this.arena.alloc([M, lin.N, lin.K, lin.K, 0, y.stride, y.off, 0]);
-					const b: (GPUBuffer | GPUBufferBinding)[] = [u, xq, lin.w, y.buf, lin.scales!, xs];
-					if (lin.bias) b.push(lin.bias);
-					this.d(prog, code, label, b, [ceil(lin.N, sgsPerWg * rpt), 1, 1]);
-					return;
-				}
-			}
-		}
-
 		// ---- Baseline path (bf16 / q4 / f32<=32 / q8 baseline) ----
 		const baseFmt = lin.fmt as K.WFmt;
 		if (M >= 2) {
@@ -422,13 +418,6 @@ export class Ops {
 		this.d(prog, KF.quantizeF32toQ8WGSL, 'quantize_f32_q8', [u, src, words, scales], grid1(groups, 64));
 	}
 
-	/** Requantise a q8 (G=64) [N, K] weight matrix into q4 (G=32) on GPU. */
-	requantQ8toQ4(prog: Program, srcW: GPUBuffer, srcS: GPUBuffer, dstW: GPUBuffer, dstS: GPUBuffer, N: number, Kval: number) {
-		const groups = (N * Kval) / 32;
-		const u = this.arena.alloc([groups, 0, 0, 0]);
-		this.d(prog, KF.requantQ8toQ4WGSL, 'requant_q8_q4', [u, srcW, srcS, dstW, dstS], grid1(groups, 64));
-	}
-
 	/** Repack/convert f32 [N, K] vocoder weights on GPU. */
 	repackVocoder(
 		prog: Program,
@@ -464,6 +453,17 @@ export class Ops {
 				? KF.rmsnormSgWGSL(this.gpu.subgroupSize)
 				: K.rmsnormWGSL(false);
 		this.d(prog, code, 'rmsnorm', [u, x.buf, w, y.buf], [M, 1, 1]);
+	}
+
+	/** Fused RMSNorm + per-64 int8 quantization writing directly into ops.xq / ops.xs. */
+	rmsnormQuantX64(prog: Program, x: View, w: GPUBuffer, M: number, N: number, eps: number): void {
+		if (!this.gpu.subgroups || N % 64 !== 0) {
+			throw new Error('rmsnormQuantX64 requires subgroups and N % 64 === 0');
+		}
+		const nG = N / 64;
+		const { xq, xs } = this.ensureXq(M, N);
+		const u = this.arena.alloc([N, x.stride, x.off, nG, M, { f: eps }, 0, 0]);
+		this.d(prog, KF.rmsnormQuantX64WGSL(this.gpu.subgroupSize), 'rmsnorm_quant_x64', [u, x.buf, w, xq, xs], [M, 1, 1]);
 	}
 
 	/** RoPE on the q and k heads of fused qkv rows (row stride = qkv width). */
@@ -535,6 +535,26 @@ export class Ops {
 			v = { buf: a.qkv.buf, s: st, o: qDim + a.kvh * 128, b: a.S * st, h: 128 };
 		}
 		const qb = a.qBatchStride ?? a.L * a.qkv.stride;
+		if (
+			!a.cache &&
+			!a.causal &&
+			!a.usePos &&
+			a.S >= 1 &&
+			a.S <= 16 &&
+			this.gpu.subgroups &&
+			a.qkv.stride % 4 === 0 &&
+			a.qkv.off % 4 === 0 &&
+			a.out.stride % 4 === 0 &&
+			a.out.off % 4 === 0
+		) {
+			const uf = this.arena.alloc([
+				a.L, a.S, a.H, group, a.qkv.stride, a.qkv.off, qb, k.s,
+				k.o, k.b, k.h, v.s, v.o, v.b, v.h, a.out.stride,
+				a.out.off, { f: scale }, 0, 0
+			]);
+			this.d(prog, KF.flashAttnSmallWGSL({ S: a.S, sgSize: this.gpu.subgroupSize }), 'flash_attn_small', [uf, a.qkv.buf, a.out.buf], [a.kvh, a.B, 1]);
+			return;
+		}
 		const us = this.arena.alloc([
 			a.L, a.S, a.H, group, a.causal ? 1 : 0, a.past, a.usePos ? 1 : 0, a.qkv.stride,
 			a.qkv.off, k.s, k.o, k.b, k.h, { f: scale }, qb, 0
@@ -553,6 +573,17 @@ export class Ops {
 	siluMul(prog: Program, gu: GPUBuffer, out: GPUBuffer, M: number, I: number): void {
 		const u = this.arena.alloc([M, I, 0, 0]);
 		this.d(prog, K.siluMulWGSL, 'silu_mul', [u, gu, out], [ceil(I, 256), M, 1]);
+	}
+
+	/** Fused SwiGLU + per-64 int8 quantization writing directly into ops.xq / ops.xs. */
+	siluMulQuantX64(prog: Program, gu: GPUBuffer, M: number, I: number): void {
+		if (!this.gpu.subgroups || I % 64 !== 0) {
+			throw new Error('siluMulQuantX64 requires subgroups and I % 64 === 0');
+		}
+		const nG = I / 64;
+		const { xq, xs } = this.ensureXq(M, I);
+		const u = this.arena.alloc([M, I, nG, 0]);
+		this.d(prog, KF.siluMulQuantX64WGSL(this.gpu.subgroupSize), 'silu_mul_quant_x64', [u, gu, xq, xs], [ceil(nG, 4), M, 1]);
 	}
 
 	/** dst rows <- src rows. sm/dm shift the source/destination by patch_index * sm/dm. */

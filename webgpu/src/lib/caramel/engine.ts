@@ -86,12 +86,11 @@ export class CaramelEngine {
 		l11Prune: boolean;
 		pipelineSync: boolean;
 		zeroStep: number | undefined;
-		cfgTailOff: number;
 		stopEarly: boolean;
-		mixedQ4Lm: boolean;
 		vocQ8B01: boolean;
 	};
 	private vstream: VocoderStream;
+	private batchVstream: VocoderStream | null = null;
 	private gens = new Map<string, Generator>();
 	private lastGen: Generator | null = null;
 	private busy = false;
@@ -122,9 +121,7 @@ export class CaramelEngine {
 			l11Prune: opts.l11Prune ?? defaults.l11Prune,
 			pipelineSync: opts.pipelineSync ?? defaults.pipelineSync,
 			zeroStep: opts.zeroStep,
-			cfgTailOff: opts.cfgTailOff ?? 0,
 			stopEarly: !!opts.stopEarly,
-			mixedQ4Lm: !!opts.mixedQ4Lm,
 			vocQ8B01: !!opts.vocQ8B01
 		};
 		try {
@@ -151,8 +148,7 @@ export class CaramelEngine {
 					p?.(l, t + vocBytes, label);
 				},
 				opts.signal,
-				perf.q8Mode,
-				perf.mixedQ4Lm
+				perf.q8Mode
 			);
 			const voc = await Vocoder.load(
 				gpu,
@@ -187,10 +183,9 @@ export class CaramelEngine {
 		batchSize = 1,
 		l11Prune = this.perf.l11Prune,
 		q8Mode = this.perf.q8Mode,
-		zeroStep = this.perf.zeroStep,
-		cfgTailOff = this.perf.cfgTailOff
+		zeroStep = this.perf.zeroStep
 	): Generator {
-		const key = `${cacheLen}:${steps}:${schedule}:${batchSize}:${q8Mode}:${l11Prune}:${zeroStep ?? 'auto'}:${cfgTailOff}`;
+		const key = `${cacheLen}:${steps}:${schedule}:${batchSize}:${q8Mode}:${l11Prune}:${zeroStep ?? 'auto'}`;
 		let g = this.gens.get(key);
 		if (g) {
 			// Refresh LRU position.
@@ -213,7 +208,7 @@ export class CaramelEngine {
 			this.gens.delete(oldestKey);
 		}
 		this.ops.q8Mode = q8Mode;
-		g = new Generator(this.model, cacheLen, steps, schedule, batchSize, l11Prune, zeroStep, cfgTailOff);
+		g = new Generator(this.model, cacheLen, steps, schedule, batchSize, l11Prune, zeroStep);
 		this.gens.set(key, g);
 		this.lastGen = g;
 		return g;
@@ -280,7 +275,6 @@ export class CaramelEngine {
 		const l11Prune = req.l11Prune ?? this.perf.l11Prune;
 		const pipelineSync = req.pipelineSync ?? this.perf.pipelineSync;
 		const zeroStep = req.zeroStep !== undefined ? req.zeroStep : this.perf.zeroStep;
-		const cfgTailOff = req.cfgTailOff ?? this.perf.cfgTailOff;
 		if (steps < 2) throw new Error('steps must be at least 2');
 		const t0 = performance.now();
 		const ids = promptIds(this.helpers, req.text, style, req.toneText);
@@ -294,7 +288,7 @@ export class CaramelEngine {
 			return;
 		}
 		this.ops.q8Mode = q8Mode;
-		const gen = this.generator(cacheLen, steps, schedule, 1, l11Prune, q8Mode, zeroStep, cfgTailOff);
+		const gen = this.generator(cacheLen, steps, schedule, 1, l11Prune, q8Mode, zeroStep);
 		await gen.buildTables();
 		if (req.signal?.aborted) {
 			const t1 = performance.now();
@@ -466,7 +460,6 @@ export class CaramelEngine {
 		const l11Prune = req.l11Prune ?? this.perf.l11Prune;
 		const pipelineSync = req.pipelineSync ?? this.perf.pipelineSync;
 		const zeroStep = req.zeroStep !== undefined ? req.zeroStep : this.perf.zeroStep;
-		const cfgTailOff = req.cfgTailOff ?? this.perf.cfgTailOff;
 		const stopEarly = req.stopEarly ?? this.perf.stopEarly;
 		if (steps < 2) throw new Error('steps must be at least 2');
 		const t0 = performance.now();
@@ -493,7 +486,7 @@ export class CaramelEngine {
 			return;
 		}
 		this.ops.q8Mode = q8Mode;
-		const gen = this.generator(cacheLen, steps, schedule, B, l11Prune, q8Mode, zeroStep, cfgTailOff);
+		const gen = this.generator(cacheLen, steps, schedule, B, l11Prune, q8Mode, zeroStep);
 		await gen.buildTables();
 		if (req.signal?.aborted) {
 			yield emptyDone();
@@ -702,6 +695,7 @@ export class CaramelEngine {
 		let vocoderMs = 0;
 		let scoreMs = 0;
 		const anyStopped = finishLens.length > 0;
+		if (!this.batchVstream) this.batchVstream = this.vocoder.stream(32);
 		for (let k = 0; k < B; k++) {
 			if (req.signal?.aborted) {
 				yield emptyDone(tPrefill - t0);
@@ -714,8 +708,8 @@ export class CaramelEngine {
 				patches.set(allPatches.subarray((p * B + k) * PF, (p * B + k + 1) * PF), p * PF);
 			}
 			const tv0 = performance.now();
-			this.vstream.reset();
-			const wav = await this.vstream.decode(patches, req.signal);
+			this.batchVstream.reset();
+			const wav = await this.batchVstream.decodeBatch(patches, req.signal);
 			vocoderMs += performance.now() - tv0;
 			if (req.signal?.aborted) {
 				yield emptyDone(tPrefill - t0);
@@ -785,6 +779,8 @@ export class CaramelEngine {
 		for (const g of this.gens.values()) g.destroy();
 		this.gens.clear();
 		this.vstream.destroy();
+		this.batchVstream?.destroy();
+		this.batchVstream = null;
 		this.ops.destroy();
 		this.gpu.destroy();
 	}

@@ -235,32 +235,78 @@ export function scoreCandidateDetailed(
 	if (voicedIdx.length >= 4) {
 		const peaks = new Float64Array(voicedIdx.length);
 		let fryCount = 0;
-		for (let k = 0; k < voicedIdx.length; k++) {
-			const off = voicedIdx[k] * hop;
-			let mean = 0;
-			for (let i = 0; i < win; i++) mean += band[off + i];
-			mean /= win;
+		const half = NFFT >> 1;
+		for (let k = 0; k < voicedIdx.length; k += 2) {
+			const hasB = k + 1 < voicedIdx.length;
+			const offA = voicedIdx[k] * hop;
+			let meanA = 0;
+			for (let i = 0; i < win; i++) meanA += band[offA + i];
+			meanA /= win;
 			re.fill(0);
 			im.fill(0);
-			for (let i = 0; i < win; i++) re[i] = band[off + i] - mean;
+			for (let i = 0; i < win; i++) re[i] = band[offA + i] - meanA;
+			if (hasB) {
+				const offB = voicedIdx[k + 1] * hop;
+				let meanB = 0;
+				for (let i = 0; i < win; i++) meanB += band[offB + i];
+				meanB /= win;
+				for (let i = 0; i < win; i++) im[i] = band[offB + i] - meanB;
+			}
 			fft4096(re, im, false);
-			for (let i = 0; i < NFFT; i++) {
-				re[i] = re[i] * re[i] + im[i] * im[i];
-				im[i] = 0;
+			const r0 = re[0];
+			const i0 = im[0];
+			re[0] = r0 * r0;
+			im[0] = i0 * i0;
+			const rh = re[half];
+			const ih = im[half];
+			re[half] = rh * rh;
+			im[half] = ih * ih;
+			for (let j = 1; j < half; j++) {
+				const j2 = NFFT - j;
+				const rk = re[j];
+				const ik = im[j];
+				const rk2 = re[j2];
+				const ik2 = im[j2];
+				const ar = rk + rk2;
+				const ai = ik - ik2;
+				const br = ik + ik2;
+				const bi = rk - rk2;
+				const pa = 0.25 * (ar * ar + ai * ai);
+				const pb = 0.25 * (br * br + bi * bi);
+				re[j] = pa;
+				re[j2] = pa;
+				im[j] = pb;
+				im[j2] = pb;
 			}
 			fft4096(re, im, true);
-			const e0 = re[0] + 1e-8;
-			let maxVal = -Infinity;
-			let maxLag = lagLo;
+
+			const e0A = re[0] + 1e-8;
+			let maxValA = -Infinity;
+			let maxLagA = lagLo;
 			for (let lag = lagLo; lag < lagHi; lag++) {
-				const r = re[lag] / e0;
-				if (r > maxVal) {
-					maxVal = r;
-					maxLag = lag;
+				const r = re[lag] / e0A;
+				if (r > maxValA) {
+					maxValA = r;
+					maxLagA = lag;
 				}
 			}
-			peaks[k] = maxVal;
-			if (maxLag > fryLag) fryCount++;
+			peaks[k] = maxValA;
+			if (maxLagA > fryLag) fryCount++;
+
+			if (hasB) {
+				const e0B = im[0] + 1e-8;
+				let maxValB = -Infinity;
+				let maxLagB = lagLo;
+				for (let lag = lagLo; lag < lagHi; lag++) {
+					const r = im[lag] / e0B;
+					if (r > maxValB) {
+						maxValB = r;
+						maxLagB = lag;
+					}
+				}
+				peaks[k + 1] = maxValB;
+				if (maxLagB > fryLag) fryCount++;
+			}
 		}
 		hnr = percentile(peaks, 50);
 		fryFrac = fryCount / voicedIdx.length;

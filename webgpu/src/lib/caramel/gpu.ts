@@ -23,12 +23,8 @@ export interface PerfOpts {
 	pipelineSync?: boolean;
 	/** Experimental: override guidance schedule `zero` step index (skips CFG on early steps). Default: undefined. */
 	zeroStep?: number;
-	/** Experimental: drop CFG (conditional-only) on the last `cfgTailOff` flow steps. Default: 0. */
-	cfgTailOff?: number;
 	/** Experimental: in bestOf > 1, stop patch generation once B - 1 candidates finish. Default: false. */
 	stopEarly?: boolean;
-	/** Experimental: requantise base_lm & residual_lm to Q4 (G=32) at load time. Default: false. */
-	mixedQ4Lm?: boolean;
 	/** Experimental: quantise vocoder blocks 0..1 to Q8 (G=64) at load time. Default: false. */
 	vocQ8B01?: boolean;
 }

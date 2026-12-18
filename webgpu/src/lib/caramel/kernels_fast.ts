@@ -843,6 +843,106 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
 }`;
 }
 
+export function rmsnormQuantX64WGSL(sgSize: number): string {
+	const numSgs = 256 / sgSize;
+	const shift = sgSize === 16 ? 4 : 5;
+	const mask = sgSize - 1;
+	const maxFn = sgSize === 16 ? 'subgroupMax' : 'sg16_max';
+	return /* wgsl */ `
+enable subgroups;
+struct P { N: u32, xs: u32, xo: u32, nG: u32, M: u32, eps: f32, _a: u32, _b: u32 }
+@group(0) @binding(0) var<uniform> p: P;
+@group(0) @binding(1) var<storage, read> X: array<f32>;
+@group(0) @binding(2) var<storage, read> Wn: array<f32>;
+@group(0) @binding(3) var<storage, read_write> XQ: array<u32>;
+@group(0) @binding(4) var<storage, read_write> XS: array<f32>;
+var<workgroup> part: array<f32, ${numSgs}>;
+${sg16Helper(sgSize, 'max')}
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+  let m = wid.x;
+  let xb = m * p.xs + p.xo;
+  var ss = 0.0;
+  for (var i = li; i < p.N; i += 256u) { let v = X[xb + i]; ss = fma(v, v, ss); }
+  ss = subgroupAdd(ss);
+  let sg = li >> ${shift}u;
+  let lane = li & ${mask}u;
+  if (lane == 0u) { part[sg] = ss; }
+  workgroupBarrier();
+  var tot = select(0.0, part[lane], lane < ${numSgs}u);
+  tot = subgroupAdd(tot);
+  if (li == 0u) { part[0] = tot; }
+  workgroupBarrier();
+  let inv = inverseSqrt(part[0] / f32(p.N) + p.eps);
+
+  let kVec = p.N >> 2u;
+  let gLocal = li >> 4u;
+  let lane16 = li & 15u;
+  for (var gBase = 0u; gBase < p.nG; gBase += 16u) {
+    let g = gBase + gLocal;
+    let isActive = g < p.nG;
+    var yv = vec4<f32>(0.0);
+    if (isActive) {
+      let i0 = (g * 16u + lane16) * 4u;
+      let xv = vec4<f32>(X[xb + i0], X[xb + i0 + 1u], X[xb + i0 + 2u], X[xb + i0 + 3u]);
+      let wv = vec4<f32>(Wn[i0], Wn[i0 + 1u], Wn[i0 + 2u], Wn[i0 + 3u]);
+      yv = xv * inv * wv;
+    }
+    let amax = ${maxFn}(max(max(abs(yv.x), abs(yv.y)), max(abs(yv.z), abs(yv.w))));
+    let sc = amax / 127.0;
+    let invSc = select(0.0, 127.0 / amax, amax > 0.0);
+    if (isActive) {
+      if (lane16 == 0u) { XS[m * p.nG + g] = sc; }
+      let q = vec4<i32>(clamp(round(yv * invSc), vec4<f32>(-127.0), vec4<f32>(127.0)));
+      let packed = (u32(q.x) & 0xffu) | ((u32(q.y) & 0xffu) << 8u) | ((u32(q.z) & 0xffu) << 16u) | ((u32(q.w) & 0xffu) << 24u);
+      XQ[m * kVec + g * 16u + lane16] = packed;
+    }
+  }
+}`;
+}
+
+export function siluMulQuantX64WGSL(sgSize: number): string {
+	const maxFn = sgSize === 16 ? 'subgroupMax' : 'sg16_max';
+	return /* wgsl */ `
+enable subgroups;
+struct P { M: u32, I: u32, nG: u32, _a: u32 }
+@group(0) @binding(0) var<uniform> p: P;
+@group(0) @binding(1) var<storage, read> G: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> XQ: array<u32>;
+@group(0) @binding(3) var<storage, read_write> XS: array<f32>;
+${sg16Helper(sgSize, 'max')}
+
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+  let sg = li >> 4u;
+  let lane = li & 15u;
+  let m = wid.y;
+  let g = wid.x * 4u + sg;
+  let isActive = (m < p.M) && (g < p.nG);
+  let iVec = p.I >> 2u;
+  let gIdx = m * 2u * iVec + g * 16u + lane;
+  let uIdx = gIdx + iVec;
+  let qIdx = m * iVec + g * 16u + lane;
+  var yv = vec4<f32>(0.0);
+  if (isActive) {
+    let gv = G[gIdx];
+    let uv = G[uIdx];
+    let sgv = gv * (vec4<f32>(1.0) / (vec4<f32>(1.0) + exp(-gv)));
+    yv = sgv * uv;
+  }
+  let amax = ${maxFn}(max(max(abs(yv.x), abs(yv.y)), max(abs(yv.z), abs(yv.w))));
+  let sc = amax / 127.0;
+  let inv = select(0.0, 127.0 / amax, amax > 0.0);
+  if (isActive) {
+    if (lane == 0u) { XS[m * p.nG + g] = sc; }
+    let q = vec4<i32>(clamp(round(yv * inv), vec4<f32>(-127.0), vec4<f32>(127.0)));
+    let packed = (u32(q.x) & 0xffu) | ((u32(q.y) & 0xffu) << 8u) | ((u32(q.z) & 0xffu) << 16u) | ((u32(q.w) & 0xffu) << 24u);
+    XQ[qIdx] = packed;
+  }
+}`;
+}
+
 export function guidanceSgWGSL(sgSize: number): string {
 	const numSgs = 256 / sgSize;
 	const shift = sgSize === 16 ? 4 : 5;
@@ -877,188 +977,120 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
   let base = nv * st;
   let guided = base + p.w * (pv - base);
   X[b * 256u + i] = X[b * 256u + i] - p.dt * guided;
-}`;
+}
+`;
 }
 
 // ============================================================================
-// Valhall SDOT Q4 (G=32): quantizeX32, Q6_sdot_sg, requantQ8toQ4, quantizeF32toQ8
+// Single-Pass GQA FlashAttention for small non-causal self-attention (S <= 16)
 // ============================================================================
 
-export function quantizeX32WGSL(): string {
-	return /* wgsl */ `
-enable subgroups;
-struct P { M: u32, K: u32, nG: u32, xs: u32, xo: u32, _a: u32, _b: u32, _c: u32 }
-@group(0) @binding(0) var<uniform> p: P;
-@group(0) @binding(1) var<storage, read> X: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read_write> XQ: array<u32>;
-@group(0) @binding(3) var<storage, read_write> XS: array<f32>;
-
-@compute @workgroup_size(64)
-fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) li: u32) {
-  let sg4 = li >> 2u;
-  let lane4 = li & 3u;
-  let m = wid.y;
-  let g = wid.x * 16u + sg4;
-  let isActive = (m < p.M) && (g < p.nG);
-  let kVec = p.K >> 2u;
-  let idxX = m * (p.xs >> 2u) + (p.xo >> 2u) + g * 8u + lane4 * 2u;
-  let idxQ = m * kVec + g * 8u + lane4 * 2u;
-  var xv0 = vec4<f32>(0.0);
-  var xv1 = vec4<f32>(0.0);
-  if (isActive) {
-    xv0 = X[idxX];
-    xv1 = X[idxX + 1u];
-  }
-  let a0 = max(max(abs(xv0.x), abs(xv0.y)), max(abs(xv0.z), abs(xv0.w)));
-  let a1 = max(max(abs(xv1.x), abs(xv1.y)), max(abs(xv1.z), abs(xv1.w)));
-  var amax = max(a0, a1);
-  amax = max(amax, subgroupShuffleXor(amax, 2u));
-  amax = max(amax, subgroupShuffleXor(amax, 1u));
-  let sc = amax / 127.0;
-  let inv = select(0.0, 127.0 / amax, amax > 0.0);
-  if (isActive) {
-    if (lane4 == 0u) { XS[m * p.nG + g] = sc; }
-    let q0 = vec4<i32>(clamp(round(xv0 * inv), vec4<f32>(-127.0), vec4<f32>(127.0)));
-    let q1 = vec4<i32>(clamp(round(xv1 * inv), vec4<f32>(-127.0), vec4<f32>(127.0)));
-    let xqEven = (u32(q0.x) & 0xffu) | ((u32(q0.z) & 0xffu) << 8u) | ((u32(q1.x) & 0xffu) << 16u) | ((u32(q1.z) & 0xffu) << 24u);
-    let xqOdd  = (u32(q0.y) & 0xffu) | ((u32(q0.w) & 0xffu) << 8u) | ((u32(q1.y) & 0xffu) << 16u) | ((u32(q1.w) & 0xffu) << 24u);
-    XQ[idxQ] = xqEven;
-    XQ[idxQ + 1u] = xqOdd;
-  }
-}`;
-}
-
-export function q6SdotSgQ4WGSL(o: {
-	mt: number;
-	rpt: number;
-	sgsPerWg?: number;
-	sgSize: number;
-	bias: boolean;
-	act: Act;
-	acc: boolean;
-	fsqScale?: number;
-}): string {
-	const { mt, rpt, sgSize, bias, act, acc, fsqScale } = o;
-	const sgsPerWg = o.sgsPerWg ?? 4;
-	const wgSize = 16 * sgsPerWg;
-	const redFn = sgSize === 16 ? 'subgroupAdd' : 'sg16_add';
-	const accDecls: string[] = [];
-	for (let m = 0; m < mt; m++) for (let r = 0; r < rpt; r++) accDecls.push(`var a_${m}_${r} = 0.0;`);
-
-	const loadX = Array.from({ length: mt }, (_, m) => `
-    var xqa${m} = vec4<u32>(0u); var xqb${m} = vec4<u32>(0u); var xs${m} = 0.0;
-    if (m0 + ${m}u < p.M) {
-      let xb = (m0 + ${m}u) * k16 + k512 * 32u + lane * 2u;
-      xqa${m} = XQ[xb];
-      xqb${m} = XQ[xb + 1u];
-      xs${m} = XS[(m0 + ${m}u) * nG + g];
-    }`).join('');
-
-	const rLoop = Array.from({ length: rpt }, (_, r) => {
-		const mAdds = Array.from({ length: mt }, (_, m) =>
-			`{ let id = dot4I8Packed(qex, xqa${m}.x) + dot4I8Packed(qox, xqa${m}.y) + dot4I8Packed(qey, xqa${m}.z) + dot4I8Packed(qoy, xqa${m}.w) + dot4I8Packed(qez, xqb${m}.x) + dot4I8Packed(qoz, xqb${m}.y) + dot4I8Packed(qew, xqb${m}.z) + dot4I8Packed(qow, xqb${m}.w);
-      a_${m}_${r} = fma(f32(id), xs${m} * ws, a_${m}_${r}); }`
-		).join('\n      ');
-		return `if (n0 + ${r}u < p.N) {
-      let w = W[(n0 + ${r}u) * k32 + k512 * 16u + lane];
-      let ws = WS[(n0 + ${r}u) * nG + g];
-      let lox = w.x & 0x0f0f0f0fu; let hix = (w.x >> 4u) & 0x0f0f0f0fu;
-      let qex = lox | (((lox & 0x08080808u) >> 3u) * 0xf0u);
-      let qox = hix | (((hix & 0x08080808u) >> 3u) * 0xf0u);
-      let loy = w.y & 0x0f0f0f0fu; let hiy = (w.y >> 4u) & 0x0f0f0f0fu;
-      let qey = loy | (((loy & 0x08080808u) >> 3u) * 0xf0u);
-      let qoy = hiy | (((hiy & 0x08080808u) >> 3u) * 0xf0u);
-      let loz = w.z & 0x0f0f0f0fu; let hiz = (w.z >> 4u) & 0x0f0f0f0fu;
-      let qez = loz | (((loz & 0x08080808u) >> 3u) * 0xf0u);
-      let qoz = hiz | (((hiz & 0x08080808u) >> 3u) * 0xf0u);
-      let low = w.w & 0x0f0f0f0fu; let hiw = (w.w >> 4u) & 0x0f0f0f0fu;
-      let qew = low | (((low & 0x08080808u) >> 3u) * 0xf0u);
-      let qow = hiw | (((hiw & 0x08080808u) >> 3u) * 0xf0u);
-      ${mAdds}
+export function flashAttnSmallWGSL(o: { S: number; sgSize: number }): string {
+	const { S, sgSize } = o;
+	const numSgs = 128 / sgSize;
+	const shift = sgSize === 16 ? 4 : 5;
+	const mask = sgSize - 1;
+	const qCompute =
+		sgSize === 16
+			? /* wgsl */ `
+    var q0 = vec4<f32>(0.0);
+    var q1 = vec4<f32>(0.0);
+    if (isActive) {
+      q0 = QKV[qb + lane];
+      q1 = QKV[qb + 16u + lane];
+    }
+    var myScore = -3.4e38;
+    for (var s = 0u; s < p.S; s++) {
+      let sc = subgroupAdd(dot(q0, Ks[s * 32u + lane]) + dot(q1, Ks[s * 32u + 16u + lane])) * p.scale;
+      if (lane == s) { myScore = sc; }
+    }
+    let mx = subgroupMax(myScore);
+    let e = select(0.0, exp(myScore - mx), lane < p.S);
+    let inv = 1.0 / subgroupAdd(e);
+    let myW = e * inv;
+    var o0 = vec4<f32>(0.0);
+    var o1 = vec4<f32>(0.0);
+    for (var s = 0u; s < p.S; s++) {
+      let w = subgroupShuffle(myW, s);
+      o0 = fma(vec4<f32>(w), Vs[s * 32u + lane], o0);
+      o1 = fma(vec4<f32>(w), Vs[s * 32u + 16u + lane], o1);
+    }
+    if (isActive) {
+      let ob = ((b * p.L + l) * p.os + p.oo + h * 128u) >> 2u;
+      OUT[ob + lane] = o0;
+      OUT[ob + 16u + lane] = o1;
+    }`
+			: /* wgsl */ `
+    var q0 = vec4<f32>(0.0);
+    if (isActive) {
+      q0 = QKV[qb + lane];
+    }
+    var myScore = -3.4e38;
+    for (var s = 0u; s < p.S; s++) {
+      let sc = subgroupAdd(dot(q0, Ks[s * 32u + lane])) * p.scale;
+      if (lane == s) { myScore = sc; }
+    }
+    let mx = subgroupMax(myScore);
+    let e = select(0.0, exp(myScore - mx), lane < p.S);
+    let inv = 1.0 / subgroupAdd(e);
+    let myW = e * inv;
+    var o0 = vec4<f32>(0.0);
+    for (var s = 0u; s < p.S; s++) {
+      let w = subgroupShuffle(myW, s);
+      o0 = fma(vec4<f32>(w), Vs[s * 32u + lane], o0);
+    }
+    if (isActive) {
+      let ob = ((b * p.L + l) * p.os + p.oo + h * 128u) >> 2u;
+      OUT[ob + lane] = o0;
     }`;
-	}).join('\n    ');
-
-	const stores: string[] = [];
-	for (let m = 0; m < mt; m++) {
-		for (let r = 0; r < rpt; r++) {
-			stores.push(`{ let s = ${redFn}(a_${m}_${r}); if (lane == 0u && m0 + ${m}u < p.M && n0 + ${r}u < p.N) { let n = n0 + ${r}u; ${storeScalar(`(m0 + ${m}u) * p.ys + p.yo + n`, 's', bias, act, acc, fsqScale)} } }`);
-		}
-	}
 
 	return /* wgsl */ `
 enable subgroups;
-struct P { M: u32, N: u32, K: u32, xs: u32, xo: u32, ys: u32, yo: u32, _pad: u32 }
+struct P {
+  L: u32, S: u32, H: u32, group: u32, qs: u32, qo: u32, qb: u32, ks: u32,
+  ko: u32, kb: u32, kh: u32, vs: u32, vo: u32, vb: u32, vh: u32, os: u32,
+  oo: u32, scale: f32, _a: u32, _b: u32
+}
 @group(0) @binding(0) var<uniform> p: P;
-@group(0) @binding(1) var<storage, read> XQ: array<vec4<u32>>;
-@group(0) @binding(2) var<storage, read> W: array<vec4<u32>>;
-@group(0) @binding(3) var<storage, read_write> Y: array<f32>;
-@group(0) @binding(4) var<storage, read> WS: array<f32>;
-@group(0) @binding(5) var<storage, read> XS: array<f32>;
-${bias ? '@group(0) @binding(6) var<storage, read> B: array<f32>;' : ''}
-${TANH}
-${SILU}
-${sg16Helper(sgSize, 'add')}
+@group(0) @binding(1) var<storage, read> QKV: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> OUT: array<vec4<f32>>;
+var<workgroup> Ks: array<vec4<f32>, ${S * 32}>;
+var<workgroup> Vs: array<vec4<f32>, ${S * 32}>;
 
-@compute @workgroup_size(${wgSize})
+@compute @workgroup_size(128)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) li: u32) {
-  let sg = li >> 4u;
-  let lane = li & 15u;
-  let n0 = (wid.x * ${sgsPerWg}u + sg) * ${rpt}u;
-  let m0 = wid.y * ${mt}u;
-  let nG = p.K >> 5u;
-  let k32 = p.K >> 5u;
-  let k16 = p.K >> 4u;
-  let k512Total = p.K >> 9u;
-  ${accDecls.join('\n  ')}
-  for (var k512 = 0u; k512 < k512Total; k512++) {
-    let g = k512 * 16u + lane;
-    ${loadX}
-    ${rLoop}
+  let kh = wid.x;
+  let b = wid.y;
+  let kBase = (b * p.kb + kh * p.kh + p.ko) >> 2u;
+  let vBase = (b * p.vb + kh * p.vh + p.vo) >> 2u;
+  let ksVec = p.ks >> 2u;
+  let vsVec = p.vs >> 2u;
+  for (var idx = li; idx < p.S * 32u; idx += 128u) {
+    let s = idx >> 5u;
+    let d4 = idx & 31u;
+    Ks[idx] = QKV[kBase + s * ksVec + d4];
+    Vs[idx] = QKV[vBase + s * vsVec + d4];
   }
-  ${stores.join('\n  ')}
+  workgroupBarrier();
+
+  let sg = li >> ${shift}u;
+  let lane = li & ${mask}u;
+  let totalQ = p.group * p.L;
+  for (var qBase = 0u; qBase < totalQ; qBase += ${numSgs}u) {
+    let q = qBase + sg;
+    let isActive = q < totalQ;
+    let g = select(0u, q / p.L, isActive);
+    let l = select(0u, q % p.L, isActive);
+    let h = kh * p.group + g;
+    let qb = (b * p.qb + l * p.qs + p.qo + h * 128u) >> 2u;
+    ${qCompute}
+  }
 }`;
 }
 
-/** Requantise q8 (G=64) weights on GPU to q4 (G=32), 1 thread per G=32 group (K must be % 64 == 0). */
-export const requantQ8toQ4WGSL = /* wgsl */ `
-struct P { groups: u32, _a: u32, _b: u32, _c: u32 }
-@group(0) @binding(0) var<uniform> p: P;
-@group(0) @binding(1) var<storage, read> SRC_W: array<u32>;
-@group(0) @binding(2) var<storage, read> SRC_S: array<f32>;
-@group(0) @binding(3) var<storage, read_write> DST_W: array<u32>;
-@group(0) @binding(4) var<storage, read_write> DST_S: array<f32>;
-
-@compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-  let g = gid.x + gid.y * nwg.x * 64u;
-  if (g >= p.groups) { return; }
-  var qv: array<vec4<i32>, 8>;
-  var imax = 0;
-  let srcBase = g * 8u;
-  for (var k = 0u; k < 8u; k++) {
-    let v = unpack4xI8(SRC_W[srcBase + k]);
-    qv[k] = v;
-    let a = abs(v);
-    imax = max(imax, max(max(a.x, a.y), max(a.z, a.w)));
-  }
-  let s8 = SRC_S[g >> 1u];
-  DST_S[g] = s8 * (f32(imax) / 7.0);
-  let inv = select(0.0, 7.0 / f32(imax), imax > 0 && s8 > 0.0);
-  let dstBase = g * 4u;
-  for (var w = 0u; w < 4u; w++) {
-    let r0 = vec4<i32>(clamp(round(vec4<f32>(qv[w * 2u]) * inv), vec4<f32>(-7.0), vec4<f32>(7.0)));
-    let r1 = vec4<i32>(clamp(round(vec4<f32>(qv[w * 2u + 1u]) * inv), vec4<f32>(-7.0), vec4<f32>(7.0)));
-    DST_W[dstBase + w] =
-      (u32(r0.x) & 0xfu) |
-      ((u32(r0.y) & 0xfu) << 4u) |
-      ((u32(r0.z) & 0xfu) << 8u) |
-      ((u32(r0.w) & 0xfu) << 12u) |
-      ((u32(r1.x) & 0xfu) << 16u) |
-      ((u32(r1.y) & 0xfu) << 20u) |
-      ((u32(r1.z) & 0xfu) << 24u) |
-      ((u32(r1.w) & 0xfu) << 28u);
-  }
-}`;
+// ============================================================================
+// Vocoder Q8 (G=64) Load-Time Quantiser: quantizeF32toQ8WGSL
+// ============================================================================
 
 /** Symmetric group quantisation of f32 weights to q8 (G=64) on GPU. */
 export const quantizeF32toQ8WGSL = /* wgsl */ `

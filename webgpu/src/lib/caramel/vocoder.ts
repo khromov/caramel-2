@@ -264,7 +264,15 @@ export class VocoderStream {
 	}
 
 	destroy(): void {
+		const g = this.voc.gpu;
 		this.staging.destroy();
+		g.release(this.lat);
+		g.release(this.audio);
+		g.release(this.vpos);
+		for (const b of Object.values(this.bufs)) g.release(b);
+		for (const b of this.state) g.release(b);
+		this.state = [];
+		this.progs.clear();
 	}
 
 	/** Zero the convolution history (start of a new utterance). */
@@ -356,5 +364,47 @@ export class VocoderStream {
 			}
 		}
 		return out;
+	}
+
+	/**
+	 * Decode all `[frames, 64]` latents in one CommandEncoder using up to `maxFrames` chunks
+	 * and a single staging `mapAsync` readback.
+	 */
+	async decodeBatch(latents: Float32Array, signal?: AbortSignal): Promise<Float32Array> {
+		const g = this.voc.gpu;
+		const C = this.voc.latDim;
+		const frames = latents.length / C;
+		if (frames === 0 || signal?.aborted) return new Float32Array(0);
+		const totalBytes = frames * this.voc.hop * 4;
+		const latBuf = g.upload(latents, 'voc_batch_lat');
+		const staging = g.device.createBuffer({
+			size: Math.max(4, totalBytes),
+			usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+			label: 'voc_batch_staging'
+		});
+		let mapped = false;
+		let submitted = false;
+		try {
+			const enc = g.device.createCommandEncoder();
+			for (let f0 = 0; f0 < frames; f0 += this.maxFrames) {
+				const n = Math.min(this.maxFrames, frames - f0);
+				enc.copyBufferToBuffer(latBuf, f0 * C * 4, this.lat, 0, n * C * 4);
+				const pass = enc.beginComputePass();
+				this.program(n).encode(pass);
+				pass.end();
+				enc.copyBufferToBuffer(this.audio, 0, staging, f0 * this.voc.hop * 4, n * this.voc.hop * 4);
+			}
+			g.device.queue.submit([enc.finish()]);
+			submitted = true;
+			await staging.mapAsync(GPUMapMode.READ, 0, totalBytes);
+			mapped = true;
+			if (signal?.aborted) return new Float32Array(0);
+			return new Float32Array(staging.getMappedRange(0, totalBytes).slice(0));
+		} finally {
+			if (mapped) staging.unmap();
+			if (submitted && !mapped) await g.device.queue.onSubmittedWorkDone().catch(() => {});
+			staging.destroy();
+			g.release(latBuf);
+		}
 	}
 }
