@@ -248,8 +248,9 @@ describe('fast safe Z2/Z3 kernels', () => {
 		}
 	});
 
-	it('q8 sdot (subgroup & repacked direct) matches CPU reference when supported', async () => {
-		if (!gpu.sdot || !gpu.subgroups) return;
+	it('q8 sdot (subgroup & repacked direct) matches CPU reference when supported', async (ctx) => {
+		// skip(), not return: requireAssertions fails a test that asserts nothing.
+		if (!gpu.sdot || !gpu.subgroups) ctx.skip();
 		const sdotOps = new Ops(gpu, { q8Mode: 'sdot' });
 		try {
 			// Subgroup path (M <= 4)
@@ -333,8 +334,8 @@ describe('fast safe Z2/Z3 kernels', () => {
 		}
 	});
 
-	it('vocoder f16_repack (subgroup, direct f16, repacked f16) matches CPU reference', async () => {
-		if (!gpu.f16) return;
+	it('vocoder f16_repack (subgroup, direct f16, repacked f16) matches CPU reference', async (ctx) => {
+		if (!gpu.f16) ctx.skip();
 		const vocOps = new Ops(gpu, { vocMode: 'f16_repack' });
 		try {
 			for (const [M, N, K, kind] of [
@@ -373,8 +374,8 @@ describe('fast safe Z2/Z3 kernels', () => {
 		}
 	});
 
-	it('subgroup rmsnorm and guidance match baseline', async () => {
-		if (!gpu.subgroups) return;
+	it('subgroup rmsnorm and guidance match baseline', async (ctx) => {
+		if (!gpu.subgroups) ctx.skip();
 		const sgOps = new Ops(gpu, { q8Mode: 'f16_sg' });
 		try {
 			// RMSNorm
