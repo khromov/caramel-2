@@ -128,15 +128,25 @@ describe.skipIf(!haveWeights)(`WebGPU runtime (${FORMAT}) vs MLX`, () => {
 	});
 
 	it('batched bestOf=4 matches single-take generation for its winning seed', async () => {
-		const req = { text: 'That was a really good day. Tired, but really good.', voice: 'caramel-2-female', style: 'happy' as const, seed: 81481, steps: 7 };
-		const batch = await engine.speak({ ...req, bestOf: 4 });
-		expect(batch.stats.bestOf).toBe(4);
-		expect(batch.stats.seed).toBeDefined();
-		expect(batch.stats.seed).not.toBe(81481); // rejects the broken 81481 seed
-		const single = await engine.speak({ ...req, seed: batch.stats.seed!, bestOf: 1 });
-		const c = compare(batch.audio, single.audio);
-		console.log(`[bestOf=4] winner=${batch.stats.seed} (idx ${batch.stats.bestIndex}) vs single ${fmt(c)}`);
-		expect(batch.audio.length).toBe(single.audio.length);
-		expect(c.relL2).toBeLessThan(FORMAT === 'bf16' ? 1e-3 : 5e-2);
-	}, 600_000);
+		// The fast q8 kernels (f16_sg, sdot) round activations to f16/int8, so the M-dependent kernel
+		// choices of a 4-row batch vs 1 row grow into a different take (relL2 0.09-0.7): Recreate of a
+		// best-of-4 winner is close, not verbatim. Only the baseline kernels keep batch == single, so
+		// check batching itself there (prune and pipelined sync stay on).
+		const fast = FORMAT === 'q8' && engine.perf.q8Mode !== 'baseline';
+		const e = fast ? await CaramelEngine.load(await webgpu(), await engineSources(), { format: FORMAT, q8Mode: 'baseline' }) : engine;
+		try {
+			const req = { text: 'That was a really good day. Tired, but really good.', voice: 'caramel-2-female', style: 'happy' as const, seed: 81481, steps: 7 };
+			const batch = await e.speak({ ...req, bestOf: 4 });
+			expect(batch.stats.bestOf).toBe(4);
+			expect(batch.stats.seed).toBeDefined();
+			expect(batch.stats.seed).not.toBe(81481); // rejects the broken 81481 seed
+			const single = await e.speak({ ...req, seed: batch.stats.seed!, bestOf: 1 });
+			const c = compare(batch.audio, single.audio);
+			console.log(`[bestOf=4 ${e.perf.q8Mode}] winner=${batch.stats.seed} (idx ${batch.stats.bestIndex}) vs single ${fmt(c)}`);
+			expect(batch.audio.length).toBe(single.audio.length);
+			expect(c.relL2).toBeLessThan(FORMAT === 'bf16' ? 1e-3 : 5e-2);
+		} finally {
+			if (fast) e.destroy();
+		}
+	}, 900_000);
 });
