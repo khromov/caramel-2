@@ -1,0 +1,79 @@
+name: CI
+
+# Correctness checks that need no model weights (they are 2.2 GB and not in git): type check,
+# build, the CPU/unit Vitest suites, and the WebGPU kernel tests on a software Vulkan adapter.
+# Tests that need weights skip themselves (describe.skipIf(!haveWeights) in tests/harness.ts).
+
+on:
+  pull_request:
+  push:
+    branches: [webgpu-runtime]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Type check, build, unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: webgpu
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: webgpu/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Type check
+        run: npm run check
+      - name: Build static site
+        run: npm run build
+      - name: Unit tests (all specs except the WebGPU kernel suite)
+        run: npx vitest run --reporter=verbose $(git ls-files 'src/*.spec.ts' 'src/*.test.ts' | grep -v 'linear\.spec\.ts$')
+
+  webgpu-kernels:
+    name: WebGPU kernels (Dawn on lavapipe)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: webgpu
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: webgpu/package-lock.json
+      - name: Install Mesa lavapipe (software Vulkan)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends mesa-vulkan-drivers libvulkan1
+      - name: Install dependencies
+        run: npm ci
+      - name: Show the WebGPU adapter
+        run: |
+          node --input-type=module -e "
+          import { create, globals } from 'webgpu';
+          Object.assign(globalThis, globals);
+          const gpu = create([]);
+          const a = await gpu.requestAdapter({ powerPreference: 'high-performance' });
+          if (!a) { console.error('no WebGPU adapter'); process.exit(1); }
+          const i = a.info;
+          console.log({ vendor: i.vendor, architecture: i.architecture, device: i.device, description: i.description,
+            subgroupMinSize: i.subgroupMinSize, subgroupMaxSize: i.subgroupMaxSize, isFallbackAdapter: i.isFallbackAdapter });
+          console.log('features:', [...a.features].sort().join(' '));
+          console.log('wgsl:', [...gpu.wgslLanguageFeatures].sort().join(' '));
+          process.exit(0);
+          "
+      - name: Kernel tests vs CPU reference
+        run: npx vitest run --reporter=verbose src/lib/caramel/tests/linear.spec.ts
