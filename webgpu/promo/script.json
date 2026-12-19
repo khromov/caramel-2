@@ -1,0 +1,45 @@
+[
+ {
+  "speaker": "female",
+  "tone": "happy",
+  "text": "Hi there! Did you hear? Caramel two, the natural-sounding voice model, runs right in your browser now.",
+  "display": "Hi there! Did you hear? Caramel-2, the natural-sounding voice model, runs right in your browser now.",
+  "seed": 838557
+ },
+ {
+  "speaker": "male",
+  "tone": "excited",
+  "text": "Wait, really? No, I didn't! Tell me about it.",
+  "seed": 284300
+ },
+ {
+  "speaker": "female",
+  "tone": "normal",
+  "text": "It runs on your own GPU, through WebGPU.",
+  "seed": 982635
+ },
+ {
+  "speaker": "female",
+  "tone": "excited",
+  "text": "Nothing leaves your device.",
+  "seed": 428175
+ },
+ {
+  "speaker": "male",
+  "tone": "thinking",
+  "text": "So, no server at all?",
+  "seed": 157652
+ },
+ {
+  "speaker": "female",
+  "tone": "happy",
+  "text": "Nope. Download it once, and it just... talks.",
+  "seed": 436508
+ },
+ {
+  "speaker": "male",
+  "tone": "excited",
+  "text": "Okay, that's actually amazing.",
+  "seed": 186816
+ }
+]
