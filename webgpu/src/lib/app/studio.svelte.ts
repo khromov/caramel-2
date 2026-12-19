@@ -44,13 +44,36 @@ export const FORMATS: Record<Format, FormatInfo> = {
 };
 
 /**
+ * Devices that report this little RAM (`navigator.deviceMemory` ≤ 2 GiB, e.g. 2 GB phones) make one
+ * take per line by default: best of 4 is several times slower there and close to the memory limit.
+ */
+export function isLowMemory(deviceMemoryGB?: number): boolean {
+	return typeof deviceMemoryGB === 'number' && deviceMemoryGB > 0 && deviceMemoryGB <= 2;
+}
+
+/** Shown wherever the low-memory single-take default applies. */
+export const LOW_MEMORY_NOTE = 'Low memory on this device, so I make one take per line instead of the best of 4. Takes can be slightly worse.';
+
+/**
+ * iPhone and iPad browsers (all WebKit). They report no `deviceMemory`, and Safari caps a tab at
+ * about 1.5 GiB including GPU memory: on an iPhone SE int8 leaves almost no headroom, while
+ * Balanced fits comfortably and is faster there. iPadOS sends a Mac user agent, so a "Mac" with
+ * touch points counts too; real Macs report none and keep the normal default.
+ */
+export function isAppleMobile(userAgent: string, platform: string, maxTouchPoints: number): boolean {
+	return /iPhone|iPad|iPod/.test(userAgent) || (/Mac/.test(platform) && maxTouchPoints > 1);
+}
+
+/**
  * The format to offer first on this device. `navigator.deviceMemory` (Chromium only) reports RAM
  * as the nearest power of two in GiB, capped at 8: a 6 GB phone (≈5.5 GiB usable) reports 4.
  * 4 or more, or a browser that doesn't report it, gets int8; 2 → Q4_K_M; 1 or less → Q4_K_S.
- * The 4-bit/3-bit layers have no mobile fast path yet (a Pixel 6a runs Q4_K_M ~1.5× and Q4_K_S
- * ~4.5× slower than int8), so the smaller formats are only the default where int8 may not fit.
+ * iPhones and iPads get Q4_K_M (see isAppleMobile). The 4-bit/3-bit layers are slower than int8 on
+ * some phones (a Pixel 6a), so elsewhere the smaller formats are only the default where int8 may
+ * not fit.
  */
-export function recommendedFormat(deviceMemoryGB?: number): Format {
+export function recommendedFormat(deviceMemoryGB?: number, appleMobile = false): Format {
+	if (appleMobile) return 'q4_k_m';
 	if (typeof deviceMemoryGB !== 'number' || !(deviceMemoryGB > 0)) return 'q8';
 	if (deviceMemoryGB <= 1) return 'q4_k_s';
 	if (deviceMemoryGB <= 2) return 'q4_k_m';
@@ -228,6 +251,8 @@ export class Studio {
 	format = $state<Format>('q8');
 	/** Default for this device (see recommendedFormat); set by init(). */
 	recommended = $state<Format>('q8');
+	/** Little RAM on this device (see isLowMemory): one take per line by default. Set by init(). */
+	lowMemory = $state(false);
 	loadedFormat = $state<Format | null>(null);
 	progress = $state<HubProgress | null>(null);
 	gpuName = $state('');
@@ -286,8 +311,12 @@ export class Studio {
 	async init(): Promise<void> {
 		this.hasWebGPU = this.mock || (typeof navigator !== 'undefined' && 'gpu' in navigator);
 		const mem = typeof navigator !== 'undefined' ? (navigator as Navigator & { deviceMemory?: number }).deviceMemory : undefined;
-		this.recommended = recommendedFormat(mem);
+		const appleMobile =
+			typeof navigator !== 'undefined' && isAppleMobile(navigator.userAgent ?? '', navigator.platform ?? '', navigator.maxTouchPoints ?? 0);
+		this.recommended = recommendedFormat(mem, appleMobile);
 		this.format = this.recommended;
+		this.lowMemory = isLowMemory(mem);
+		if (this.lowMemory) this.bestOf = 1;
 		if (this.mock) return;
 		await this.refreshCached();
 	}
