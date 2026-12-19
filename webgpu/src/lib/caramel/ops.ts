@@ -17,11 +17,8 @@ export interface Linear {
 	G?: number;
 	/** f32 bias [N]. */
 	bias?: BufRef;
-	/**
-	 * Set when W (and scales) were repacked into coalesced [ceil(N, tn*wgX), ..., tn, wgX] layout.
-	 * `emu` marks q8 weights in that layout for q8F16EmuWGSL (PowerVR) instead of the SDOT kernels.
-	 */
-	repack?: { tn: number; wgX: number; emu?: boolean };
+	/** Set when W (and scales) were repacked into coalesced [ceil(N, tn*wgX), ..., tn, wgX] layout. */
+	repack?: { tn: number; wgX: number };
 }
 
 export interface Rope {
@@ -50,8 +47,6 @@ export class Ops {
 	readonly vocMode: VocMode;
 	readonly q8Mode: Q8Mode;
 	readonly lowBit: LowBitMode;
-	/** q8 linears that would run q1TiledF16WGSL run q8F16EmuWGSL instead (PowerVR; see PerfOpts.q8F16Emu). */
-	readonly q8F16Emu: boolean;
 	/** bf16 linears that would run tiledWGSL run directF32WGSL instead (bit-identical; see PerfOpts.bf16Direct). */
 	readonly bf16Direct: boolean;
 	/** q8 linears that would run tiledWGSL (M <= 32) run directF32WGSL instead (bit-identical; see PerfOpts.q8Direct). */
@@ -84,7 +79,6 @@ export class Ops {
 		this.vocMode = perf.vocMode ?? 'baseline';
 		this.q8Mode = perf.q8Mode ?? 'baseline';
 		this.lowBit = perf.lowBit ?? 'tiled';
-		this.q8F16Emu = perf.q8F16Emu ?? false;
 		this.bf16Direct = perf.bf16Direct ?? false;
 		this.q8Direct = perf.q8Direct ?? false;
 		this.attnSmall = perf.attnSmall ?? false;
@@ -247,14 +241,6 @@ export class Ops {
 		// (every shipped format); other group sizes (eval-only specs) use the baseline kernels.
 		if (lin.fmt === 'q8' && (lin.G ?? 64) === 64) {
 			const aligned4 = x.stride % 4 === 0 && x.off % 4 === 0;
-			if (lin.repack?.emu) {
-				// The flow decoder's q8 weights in q8F16EmuWGSL's tile layout (it never runs at M <= 4).
-				if (!this.q8F16Emu || M <= 4 || lin.K % 64 !== 0 || !aligned4 || o.preQuantized) {
-					throw new Error(`${label}: q8 weights in the q8F16Emu layout need q8F16Emu, M > 4, K%64 and 4-aligned x`);
-				}
-				this.q8Emu(prog, x, lin, y, M, act, acc, label, o.fsqScale);
-				return;
-			}
 			if (lin.repack) {
 				if (!this.gpu.sdot || !this.gpu.subgroups || lin.K % 64 !== 0 || !aligned4) {
 					throw new Error(`${label}: repacked q8 requires sdot, subgroups, K%64, 4-aligned x`);
@@ -347,12 +333,13 @@ export class Ops {
 					return;
 				}
 				if (M > 4 && lin.K % 32 === 0) {
-					if (this.q8F16Emu && this.gpu.f16 && aligned4 && !o.preQuantized) {
-						// Same bits as the q1TiledF16WGSL dispatch below on PowerVR (self-tested at load).
-						this.q8Emu(prog, x, lin, y, M, act, acc, label, o.fsqScale);
-						return;
-					}
-					const { MQ, nT, mT, splits, kPer } = Ops.q1Shape(M, lin.N, lin.K);
+					const MQ = M % 44 === 0 ? 11 : M <= 20 ? Math.ceil(M / 4) : M <= 24 ? 6 : 8;
+					const nT = ceil(lin.N, 64);
+					const mT = ceil(M, 4 * MQ);
+					const kTiles = lin.K / 32;
+					let splits = nT * mT >= 24 ? 1 : Math.max(1, Math.min(2, Math.floor(kTiles / 4)));
+					const kPer = Math.ceil(kTiles / splits) * 32;
+					splits = Math.ceil(lin.K / kPer);
 					const split = splits > 1;
 					const part = split ? this.ensurePart(splits * M * lin.N, label) : null;
 					const code = KF.q1TiledF16WGSL({
@@ -490,51 +477,6 @@ export class Ops {
 			this.d(prog, K.splitReduceWGSL({ bias: !!lin.bias, act, acc, fsqScale }), `${label} reduce`, rb, [ceil(lin.N, 256), M, 1]);
 		}
 		return true;
-	}
-
-	/** Tile shape and split-K of q1TiledF16WGSL for an M x N x K q8 product (M > 4). */
-	static q1Shape(M: number, N: number, K: number) {
-		const MQ = M % 44 === 0 ? 11 : M <= 20 ? Math.ceil(M / 4) : M <= 24 ? 6 : 8;
-		const nT = ceil(N, 64);
-		const mT = ceil(M, 4 * MQ);
-		const kTiles = K / 32;
-		let splits = nT * mT >= 24 ? 1 : Math.max(1, Math.min(2, Math.floor(kTiles / 4)));
-		const kPer = Math.ceil(kTiles / splits) * 32;
-		splits = Math.ceil(K / kPer);
-		return { MQ, nT, mT, splits, kPer };
-	}
-
-	/**
-	 * q8 (G = 64) at M > 4 with q8F16EmuWGSL: the split-K ranges, partial sums, reduce and epilogue
-	 * of q1TiledF16WGSL (Ops.q1Shape), so the bits match it on the GPUs it was made for (PowerVR).
-	 * Tile shapes measured on the Pixel 10 Pro; the repacked layout fixes wgX.
-	 */
-	private q8Emu(prog: Program, x: View, lin: Linear, y: View, M: number, act: K.Act, acc: boolean, label: string, fsqScale?: number): void {
-		const { splits, kPer } = Ops.q1Shape(M, lin.N, lin.K);
-		const split = splits > 1;
-		const part = split ? this.ensurePart(splits * M * lin.N, label) : null;
-		const repack = !!lin.repack?.emu;
-		let tm: number, wgX: number, wgY: number;
-		if (repack) {
-			wgX = lin.repack!.wgX;
-			tm = M > 8 && lin.N >= 2048 ? 4 : 2;
-			wgY = 4;
-		} else {
-			wgX = 32;
-			tm = M <= 8 || M > 24 ? 4 : 2;
-			wgY = 8 / tm;
-		}
-		const code = KF.q8F16EmuWGSL({ tm, wgX, wgY, repack, split, bias: !!lin.bias, act, acc, fsqScale });
-		const u = this.arena.alloc([M, lin.N, lin.K, x.stride, x.off, y.stride, y.off, kPer]);
-		const b: (GPUBuffer | GPUBufferBinding)[] = [u, x.buf, lin.w, part ?? y.buf, lin.scales!];
-		if (lin.bias && !split) b.push(lin.bias);
-		this.d(prog, code, label, b, [ceil(lin.N, 4 * wgX), ceil(M, tm * wgY), splits]);
-		if (part) {
-			const ur = this.arena.alloc([M, lin.N, splits, y.stride, y.off, 0, 0, 0]);
-			const rb: (GPUBuffer | GPUBufferBinding)[] = [ur, part, y.buf];
-			if (lin.bias) rb.push(lin.bias);
-			this.d(prog, K.splitReduceWGSL({ bias: !!lin.bias, act, acc, fsqScale }), `${label} reduce`, rb, [ceil(lin.N, 256), M, 1]);
-		}
 	}
 
 	/** Tile-interleave row-major q4a words + scales for the repacked direct kernel (see repackLowBitWGSL). */
@@ -720,7 +662,7 @@ export class Ops {
 	private sdotQuantizesX(lin: Linear, M: number, x: View): boolean {
 		if (lin.fmt !== 'q8' || (lin.G ?? 64) !== 64 || !this.gpu.sdot || !this.gpu.subgroups) return false;
 		if (x.stride % 4 !== 0 || x.off % 4 !== 0 || lin.K % 64 !== 0) return false;
-		if (lin.repack) return !lin.repack.emu;
+		if (lin.repack) return true;
 		return this.q8Mode === 'sdot' && M <= 4 && lin.K % 256 === 0;
 	}
 
@@ -822,123 +764,15 @@ export class Ops {
 	}
 }
 
-/** Outcome of a load-time bitwise self-test (`q8F16EmuSelfTest`, `attnSmallSelfTest`). */
-export interface Q8F16EmuCheck {
+/** Outcome of `attnSmallSelfTest`. */
+export interface SelfTestResult {
 	/** Every case gave the same bits with the new kernel as with the one it replaces. */
 	ok: boolean;
-	/** Wall time of the check (pipelines compiled here are reused by the model). */
+	/** Wall time of the check. */
 	ms: number;
 	cases: number;
 	/** Cases with at least one differing output bit. */
 	failed: string[];
-}
-
-/**
- * Bitwise self-test of q8F16EmuWGSL against q1TiledF16WGSL on this device, run once at engine load
- * when `q8F16Emu` is on. q8F16EmuWGSL reproduces how PowerVR's compiler executes the f16 arithmetic
- * of q1TiledF16WGSL (see its comment), which the WGSL specification does not pin down, so the engine
- * uses it only when this check finds the two identical. The cases cover every q1TiledF16WGSL tile
- * height the model uses (MQ 2, 5, 6, 8, 11), both weight layouts and both emu tile heights, split-K,
- * the epilogues (bias, silu, fsq, acc), a strided x view, and values whose f16 forms are subnormal or
- * overflow. Weights and activations are synthetic; buffers are freed before it returns.
- */
-export async function q8F16EmuSelfTest(gpu: Gpu, perf: PerfOpts): Promise<Q8F16EmuCheck> {
-	const t0 = performance.now();
-	const ref = new Ops(gpu, { ...perf, q8F16Emu: false });
-	const emu = new Ops(gpu, { ...perf, q8F16Emu: true });
-	const bufs: GPUBuffer[] = [];
-	const upload = (d: ArrayBufferView) => {
-		const b = gpu.upload(d, 'q8emu_check');
-		bufs.push(b);
-		return b;
-	};
-	let seed = 0x2545f491;
-	const rnd = () => {
-		seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
-		return (seed + 0.5) / 4294967296;
-	};
-	const randn = () => Math.sqrt(-2 * Math.log(rnd())) * Math.cos(2 * Math.PI * rnd());
-	// label, M, N, K, layout, bias, act, acc, x stride pad
-	const cases: [string, number, number, number, 'row' | 'tile', boolean, K.Act, boolean, number][] = [
-		['flow M=88 wide', 88, 2048, 256, 'tile', false, 'none', false, 0],
-		['flow M=88 split-K acc', 88, 256, 1024, 'tile', false, 'none', true, 0],
-		['flow M=22 wide', 22, 2048, 512, 'tile', false, 'none', false, 0],
-		['flow M=22 split-K acc', 22, 128, 1024, 'tile', false, 'none', true, 0],
-		['flow M=8', 8, 2048, 256, 'tile', false, 'none', false, 0],
-		['flow M=32 silu split-K', 32, 256, 512, 'tile', true, 'silu', false, 0],
-		['encoder M=20 bias split-K', 20, 256, 512, 'row', true, 'none', false, 0],
-		['encoder M=5 bias acc, strided x', 5, 2048, 256, 'row', true, 'none', true, 64],
-		['vocoder M=64 bias acc split-K', 64, 512, 256, 'row', true, 'none', true, 0],
-		['M=8 fsq split-K', 8, 128, 1024, 'row', true, 'fsq', false, 0],
-		['M=22 wide', 22, 2048, 256, 'row', false, 'none', false, 0],
-		['vocoder M=384 bias acc', 384, 256, 256, 'row', true, 'none', true, 0]
-	];
-	const failed: string[] = [];
-	// Every case's two linears are recorded into one program, run with one submit, then read back.
-	const prog = new Program();
-	const outs: { label: string; n: number; ref: GPUBuffer; emu: GPUBuffer }[] = [];
-	try {
-		for (const [label, M, N, K, layout, bias, act, acc, pad] of cases) {
-			// Any int8 bytes (q8 weights): one random word each.
-			const words = new Uint32Array((N * K) / 4);
-			for (let i = 0; i < words.length; i++) words[i] = Math.floor(rnd() * 4294967296) >>> 0;
-			// Group scales spanning ~e^±8 around a typical 2e-4: some weights land in f16's subnormal range.
-			const scales = new Float32Array((N * K) / 64).map(() => 2e-4 * Math.exp(2.5 * randn()));
-			const rowLin: Linear = { fmt: 'q8', N, K, G: 64, w: upload(words), scales: upload(scales) };
-			if (bias) rowLin.bias = upload(new Float32Array(N).map(() => randn()));
-			let emuLin = rowLin;
-			if (layout === 'tile') {
-				const rp = KF.repackQ8Cpu(words, scales, N, K, 4, 16);
-				emuLin = { ...rowLin, w: upload(rp.w), scales: upload(rp.s), repack: { tn: 4, wgX: 16, emu: true } };
-			}
-			// Activations from ~1e-6 (f16 subnormal) to ~1e5 (f16 overflow).
-			const xs = K + pad;
-			const xo = pad ? 32 : 0;
-			const x = upload(new Float32Array(M * xs + xo).map(() => randn() * Math.exp(3 * randn())));
-			const y0 = new Float32Array(M * N).map(() => randn());
-			const yRef = upload(y0);
-			const yEmu = upload(y0);
-			ref.linear(prog, { buf: x, stride: xs, off: xo }, rowLin, view(yRef, N), M, { act, acc, fsqScale: 9 });
-			emu.linear(prog, { buf: x, stride: xs, off: xo }, emuLin, view(yEmu, N), M, { act, acc, fsqScale: 9 });
-			outs.push({ label, n: M * N, ref: yRef, emu: yEmu });
-		}
-		// One submit for every case, and one copy into a single readback buffer.
-		const total = outs.reduce((a, o) => a + 2 * o.n, 0);
-		const rb = gpu.device.createBuffer({ size: total * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST, label: 'q8emu_check_read' });
-		try {
-			const enc = gpu.device.createCommandEncoder();
-			const pass = enc.beginComputePass();
-			prog.encode(pass);
-			pass.end();
-			let off = 0;
-			for (const o of outs) {
-				enc.copyBufferToBuffer(o.ref, 0, rb, off * 4, o.n * 4);
-				enc.copyBufferToBuffer(o.emu, 0, rb, (off + o.n) * 4, o.n * 4);
-				off += 2 * o.n;
-			}
-			gpu.device.queue.submit([enc.finish()]);
-			await rb.mapAsync(GPUMapMode.READ);
-			const all = new Uint32Array(rb.getMappedRange());
-			off = 0;
-			for (const o of outs) {
-				for (let i = 0; i < o.n; i++) {
-					if (all[off + i] !== all[off + o.n + i]) {
-						failed.push(o.label);
-						break;
-					}
-				}
-				off += 2 * o.n;
-			}
-			rb.unmap();
-		} finally {
-			rb.destroy();
-		}
-	} finally {
-		ref.destroy();
-		emu.destroy();
-		for (const b of bufs) gpu.release(b);
-	}
-	return { ok: failed.length === 0, ms: performance.now() - t0, cases: cases.length, failed };
 }
 
 /**
@@ -949,7 +783,7 @@ export async function q8F16EmuSelfTest(gpu: Gpu, perf: PerfOpts): Promise<Q8F16E
  * decoder's and the feature encoder's shapes, the pruned last flow layer, causal masking, 1 and 32
  * keys, with scores wide enough that exp terms underflow.
  */
-export async function attnSmallSelfTest(gpu: Gpu, perf: PerfOpts): Promise<Q8F16EmuCheck> {
+export async function attnSmallSelfTest(gpu: Gpu, perf: PerfOpts): Promise<SelfTestResult> {
 	const t0 = performance.now();
 	const ref = new Ops(gpu, { ...perf, attnSmall: false });
 	const small = new Ops(gpu, { ...perf, attnSmall: true });

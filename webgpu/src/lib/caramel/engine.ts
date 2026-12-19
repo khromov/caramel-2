@@ -2,7 +2,7 @@ import { Gpu, resolvePerfOpts, type GpuOptions, type PerfOpts, type Q8Mode, type
 import { Helpers } from './helpers';
 import { bf16ToF32, type ScheduleName } from './math';
 import { AcousticModel, Generator, type CaramelConfig, type LoadProgress, type WeightFormat } from './model';
-import { Ops, attnSmallSelfTest, q8F16EmuSelfTest, type Q8F16EmuCheck } from './ops';
+import { Ops, attnSmallSelfTest, type SelfTestResult } from './ops';
 import { policyForFormat, type QuantPolicy } from './quant';
 import { openSafetensors, type ByteSource } from './safetensors';
 import { medianDuration, normalizeRefVec, scoreCandidate } from './score';
@@ -87,13 +87,8 @@ export class CaramelEngine {
 	readonly model: AcousticModel;
 	readonly vocoder: Vocoder;
 	readonly perf: Required<PerfOpts>;
-	/**
-	 * The load-time check that turned PerfOpts.q8F16Emu on (or off, when the device's output differed
-	 * from q1TiledF16WGSL); null when q8F16Emu was not requested for this device.
-	 */
-	q8F16EmuCheck: Q8F16EmuCheck | null = null;
-	/** The same for PerfOpts.attnSmall (attnPvSmallWGSL vs attnPvWGSL); null when not requested. */
-	attnSmallCheck: Q8F16EmuCheck | null = null;
+	/** The load-time check of PerfOpts.attnSmall (attnPvSmallWGSL vs attnPvWGSL); null when not requested. */
+	attnSmallCheck: SelfTestResult | null = null;
 	private vstream: VocoderStream;
 	private gens = new Map<string, Generator>();
 	private busy = false;
@@ -123,19 +118,9 @@ export class CaramelEngine {
 		const gpu = await Gpu.create(gpuApi, opts);
 		let perf = resolvePerfOpts(gpu, opts);
 		try {
-			// q8F16EmuWGSL reproduces one compiler's f16 behaviour (PowerVR): use it only where it gives
-			// q1TiledF16WGSL's bits, which this check measures before any weight is laid out for it.
-			let emuCheck: Q8F16EmuCheck | null = null;
-			if (perf.q8F16Emu) {
-				emuCheck = await q8F16EmuSelfTest(gpu, perf);
-				if (!emuCheck.ok) {
-					console.warn(`q8F16Emu off: differs from q1TiledF16WGSL on this GPU (${emuCheck.failed.join('; ')})`);
-					perf = { ...perf, q8F16Emu: false };
-				}
-			}
 			// attnPvSmallWGSL adds the same terms in the same tree as attnPvWGSL, which a compiler may
 			// still reassociate (Metal does): use it only where the bits match.
-			let attnCheck: Q8F16EmuCheck | null = null;
+			let attnCheck: SelfTestResult | null = null;
 			if (perf.attnSmall) {
 				attnCheck = await attnSmallSelfTest(gpu, perf);
 				if (!attnCheck.ok) {
@@ -183,7 +168,6 @@ export class CaramelEngine {
 			);
 			await gpu.device.queue.onSubmittedWorkDone();
 			const engine = new CaramelEngine(gpu, ops, helpers, am, voc, perf, !!opts.lowMemory);
-			engine.q8F16EmuCheck = emuCheck;
 			engine.attnSmallCheck = attnCheck;
 			return engine;
 		} catch (e) {

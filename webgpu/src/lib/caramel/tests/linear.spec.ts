@@ -3,9 +3,9 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { defaultPerfOpts, Gpu, Program, refBuffer, refOffset, resolvePerfOpts, SlabPool, view, type BufRef } from '../gpu';
 import { Loader } from '../model';
 import { memorySource, openSafetensors } from '../safetensors';
-import { Ops, attnSmallSelfTest, q8F16EmuSelfTest, type Linear } from '../ops';
+import { Ops, attnSmallSelfTest, type Linear } from '../ops';
 import { dequantize, quantize, unpack2x16float, weightBytesFor, type QuantFmt } from '../quant';
-import { lowBitGemvWGSL, lowBitRepackBytes, repackLowBitCpu, repackQ8Cpu } from '../kernels_fast';
+import { lowBitGemvWGSL, lowBitRepackBytes, repackLowBitCpu } from '../kernels_fast';
 import { GROUPS, linearWGSL } from '../kernels';
 import { webgpu } from './harness';
 
@@ -172,7 +172,6 @@ describe('fast safe Z2/Z3 kernels', () => {
 			vocMode: 'f16_repack',
 			q8Mode: 'f16_sg',
 			lowBit: 'direct',
-			q8F16Emu: false,
 			bf16Direct: false,
 			q8Direct: false,
 			attnSmall: false,
@@ -183,7 +182,6 @@ describe('fast safe Z2/Z3 kernels', () => {
 			vocMode: 'f16_repack',
 			q8Mode: 'sdot',
 			lowBit: 'direct',
-			q8F16Emu: false,
 			bf16Direct: false,
 			q8Direct: false,
 			attnSmall: false,
@@ -197,31 +195,20 @@ describe('fast safe Z2/Z3 kernels', () => {
 			vocMode: 'f32_repack',
 			q8Mode: 'baseline',
 			lowBit: 'direct',
-			q8F16Emu: false,
 			bf16Direct: false,
 			q8Direct: false,
 			attnSmall: false,
 			l11Prune: true,
 			pipelineSync: true
 		});
-		// PowerVR (Pixel 10 Pro: 32..128-wide subgroups, so none enabled) takes the q1TiledF16WGSL replacement.
+		// PowerVR (Pixel 10 Pro: 32..128-wide subgroups, so none enabled) takes the direct kernels.
 		const dev = (overrides: Partial<Gpu>) => ({ f16: false, subgroups: false, subgroupSize: 0, sdot: false, info: { vendor: '' }, ...overrides }) as Gpu;
 		const pvr = dev({ f16: true, subgroups: false, sdot: true, info: { vendor: 'img-tec' } as GPUAdapterInfo });
-		expect(defaultPerfOpts(pvr)).toMatchObject({ q8Mode: 'f16_sg', q8F16Emu: true, bf16Direct: true, q8Direct: true, attnSmall: true });
-		expect(resolvePerfOpts(pvr).q8F16Emu).toBe(true);
-		expect(resolvePerfOpts(pvr, { q8F16Emu: false }).q8F16Emu).toBe(false);
-		// Never without shader-f16 or with subgroups, and never for another numeric q8 path.
-		expect(resolvePerfOpts(dev({ f16: false, info: { vendor: 'img-tec' } as GPUAdapterInfo })).q8F16Emu).toBe(false);
-		expect(resolvePerfOpts(dev({ f16: true, subgroups: true, subgroupSize: 32, info: { vendor: 'img-tec' } as GPUAdapterInfo })).q8F16Emu).toBe(false);
-		expect(resolvePerfOpts(pvr, { q8Mode: 'baseline' }).q8F16Emu).toBe(false);
+		expect(defaultPerfOpts(pvr)).toMatchObject({ q8Mode: 'f16_sg', bf16Direct: true, q8Direct: true, attnSmall: true });
 		// Other vendors only when asked for.
 		const apple = dev({ f16: true, info: { vendor: 'apple' } as GPUAdapterInfo });
-		expect(resolvePerfOpts(apple).q8F16Emu).toBe(false);
-		expect(resolvePerfOpts(apple).bf16Direct).toBe(false);
-		expect(resolvePerfOpts(apple, { bf16Direct: true }).bf16Direct).toBe(true);
-		expect(resolvePerfOpts(apple).q8Direct).toBe(false);
-		expect(resolvePerfOpts(apple).attnSmall).toBe(false);
-		expect(resolvePerfOpts(apple, { q8F16Emu: true }).q8F16Emu).toBe(true);
+		expect(resolvePerfOpts(apple)).toMatchObject({ bf16Direct: false, q8Direct: false, attnSmall: false });
+		expect(resolvePerfOpts(apple, { bf16Direct: true, q8Direct: true }).bf16Direct).toBe(true);
 	});
 
 	it('resolvePerfOpts reports the modes that actually run', () => {
@@ -232,7 +219,6 @@ describe('fast safe Z2/Z3 kernels', () => {
 			vocMode: 'f16_repack',
 			q8Mode: 'baseline',
 			lowBit: 'direct',
-			q8F16Emu: false,
 			bf16Direct: false,
 			q8Direct: false,
 			attnSmall: false,
@@ -864,184 +850,6 @@ describe('load-time staging ring and weight slabs', () => {
 	}
 });
 
-/** A safetensors file in memory holding tensors of any dtype (raw little-endian bytes). */
-function rawSafetensors(tensors: Record<string, { dtype: string; shape: number[]; data: ArrayBufferView }>): Uint8Array {
-	const header: Record<string, unknown> = {};
-	let off = 0;
-	for (const [name, t] of Object.entries(tensors)) {
-		header[name] = { dtype: t.dtype, shape: t.shape, data_offsets: [off, off + t.data.byteLength] };
-		off += t.data.byteLength;
-	}
-	let json = JSON.stringify(header);
-	while ((8 + json.length) % 8) json += ' ';
-	const out = new Uint8Array(8 + json.length + off);
-	new DataView(out.buffer).setBigUint64(0, BigInt(json.length), true);
-	out.set(new TextEncoder().encode(json), 8);
-	let o = 8 + json.length;
-	for (const t of Object.values(tensors)) {
-		out.set(new Uint8Array(t.data.buffer, t.data.byteOffset, t.data.byteLength), o);
-		o += t.data.byteLength;
-	}
-	return out;
-}
-
-/**
- * q8F16EmuWGSL reproduces how PowerVR GPUs execute q1TiledF16WGSL's f16 arithmetic (f16 values kept
- * in f32 registers, vec4<f16> ops rounded after each op), not IEEE f16. Its bit-identity with
- * q1TiledF16WGSL is therefore a property of the device, checked where it is used: by the engine's
- * load-time self-test (q8F16EmuSelfTest) and on the phone. On GPUs with IEEE f16 (CI's lavapipe,
- * Apple) the bitwise comparison with q1TiledF16WGSL is expected to fail, so these tests check what
- * holds everywhere instead: the tile layout, the row-major and tiled kernels giving the same bits
- * (both are f32 arithmetic plus explicit rounding), closeness to q1TiledF16WGSL, the self-test's
- * verdict, and the Loader. The bitwise check against q1TiledF16WGSL runs only on PowerVR.
- */
-describe('q8F16EmuWGSL (PowerVR replacement for q1TiledF16WGSL)', () => {
-	const isPowerVR = () => /img-tec|imagination/i.test(gpu.info.vendor ?? '');
-	let refOps: Ops;
-	let emuOps: Ops;
-	beforeAll(() => {
-		refOps = new Ops(gpu, { q8Mode: 'f16_sg' });
-		emuOps = new Ops(gpu, { q8Mode: 'f16_sg', q8F16Emu: true });
-	});
-	afterAll(() => {
-		refOps?.destroy();
-		emuOps?.destroy();
-	});
-	// Wide dynamic range: some f16 forms are subnormal, some overflow.
-	const wideRand = (n: number, seed: number) => {
-		const u = rand(2 * n, seed);
-		return new Float32Array(n).map((_, i) => u[2 * i] * Math.exp(6 * u[2 * i + 1]));
-	};
-	const q8Lin = (N: number, K: number, seed: number, bias: boolean): { lin: Linear; words: Uint32Array; scales: Float32Array } => {
-		const q = quantize(toBf16(wideRand(N * K, seed)), N, K, 'q8', 64);
-		const lin: Linear = { fmt: 'q8', N, K, G: 64, w: gpu.upload(q.words), scales: gpu.upload(q.scales) };
-		if (bias) lin.bias = gpu.upload(rand(N, seed + 1));
-		return { lin, words: q.words, scales: q.scales as Float32Array };
-	};
-	const run = async (o: Ops, lin: Linear, x: Float32Array, xs: number, xo: number, y0: Float32Array, M: number, act: 'none' | 'silu' | 'fsq', acc: boolean) => {
-		const y = gpu.upload(y0);
-		const prog = new Program();
-		o.linear(prog, { buf: gpu.upload(x), stride: xs, off: xo }, lin, view(y, lin.N), M, { act, acc, fsqScale: 9 });
-		await prog.run(gpu);
-		return gpu.readF32(y, M * lin.N);
-	};
-	// label, M, N, K, bias, act, acc, x stride pad: the flow decoder (M = 88 / 32 / 22 / 8, split-K or not),
-	// the encoder (M = 20 / 5) and the vocoder (M = 64) shapes, with every epilogue.
-	const shapes: [string, number, number, number, boolean, 'none' | 'silu' | 'fsq', boolean, number][] = [
-		['M=88 wide', 88, 2048, 256, false, 'none', false, 0],
-		['M=88 split-K acc', 88, 256, 1024, false, 'none', true, 0],
-		['M=32 bias silu', 32, 256, 512, true, 'silu', false, 0],
-		['M=22 split-K acc', 22, 128, 1024, false, 'none', true, 0],
-		['M=20 bias, strided x', 20, 192, 512, true, 'none', false, 64],
-		['M=8 fsq split-K', 8, 128, 1024, true, 'fsq', false, 0],
-		['M=5 partial N', 5, 100, 256, true, 'none', true, 0],
-		['M=64 bias acc', 64, 512, 256, true, 'none', true, 0]
-	];
-
-	it('repackQ8Cpu matches repackQ8WGSL', async () => {
-		for (const [N, K, wgX] of [
-			[128, 256, 16],
-			[200, 512, 16],
-			[96, 256, 8]
-		]) {
-			const q = quantize(toBf16(rand(N * K, N + K)), N, K, 'q8', 64);
-			const tileN = 4 * wgX;
-			const nT = Math.ceil(N / tileN);
-			const wB = nT * (K / 16) * tileN * 16;
-			const sB = nT * (K / 64) * tileN * 4;
-			const wr = gpu.buffer(wB);
-			const sr = gpu.buffer(sB);
-			const prog = new Program();
-			refOps.repackQ8(prog, gpu.upload(q.words), gpu.upload(q.scales), wr, sr, N, K, 4, wgX);
-			await prog.run(gpu);
-			const cpu = repackQ8Cpu(q.words, q.scales as Float32Array, N, K, 4, wgX);
-			expect(new Uint8Array(await gpu.read(wr, wB))).toEqual(new Uint8Array(cpu.w.buffer));
-			expect(new Uint8Array(await gpu.read(sr, sB))).toEqual(new Uint8Array(cpu.s.buffer));
-		}
-	});
-
-	it.each(shapes)('%s: the tile layout gives the same bits as row-major, and stays within f16 rounding of q1TiledF16WGSL', async (_l, M, N, K, bias, act, acc, pad) => {
-		if (!gpu.f16) return; // q1TiledF16WGSL runs in f32 without shader-f16, and q8F16Emu is never used there
-		const { lin, words, scales } = q8Lin(N, K, M * 7 + N, bias);
-		const rp = repackQ8Cpu(words, scales, N, K, 4, 16);
-		const tiled: Linear = { ...lin, w: gpu.upload(rp.w), scales: gpu.upload(rp.s), repack: { tn: 4, wgX: 16, emu: true } };
-		const xs = K + pad;
-		const xo = pad ? 32 : 0;
-		const x = wideRand(M * xs + xo, M + 3);
-		const y0 = rand(M * N, 9);
-		const want = await run(refOps, lin, x, xs, xo, y0, M, act, acc);
-		const row = await run(emuOps, lin, x, xs, xo, y0, M, act, acc);
-		expect(sameBits(await run(emuOps, tiled, x, xs, xo, y0, M, act, acc), row)).toBe(0);
-		// Same split-K ranges and epilogue as q1TiledF16WGSL; only the rounding of f16 intermediates may differ.
-		let maxRef = 0;
-		let maxDiff = 0;
-		for (let i = 0; i < want.length; i++) {
-			// Where an f16 intermediate overflows, IEEE f16 and PowerVR's rounding may disagree on inf.
-			if (!Number.isFinite(want[i]) || !Number.isFinite(row[i])) continue;
-			maxRef = Math.max(maxRef, Math.abs(want[i]));
-			maxDiff = Math.max(maxDiff, Math.abs(want[i] - row[i]));
-		}
-		expect(maxDiff).toBeLessThanOrEqual(1e-2 * maxRef);
-		if (isPowerVR()) expect(sameBits(row, want)).toBe(0);
-	});
-
-	it('the load-time self-test returns a verdict consistent with the kernels (passes on PowerVR)', async () => {
-		const check = await q8F16EmuSelfTest(gpu, { q8Mode: 'f16_sg' });
-		expect(check.cases).toBe(12);
-		expect(check.ms).toBeGreaterThan(0);
-		expect(check.ok).toBe(check.failed.length === 0);
-		if (isPowerVR()) expect(check.failed).toEqual([]);
-		console.log(`q8F16EmuSelfTest on ${gpu.info.vendor}/${gpu.info.architecture}: ok=${check.ok} in ${check.ms.toFixed(0)} ms${check.ok ? '' : `, differs in: ${check.failed.join('; ')}`}`);
-	});
-
-	it.each(['quantised at load', 'pre-quantised'])('Loader lays the decoder q8 weights out for q8F16Emu (%s), at row-major size', async (how) => {
-		const K = 256;
-		const N = 192;
-		const wf = rand(N * K, 41);
-		const bf = toBf16(wf);
-		const q = quantize(bf, N, K, 'q8', 64);
-		let st: Awaited<ReturnType<typeof openSafetensors>>;
-		if (how === 'quantised at load') {
-			st = await openSafetensors(memorySource(bf16Safetensors({ w0: { shape: [128, K], data: bf.subarray(0, 128 * K) }, w1: { shape: [64, K], data: bf.subarray(128 * K) } })));
-		} else {
-			const bytes = new Uint8Array(q.words.buffer);
-			const sc = q.scales as Float32Array;
-			st = await openSafetensors(
-				memorySource(
-					rawSafetensors({
-						w0: { dtype: 'I8', shape: [128, K], data: bytes.subarray(0, 128 * K) },
-						w0_scale: { dtype: 'F32', shape: [128, K / 64], data: sc.subarray(0, 128 * (K / 64)) },
-						w1: { dtype: 'I8', shape: [64, K], data: bytes.subarray(128 * K) },
-						w1_scale: { dtype: 'F32', shape: [64, K / 64], data: sc.subarray(128 * (K / 64)) }
-					})
-				)
-			);
-		}
-		// Row-major first (the request is ignored without q8F16Emu); the tile layout must hold the same words.
-		let want: { w: Uint32Array; s: Float32Array } | null = null;
-		for (const ops of [refOps, emuOps]) {
-			gpu.device.pushErrorScope('validation');
-			const L = new Loader(gpu, ops, st, { name: 'test', linear: () => ({ fmt: 'q8', G: 64 }) });
-			const lin = await L.linear(['w0', 'w1'], undefined, { fmt: 'q8', G: 64 }, { tn: 4, wgX: 16, emu: true });
-			await L.finish();
-			expect((await gpu.device.popErrorScope())?.message ?? null).toBeNull();
-			expect(L.weightBytes).toBe(N * K + N * (K / 64) * 4);
-			if (ops.q8F16Emu) {
-				expect(lin.repack).toEqual({ tn: 4, wgX: 16, emu: true });
-				expect(await readRef(lin.w, want!.w.byteLength)).toEqual(new Uint8Array(want!.w.buffer));
-				expect(await readRef(lin.scales!, want!.s.byteLength)).toEqual(new Uint8Array(want!.s.buffer));
-			} else {
-				// Without q8F16Emu the request is ignored: row-major, as before.
-				expect(lin.repack).toBeUndefined();
-				const words = new Uint32Array((await readRef(lin.w, N * K)).buffer);
-				const sc = new Float32Array((await readRef(lin.scales!, N * (K / 64) * 4)).buffer);
-				if (how === 'pre-quantised') expect(new Uint8Array(words.buffer)).toEqual(new Uint8Array(q.words.buffer));
-				want = repackQ8Cpu(words, sc, N, K, 4, 16);
-			}
-		}
-	});
-});
-
 describe('directF32WGSL (bf16Direct, q8Direct) is bit-identical to tiledWGSL', () => {
 	// label, M, N, K, x stride pad, x offset: AR (M = 2..4), encoder / pruned flow (M = 5..32), flow
 	// (M = 88), vocoder (M = 15360, K = 32), split-K, partial tiles, strided and unaligned views.
@@ -1115,7 +923,7 @@ describe('directF32WGSL (bf16Direct, q8Direct) is bit-identical to tiledWGSL', (
 
 /**
  * attnPvSmallWGSL adds attnPvWGSL's exp terms in the same tree, but compilers may reassociate an
- * unrolled sum: on Apple's Metal the last bits differ, on PowerVR they match. As with q8F16Emu, the
+ * unrolled sum: on Apple's Metal the last bits differ, on PowerVR they match. The
  * engine checks the bits at load (attnSmallSelfTest); here the outputs must be bit-identical on
  * PowerVR and within f32 rounding elsewhere, and the self-test's verdict must agree with them.
  */

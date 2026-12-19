@@ -33,14 +33,6 @@ export interface PerfOpts {
 	q8Mode?: Q8Mode;
 	lowBit?: LowBitMode;
 	/**
-	 * Run q8 linears that would take q1TiledF16WGSL (q8Mode f16_sg, M > 4) on `q8F16EmuWGSL`, which
-	 * reproduces how Imagination PowerVR GPUs execute that kernel's f16 arithmetic, and keep the flow
-	 * decoder's q8 weights in its tile layout. Only for GPUs with shader-f16 and without subgroups;
-	 * the engine also runs a load-time bitwise self-test (`q8F16EmuSelfTest`) and turns it off when
-	 * the device does not match. Default: on for PowerVR (vendor `img-tec`).
-	 */
-	q8F16Emu?: boolean;
-	/**
 	 * Run bf16 linears that would take tiledWGSL (M >= 2) on `directF32WGSL`: the same arithmetic in
 	 * the same order (bit-identical), without workgroup memory. Default: on for PowerVR only (measured
 	 * 2-9x faster there; on Apple M3 it was 0.83-1.02x at M = 22 / 88).
@@ -84,7 +76,6 @@ export function defaultPerfOpts(gpu: Gpu): Required<PerfOpts> {
 					? 'f16_sg'
 					: 'baseline',
 		lowBit: defaultLowBit(vendor),
-		q8F16Emu: powervr && gpu.f16 && !gpu.subgroups,
 		bf16Direct: powervr,
 		q8Direct: powervr,
 		attnSmall: powervr,
@@ -113,15 +104,11 @@ function defaultLowBit(vendor: string): LowBitMode {
 export function resolvePerfOpts(gpu: Gpu, opts: PerfOpts = {}): Required<PerfOpts> {
 	const d = defaultPerfOpts(gpu);
 	const vocMode = opts.vocMode ?? d.vocMode;
-	const q8Mode0 = opts.q8Mode ?? d.q8Mode;
-	const q8Mode = q8Mode0 === 'sdot' && !(gpu.sdot && gpu.subgroups) ? 'f16_sg' : q8Mode0;
+	const q8Mode = opts.q8Mode ?? d.q8Mode;
 	return {
 		vocMode: vocMode === 'f16_repack' && !gpu.f16 ? 'f32_repack' : vocMode,
-		q8Mode,
+		q8Mode: q8Mode === 'sdot' && !(gpu.sdot && gpu.subgroups) ? 'f16_sg' : q8Mode,
 		lowBit: opts.lowBit ?? d.lowBit,
-		// q8F16EmuWGSL stands in for q1TiledF16WGSL with f16 math, which only f16_sg runs on a GPU
-		// without subgroups.
-		q8F16Emu: (opts.q8F16Emu ?? d.q8F16Emu) && gpu.f16 && !gpu.subgroups && q8Mode === 'f16_sg',
 		bf16Direct: opts.bf16Direct ?? d.bf16Direct,
 		q8Direct: opts.q8Direct ?? d.q8Direct,
 		attnSmall: opts.attnSmall ?? d.attnSmall,

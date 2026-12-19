@@ -1,7 +1,7 @@
 import { Gpu, Program, SlabPool, StagingRing, UniformArena, cols, refBuffer, refOffset, refSize, rows, view, type BufRef, type Q8Mode, type View } from './gpu';
 import { guidanceSchedule, ropeTables, sinEmb, bf16ToF32, type ScheduleName } from './math';
 import { Ops, type Linear, type Pos, type Rope } from './ops';
-import { lowBitRepackBytes, repackLowBitCpu, repackQ8Cpu } from './kernels_fast';
+import { lowBitRepackBytes, repackLowBitCpu } from './kernels_fast';
 import { info, rawBytes, readF32, type SafeTensors } from './safetensors';
 import type { WFmt } from './kernels';
 import {
@@ -160,8 +160,6 @@ export class Loader {
 	 * Linear from one or more [Ni, K] bf16 or pre-quantized tensors stacked along N, optional bias.
 	 * `repack` asks for the sdot tile layout: it applies only to q8 weights with the default group of
 	 * 64 on GPUs with packed dot + subgroups, and is ignored for every other format.
-	 * With `repack.emu` it asks for the same layout for q8F16EmuWGSL instead: q8 (G = 64) weights when
-	 * Ops.q8F16Emu is on (PowerVR), ignored otherwise.
 	 * `lowBitTn` asks for the tile layout of the direct q4a kernel (tn columns per thread): it applies
 	 * only to q4a weights when the direct low-bit kernels are on (Ops.lowBit), and is ignored otherwise.
 	 */
@@ -169,15 +167,14 @@ export class Loader {
 		names: string[],
 		bias?: string,
 		fmtOverride?: LinearQuant | LinearFmt,
-		repack?: { tn: number; wgX: number; emu?: boolean },
+		repack?: { tn: number; wgX: number },
 		lowBitTn?: number
 	): Promise<Linear> {
 		this.checkAbort();
 		const infos = names.map((n) => info(this.st, n));
 		const pq = this.prequantMeta(names[0], infos[0].dtype);
-		const wantEmuRepack = (fmt: QuantFmt, G: number, K: number) => fmt === 'q8' && G === 64 && !!repack?.emu && this.ops.q8F16Emu && K % 64 === 0;
 		const wantRepack = (fmt: QuantFmt, G: number, K: number) =>
-			wantEmuRepack(fmt, G, K) || (fmt === 'q8' && G === 64 && !!repack && !repack.emu && this.gpu.sdot && this.gpu.subgroups && K % 64 === 0);
+			fmt === 'q8' && G === 64 && !!repack && this.gpu.sdot && this.gpu.subgroups && K % 64 === 0;
 		const wantLowBit = (fmt: QuantFmt, G: number, K: number) =>
 			fmt === 'q4a' && !!lowBitTn && this.ops.lowBit === 'direct' && K % 32 === 0 && K % G === 0;
 		let lin: Linear;
@@ -221,33 +218,6 @@ export class Loader {
 				this.gpu.write(sc, 0, rp.s);
 				this.weightBytes += refSize(w) + refSize(sc);
 				const lin: Linear = { fmt: 'q4a', N, K, G: pq.G, w, scales: sc, repack: { tn: lowBitTn!, wgX: 16 } };
-				if (bias) lin.bias = await this.f32(bias);
-				return lin;
-			}
-			if (wantEmuRepack(pq.fmt, pq.G, K)) {
-				// Tile-interleave on the CPU and upload once: no GPU staging copy, and the same bytes as row-major.
-				const words = new Uint32Array(wBytes / 4);
-				const scales = new Float32Array(sBytes / 4);
-				let wo = 0;
-				let so = 0;
-				for (let i = 0; i < names.length; i++) {
-					const wb = await rawBytes(this.st, names[i]);
-					const sb = await rawBytes(this.st, `${names[i]}_scale`);
-					if (wb.byteLength !== shapes[i].wBytes) throw new Error(`${names[i]}: expected ${shapes[i].wBytes} weight bytes, got ${wb.byteLength}`);
-					if (sb.byteLength !== shapes[i].sBytes) throw new Error(`${names[i]}_scale: expected ${shapes[i].sBytes} scale bytes, got ${sb.byteLength}`);
-					new Uint8Array(words.buffer).set(wb, wo);
-					new Uint8Array(scales.buffer).set(sb, so);
-					wo += wb.byteLength;
-					so += sb.byteLength;
-					this.tick(wb.byteLength + sb.byteLength, names[i]);
-				}
-				const rp = repackQ8Cpu(words, scales, N, K, repack!.tn, repack!.wgX);
-				const w = this.pool.alloc(rp.w.byteLength, names[0] + '.qr');
-				const sc = this.pool.alloc(rp.s.byteLength, names[0] + '.sr');
-				this.gpu.write(w, 0, rp.w);
-				this.gpu.write(sc, 0, rp.s);
-				this.weightBytes += refSize(w) + refSize(sc);
-				const lin: Linear = { fmt: 'q8', N, K, G: 64, w, scales: sc, repack: { tn: repack!.tn, wgX: repack!.wgX, emu: true } };
 				if (bias) lin.bias = await this.f32(bias);
 				return lin;
 			}
@@ -408,7 +378,7 @@ export class Loader {
 		sRaw: BufRef,
 		N: number,
 		K: number,
-		repack: { tn: number; wgX: number; emu?: boolean }
+		repack: { tn: number; wgX: number }
 	): Linear {
 		const tileN = repack.tn * repack.wgX;
 		const nTiles = Math.ceil(N / tileN);
@@ -433,11 +403,11 @@ export class Loader {
 		kvh: number,
 		eps: number,
 		nLayers = cfg.num_layers,
-		repackMode: 'none' | 'encoder' | 'decoder' | 'emu' = 'none',
+		repackMode: 'none' | 'encoder' | 'decoder' = 'none',
 		lowBitRepack = false
 	): Promise<Stack> {
 		const layers: Layer[] = [];
-		const rep16 = repackMode === 'emu' ? { tn: 4, wgX: 16, emu: true } : repackMode !== 'none' ? { tn: 4, wgX: 16 } : undefined;
+		const rep16 = repackMode !== 'none' ? { tn: 4, wgX: 16 } : undefined;
 		const repGu = repackMode === 'decoder' ? { tn: 4, wgX: 8 } : rep16;
 		// Columns per thread of the direct q4a kernel's tile layout (measured on Mali-G78 at M = 88).
 		const lb = (tn: number) => (lowBitRepack ? tn : undefined);
@@ -539,16 +509,7 @@ export class AcousticModel {
 			m.encoder = await L.stack('feat_encoder.encoder', cfg.encoder, kvh, b.rms_eps, cfg.encoder.num_layers, doSdotRepack ? 'encoder' : 'none');
 			// The flow decoder always runs at M >= 8 (never the M = 1 GEMV), so its q4a layers can take the
 			// tile layout of the direct low-bit kernel.
-			// With q8F16Emu (PowerVR) its q8 layers take q8F16EmuWGSL's tile layout instead of row-major.
-			m.decoder = await L.stack(
-				'feat_decoder.estimator.decoder',
-				cfg.flow,
-				kvh,
-				b.rms_eps,
-				cfg.flow.num_layers,
-				doSdotRepack ? 'decoder' : ops.q8F16Emu ? 'emu' : 'none',
-				ops.lowBit === 'direct'
-			);
+			m.decoder = await L.stack('feat_decoder.estimator.decoder', cfg.flow, kvh, b.rms_eps, cfg.flow.num_layers, doSdotRepack ? 'decoder' : 'none', ops.lowBit === 'direct');
 			// Small projections stay bf16 by default: they are a tiny share of the bytes.
 			const smallFmt = effectivePolicy.small ?? { fmt: 'bf16' as const };
 			const small = (names: string[], bias?: string) => L.linear(names, bias, smallFmt);
