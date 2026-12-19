@@ -584,8 +584,7 @@ export class AcousticModel {
 		let finalM = a.normRows ?? M;
 		for (let li = 0; li < st.layers.length; li++) {
 			const ly = st.layers[li];
-			ops.rmsnorm(prog, x, ly.ln1, hn, M, st.hidden, st.eps);
-			ops.linear(prog, hn, ly.qkv, qkv, M, { label: 'qkv' });
+			ops.normLinear(prog, x, ly.ln1, hn, ly.qkv, qkv, M, st.hidden, st.eps, { label: 'qkv' });
 			if (a.rope) ops.rope(prog, qkv, M, a.L, H + st.kvh, a.rope, a.ropePos);
 			const prune = a.pruneLast && !a.kv && li === st.layers.length - 1 ? a.pruneLast : null;
 			if (prune) {
@@ -613,10 +612,8 @@ export class AcousticModel {
 					prune.count * st.hidden
 				);
 				ops.linear(prog, attn, ly.o, xp, Mp, { acc: true, label: 'o_proj' });
-				ops.rmsnorm(prog, xp, ly.ln2, hn, Mp, st.hidden, st.eps);
-				ops.linear(prog, hn, ly.gu, view(sc.gu, 2 * st.inter), Mp, { label: 'gate_up' });
-				ops.siluMul(prog, sc.gu, sc.act, Mp, st.inter);
-				ops.linear(prog, view(sc.act, st.inter), ly.down, xp, Mp, { acc: true, label: 'down' });
+				ops.normLinear(prog, xp, ly.ln2, hn, ly.gu, view(sc.gu, 2 * st.inter), Mp, st.hidden, st.eps, { label: 'gate_up' });
+				ops.siluMulLinear(prog, sc.gu, sc.act, ly.down, xp, Mp, st.inter, { acc: true, label: 'down' });
 				finalX = xp;
 				finalM = Mp;
 				break;
@@ -635,10 +632,8 @@ export class AcousticModel {
 				});
 			}
 			ops.linear(prog, attn, ly.o, x, M, { acc: true, label: 'o_proj' });
-			ops.rmsnorm(prog, x, ly.ln2, hn, M, st.hidden, st.eps);
-			ops.linear(prog, hn, ly.gu, view(sc.gu, 2 * st.inter), M, { label: 'gate_up' });
-			ops.siluMul(prog, sc.gu, sc.act, M, st.inter);
-			ops.linear(prog, view(sc.act, st.inter), ly.down, x, M, { acc: true, label: 'down' });
+			ops.normLinear(prog, x, ly.ln2, hn, ly.gu, view(sc.gu, 2 * st.inter), M, st.hidden, st.eps, { label: 'gate_up' });
+			ops.siluMulLinear(prog, sc.gu, sc.act, ly.down, x, M, st.inter, { acc: true, label: 'down' });
 		}
 		ops.rmsnorm(prog, finalX, st.norm, out, finalM, st.hidden, st.eps);
 	}

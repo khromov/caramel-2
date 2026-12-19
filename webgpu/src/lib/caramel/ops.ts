@@ -46,6 +46,8 @@ export class Ops {
 	readonly vocMode: VocMode;
 	readonly q8Mode: Q8Mode;
 	readonly lowBit: LowBitMode;
+	/** Fuse rmsnorm / siluMul with the SDOT activation quantiser (bit-identical; see normLinear). */
+	fuseQuantX = true;
 	/** Tuning knobs for the skinny linear kernel (rows per thread by M). */
 	rpt = (M: number) => (M === 1 ? 4 : 2);
 
@@ -132,7 +134,7 @@ export class Ops {
 		lin: Linear,
 		y: View,
 		M: number,
-		o: { act?: K.Act; acc?: boolean; label?: string; fsqScale?: number } = {}
+		o: { act?: K.Act; acc?: boolean; label?: string; fsqScale?: number; preQuantized?: boolean } = {}
 	): void {
 		const act = o.act ?? 'none';
 		const acc = !!o.acc;
@@ -217,8 +219,10 @@ export class Ops {
 				}
 				const nG = lin.K / 64;
 				const { xq, xs } = this.ensureXq(M, lin.K);
-				const uq = this.arena.alloc([M, lin.K, nG, x.stride, x.off, 0, 0, 0]);
-				this.d(prog, KF.quantizeX64WGSL(this.gpu.subgroupSize), `${label} quantX`, [uq, x.buf, xq, xs], [ceil(nG, 4), M, 1]);
+				if (!o.preQuantized) {
+					const uq = this.arena.alloc([M, lin.K, nG, x.stride, x.off, 0, 0, 0]);
+					this.d(prog, KF.quantizeX64WGSL(this.gpu.subgroupSize), `${label} quantX`, [uq, x.buf, xq, xs], [ceil(nG, 4), M, 1]);
+				}
 
 				const { tn, wgX } = lin.repack;
 				let tm = 4;
@@ -254,8 +258,10 @@ export class Ops {
 			if (this.q8Mode === 'sdot' && this.gpu.sdot && this.gpu.subgroups && M <= 4 && lin.K % 256 === 0 && aligned4) {
 				const nG = lin.K / 64;
 				const { xq, xs } = this.ensureXq(M, lin.K);
-				const uq = this.arena.alloc([M, lin.K, nG, x.stride, x.off, 0, 0, 0]);
-				this.d(prog, KF.quantizeX64WGSL(this.gpu.subgroupSize), `${label} quantX`, [uq, x.buf, xq, xs], [ceil(nG, 4), M, 1]);
+				if (!o.preQuantized) {
+					const uq = this.arena.alloc([M, lin.K, nG, x.stride, x.off, 0, 0, 0]);
+					this.d(prog, KF.quantizeX64WGSL(this.gpu.subgroupSize), `${label} quantX`, [uq, x.buf, xq, xs], [ceil(nG, 4), M, 1]);
+				}
 				const rpt = lin.N >= 4096 ? 1 : 2;
 				const sgsPerWg = 4;
 				const code = KF.q5SdotSgQ8WGSL({
@@ -331,6 +337,8 @@ export class Ops {
 				}
 			}
 		}
+
+		if (o.preQuantized) throw new Error(`${label}: preQuantized input needs an SDOT linear`);
 
 		// ---- q4a / q3a direct kernels (bit-identical to tiledWGSL) ----
 		if ((lin.fmt === 'q4a' || lin.fmt === 'q3a') && M >= 2 && this.lowBitDirect(prog, x, lin, y, M, act, acc, label, o.fsqScale)) return;
@@ -583,6 +591,46 @@ export class Ops {
 			a.L, a.S, a.H, group, v.s, v.o, v.b, v.h, a.out.stride, a.out.off, a.usePos ? 1 : 0, 0, 0, 0, 0, 0
 		]);
 		this.d(prog, K.attnPvWGSL, 'attn_pv', [up, a.scores, v.buf, a.out.buf, this.pos], [a.L, a.H, a.B]);
+	}
+
+	/**
+	 * True when linear(x, lin) at M rows starts by quantising x per 64 for an SDOT kernel: then the
+	 * producer of x can write the quantised form directly (normLinear / siluMulLinear).
+	 */
+	private sdotQuantizesX(lin: Linear, M: number, x: View): boolean {
+		if (lin.fmt !== 'q8' || (lin.G ?? 64) !== 64 || !this.gpu.sdot || !this.gpu.subgroups) return false;
+		if (x.stride % 4 !== 0 || x.off % 4 !== 0 || lin.K % 64 !== 0) return false;
+		if (lin.repack) return true;
+		return this.q8Mode === 'sdot' && M <= 4 && lin.K % 256 === 0;
+	}
+
+	/** rmsnorm(x) into hn, then hn W^T into y. With an SDOT linear the two quantise in one pass (rmsnormQuantX64WGSL) and hn is not written. */
+	normLinear(prog: Program, x: View, wn: GPUBuffer, hn: View, lin: Linear, y: View, M: number, N: number, eps: number, o: { act?: K.Act; acc?: boolean; label?: string } = {}): void {
+		if (this.fuseQuantX && this.sdotQuantizesX(lin, M, hn) && hn.off === 0 && hn.stride === N && N === lin.K) {
+			const nG = N / 64;
+			const { xq, xs } = this.ensureXq(M, N);
+			const u = this.arena.alloc([N, x.stride, x.off, nG, 0, { f: eps }, 0, 0]);
+			this.d(prog, KF.rmsnormQuantX64WGSL(this.gpu.subgroupSize), 'rmsnorm_quantX', [u, x.buf, wn, xq, xs], [M, 1, 1]);
+			this.linear(prog, hn, lin, y, M, { ...o, preQuantized: true });
+			return;
+		}
+		this.rmsnorm(prog, x, wn, hn, M, N, eps);
+		this.linear(prog, hn, lin, y, M, o);
+	}
+
+	/** silu(gate) * up into act, then act W^T into y. With an SDOT linear the two quantise in one pass (siluMulQuantX64WGSL) and act is not written. */
+	siluMulLinear(prog: Program, gu: GPUBuffer, act: GPUBuffer, lin: Linear, y: View, M: number, I: number, o: { act?: K.Act; acc?: boolean; label?: string } = {}): void {
+		const actView: View = { buf: act, off: 0, stride: I };
+		if (this.fuseQuantX && this.sdotQuantizesX(lin, M, actView) && I === lin.K) {
+			const nG = I / 64;
+			const { xq, xs } = this.ensureXq(M, I);
+			const u = this.arena.alloc([M, I, nG, 0]);
+			this.d(prog, KF.siluMulQuantX64WGSL(this.gpu.subgroupSize), 'silu_mul_quantX', [u, gu, xq, xs], [ceil(nG, 4), M, 1]);
+			this.linear(prog, actView, lin, y, M, { ...o, preQuantized: true });
+			return;
+		}
+		this.siluMul(prog, gu, act, M, I);
+		this.linear(prog, actView, lin, y, M, o);
 	}
 
 	siluMul(prog: Program, gu: GPUBuffer, out: GPUBuffer, M: number, I: number): void {

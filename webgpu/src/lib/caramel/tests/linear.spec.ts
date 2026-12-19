@@ -577,3 +577,52 @@ describe('M = 1 q4a/q3a GEMV is bit-identical to linearWGSL (workgroup-tree redu
 		expect(sameBits(outs[1], outs[0])).toBe(0);
 	});
 });
+
+describe('rmsnorm / siluMul fused with the SDOT quantiser are bit-identical', () => {
+	// [label, M, hidden N, inter I, repacked]: flow decoder and encoder (repacked), base LM (M <= 4).
+	const shapes: [string, number, number, number, boolean][] = [
+		['flow M=88', 88, 1024, 4096, true],
+		['encoder M=20', 20, 1024, 4096, true],
+		['pruned M=4 repacked', 4, 1024, 4096, true],
+		['LM M=4', 4, 2048, 3072, false],
+		['LM M=1', 1, 2048, 3072, false]
+	];
+	for (const [label, M, N, I, repacked] of shapes) {
+		it(label, async (ctx) => {
+			if (!gpu.sdot || !gpu.subgroups) ctx.skip();
+			const mk = (n: number, k: number, seed: number): Linear => {
+				const q = quantize(toBf16(rand(n * k, seed)), n, k, 'q8');
+				if (!repacked) return { fmt: 'q8', N: n, K: k, G: 64, w: gpu.upload(q.words), scales: gpu.upload(q.scales) };
+				const tn = 4, wgX = 16, tileN = tn * wgX, nT = Math.ceil(n / tileN);
+				const w = gpu.buffer(nT * (k / 16) * tileN * 16);
+				const s = gpu.buffer(nT * (k / 64) * tileN * 4);
+				const p = new Program();
+				ops.repackQ8(p, gpu.upload(q.words), gpu.upload(q.scales), w, s, n, k, tn, wgX);
+				void p.run(gpu);
+				return { fmt: 'q8', N: n, K: k, G: 64, w, scales: s, repack: { tn, wgX } };
+			};
+			const gu = mk(2 * I, N, 11);
+			const down = mk(N, I, 13);
+			const x = gpu.upload(rand(M * N, 17).map((v) => v * 4));
+			const wn = gpu.upload(rand(N, 19));
+			const outs: Float32Array[] = [];
+			for (const fuse of [false, true]) {
+				const o = new Ops(gpu, { q8Mode: 'sdot' });
+				o.fuseQuantX = fuse;
+				const hn = gpu.f32(M * N);
+				const guOut = gpu.f32(M * 2 * I);
+				const act = gpu.f32(M * I);
+				const y = gpu.upload(rand(M * N, 23));
+				const prog = new Program();
+				o.normLinear(prog, view(x, N), wn, view(hn, N), gu, view(guOut, 2 * I), M, N, 1e-5);
+				o.siluMulLinear(prog, guOut, act, down, view(y, N), M, I, { acc: true });
+				const labels = prog.ops.map((d) => d.label);
+				expect(labels.includes('rmsnorm_quantX') && labels.includes('silu_mul_quantX')).toBe(fuse);
+				await prog.run(gpu);
+				outs.push(new Float32Array([...(await gpu.readF32(guOut, M * 2 * I)), ...(await gpu.readF32(y, M * N))]));
+				o.destroy();
+			}
+			expect(sameBits(outs[1], outs[0])).toBe(0);
+		});
+	}
+});

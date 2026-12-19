@@ -1189,3 +1189,118 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
   ${reduce.join('\n  ')}
 }`;
 }
+
+// ============================================================================
+// rmsnorm / siluMul fused with the SDOT activation quantiser (quantizeX64WGSL)
+// ============================================================================
+
+/**
+ * rmsnormSgWGSL followed by quantizeX64WGSL on its output, in one dispatch (one workgroup per row),
+ * without writing the normalised row: the same expressions in the same order, so XQ/XS are bit-
+ * identical to rmsnorm + quantizeX64 (the normalised value is `X * inv * Wn` as in rmsnormSgWGSL;
+ * each group of 64 is quantised by a 16-lane subgroup exactly as in quantizeX64WGSL).
+ */
+export function rmsnormQuantX64WGSL(sgSize: number): string {
+	const numSgs = 256 / sgSize;
+	const shift = sgSize === 16 ? 4 : 5;
+	const mask = sgSize - 1;
+	const maxFn = sgSize === 16 ? 'subgroupMax' : 'sg16_max';
+	return /* wgsl */ `
+enable subgroups;
+struct P { N: u32, xs: u32, xo: u32, nG: u32, _a: u32, eps: f32, _b: u32, _c: u32 }
+@group(0) @binding(0) var<uniform> p: P;
+@group(0) @binding(1) var<storage, read> X: array<f32>;
+@group(0) @binding(2) var<storage, read> Wn: array<f32>;
+@group(0) @binding(3) var<storage, read_write> XQ: array<u32>;
+@group(0) @binding(4) var<storage, read_write> XS: array<f32>;
+var<workgroup> part: array<f32, ${numSgs}>;
+var<workgroup> total: f32;
+${sg16Helper(sgSize, 'max')}
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+  let xb = wid.x * p.xs + p.xo;
+  var ss = 0.0;
+  for (var i = li; i < p.N; i += 256u) { let v = X[xb + i]; ss = fma(v, v, ss); }
+  ss = subgroupAdd(ss);
+  let sg = li >> ${shift}u;
+  let lane = li & ${mask}u;
+  if (lane == 0u) { part[sg] = ss; }
+  workgroupBarrier();
+  var tot = select(0.0, part[lane], lane < ${numSgs}u);
+  tot = subgroupAdd(tot);
+  // Separate slot: other subgroups may still be reading part[0] here.
+  if (li == 0u) { total = tot; }
+  workgroupBarrier();
+  let inv = inverseSqrt(total / f32(p.N) + p.eps);
+  let m = wid.x;
+  let kVec = p.N >> 2u;
+  let lane16 = li & 15u;
+  for (var gBase = 0u; gBase < p.nG; gBase += 16u) {
+    let g = gBase + (li >> 4u);
+    let isActive = g < p.nG;
+    var xv = vec4<f32>(0.0);
+    if (isActive) {
+      let i0 = (g * 16u + lane16) * 4u;
+      xv = vec4<f32>(X[xb + i0] * inv * Wn[i0], X[xb + i0 + 1u] * inv * Wn[i0 + 1u], X[xb + i0 + 2u] * inv * Wn[i0 + 2u], X[xb + i0 + 3u] * inv * Wn[i0 + 3u]);
+    }
+    let amax = ${maxFn}(max(max(abs(xv.x), abs(xv.y)), max(abs(xv.z), abs(xv.w))));
+    let sc = amax / 127.0;
+    let qinv = select(0.0, 127.0 / amax, amax > 0.0);
+    if (isActive) {
+      if (lane16 == 0u) { XS[m * p.nG + g] = sc; }
+      let q = vec4<i32>(clamp(round(xv * qinv), vec4<f32>(-127.0), vec4<f32>(127.0)));
+      let packed = (u32(q.x) & 0xffu) | ((u32(q.y) & 0xffu) << 8u) | ((u32(q.z) & 0xffu) << 16u) | ((u32(q.w) & 0xffu) << 24u);
+      XQ[m * kVec + g * 16u + lane16] = packed;
+    }
+  }
+}`;
+}
+
+/**
+ * siluMulWGSL followed by quantizeX64WGSL on its output, in one dispatch, without writing the
+ * activation: each value is `silu(g) * u` as in siluMulWGSL and each group of 64 is quantised by
+ * a 16-lane subgroup exactly as in quantizeX64WGSL, so XQ/XS are bit-identical.
+ */
+export function siluMulQuantX64WGSL(sgSize: number): string {
+	const maxFn = sgSize === 16 ? 'subgroupMax' : 'sg16_max';
+	return /* wgsl */ `
+enable subgroups;
+struct P { M: u32, I: u32, nG: u32, _a: u32 }
+@group(0) @binding(0) var<uniform> p: P;
+@group(0) @binding(1) var<storage, read> G: array<f32>;
+@group(0) @binding(2) var<storage, read_write> XQ: array<u32>;
+@group(0) @binding(3) var<storage, read_write> XS: array<f32>;
+${SILU}
+${sg16Helper(sgSize, 'max')}
+
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+  let sg = li >> 4u;
+  let lane = li & 15u;
+  let m = wid.y;
+  let g = wid.x * 4u + sg;
+  let isActive = (m < p.M) && (g < p.nG);
+  let kVec = p.I >> 2u;
+  var xv = vec4<f32>(0.0);
+  if (isActive) {
+    let i0 = (g * 16u + lane) * 4u;
+    let gb = m * 2u * p.I;
+    xv = vec4<f32>(
+      silu(G[gb + i0]) * G[gb + p.I + i0],
+      silu(G[gb + i0 + 1u]) * G[gb + p.I + i0 + 1u],
+      silu(G[gb + i0 + 2u]) * G[gb + p.I + i0 + 2u],
+      silu(G[gb + i0 + 3u]) * G[gb + p.I + i0 + 3u]
+    );
+  }
+  let amax = ${maxFn}(max(max(abs(xv.x), abs(xv.y)), max(abs(xv.z), abs(xv.w))));
+  let sc = amax / 127.0;
+  let inv = select(0.0, 127.0 / amax, amax > 0.0);
+  if (isActive) {
+    if (lane == 0u) { XS[m * p.nG + g] = sc; }
+    let q = vec4<i32>(clamp(round(xv * inv), vec4<f32>(-127.0), vec4<f32>(127.0)));
+    let packed = (u32(q.x) & 0xffu) | ((u32(q.y) & 0xffu) << 8u) | ((u32(q.z) & 0xffu) << 16u) | ((u32(q.w) & 0xffu) << 24u);
+    XQ[m * kVec + g * 16u + lane] = packed;
+  }
+}`;
+}
