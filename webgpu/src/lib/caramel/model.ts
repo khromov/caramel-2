@@ -1,4 +1,4 @@
-import { Gpu, Program, UniformArena, cols, rows, view, type Q8Mode, type View } from './gpu';
+import { Gpu, Program, SlabPool, UniformArena, cols, refSize, rows, view, type Q8Mode, type View } from './gpu';
 import { guidanceSchedule, ropeTables, sinEmb, bf16ToF32, type ScheduleName } from './math';
 import { Ops, type Linear, type Pos, type Rope } from './ops';
 import { info, rawBytes, readF32, type SafeTensors } from './safetensors';
@@ -111,6 +111,8 @@ class Loader {
 	private quantMeta: QuantCheckpointMeta | null;
 	private progress?: LoadProgress;
 	private signal?: AbortSignal;
+	/** Resident weights and scales, packed into slabs (see SlabPool). Staging stays separate. */
+	private pool: SlabPool;
 	loaded = 0;
 	total = 0;
 	weightBytes = 0;
@@ -118,6 +120,7 @@ class Loader {
 	constructor(gpu: Gpu, ops: Ops, st: SafeTensors, policy: QuantPolicy, progress?: LoadProgress, signal?: AbortSignal) {
 		this.gpu = gpu;
 		this.ops = ops;
+		this.pool = new SlabPool(gpu, 'weights');
 		this.st = st;
 		this.policy = policy;
 		this.quantMeta = parseQuantMeta(st.metadata?.quantization);
@@ -183,9 +186,9 @@ class Loader {
 			const { wBytes, sBytes } = weightBytesFor(N, K, pq.fmt, pq.G);
 			// With the sdot repack these uploads are staging: the repacked copy is what stays resident.
 			const doRepack = wantRepack(pq.fmt, pq.G, K);
-			const w = this.gpu.buffer(wBytes, names[0] + (doRepack ? '.q-raw' : '.q'));
-			const sc = this.gpu.buffer(sBytes, names[0] + (doRepack ? '.s-raw' : '.s'));
-			if (!doRepack) this.weightBytes += w.size + sc.size;
+			const w = doRepack ? this.gpu.buffer(wBytes, names[0] + '.q-raw') : this.pool.alloc(wBytes, names[0] + '.q');
+			const sc = doRepack ? this.gpu.buffer(sBytes, names[0] + '.s-raw') : this.pool.alloc(sBytes, names[0] + '.s');
+			if (!doRepack) this.weightBytes += refSize(w) + refSize(sc);
 			let wo = 0;
 			let so = 0;
 			for (let i = 0; i < names.length; i++) {
@@ -206,7 +209,7 @@ class Loader {
 			}
 			if (doRepack) {
 				const prog = new Program();
-				lin = this.repackQ8(prog, names[0], w, sc, N, K, repack!);
+				lin = this.repackQ8(prog, names[0], w as GPUBuffer, sc as GPUBuffer, N, K, repack!);
 				this.submit(prog);
 				if (this.stagingBytes >= 32 * MB) await this.drain();
 			} else {
@@ -229,8 +232,8 @@ class Loader {
 				if (K % G !== 0) fmt = 'bf16';
 			}
 			if (fmt === 'bf16') {
-				const w = this.gpu.buffer(N * K * 2, names[0]);
-				this.weightBytes += w.size;
+				const w = this.pool.alloc(N * K * 2, names[0]);
+				this.weightBytes += refSize(w);
 				let off = 0;
 				for (let i = 0; i < names.length; i++) {
 					const bytes = await rawBytes(this.st, names[i]);
@@ -255,14 +258,14 @@ class Loader {
 				}
 				const { wBytes, sBytes } = weightBytesFor(N, K, q, G);
 				const doRepack = wantRepack(q, G, K);
-				const w = this.gpu.buffer(wBytes, names[0] + (doRepack ? '.q-raw' : '.q'));
-				const scales = this.gpu.buffer(sBytes, names[0] + (doRepack ? '.s-raw' : '.s'));
+				const w = doRepack ? this.gpu.buffer(wBytes, names[0] + '.q-raw') : this.pool.alloc(wBytes, names[0] + '.q');
+				const scales = doRepack ? this.gpu.buffer(sBytes, names[0] + '.s-raw') : this.pool.alloc(sBytes, names[0] + '.s');
 				const prog = new Program();
 				this.ops.quantize(prog, src, w, scales, N * K, q, G);
 				if (doRepack) {
-					lin = this.repackQ8(prog, names[0], w, scales, N, K, repack!);
+					lin = this.repackQ8(prog, names[0], w as GPUBuffer, scales as GPUBuffer, N, K, repack!);
 				} else {
-					this.weightBytes += w.size + scales.size;
+					this.weightBytes += refSize(w) + refSize(scales);
 					lin = { fmt: q, N, K, G, w, scales };
 				}
 				this.submit(prog);
@@ -301,9 +304,9 @@ class Loader {
 	): Linear {
 		const tileN = repack.tn * repack.wgX;
 		const nTiles = Math.ceil(N / tileN);
-		const w = this.gpu.buffer(nTiles * (K / 16) * tileN * 16, name + '.qr');
-		const scales = this.gpu.buffer(nTiles * (K / 64) * tileN * 4, name + '.sr');
-		this.weightBytes += w.size + scales.size;
+		const w = this.pool.alloc(nTiles * (K / 16) * tileN * 16, name + '.qr');
+		const scales = this.pool.alloc(nTiles * (K / 64) * tileN * 4, name + '.sr');
+		this.weightBytes += refSize(w) + refSize(scales);
 		this.ops.repackQ8(prog, wRaw, sRaw, w, scales, N, K, repack.tn, repack.wgX);
 		this.staging.push(wRaw, sRaw);
 		this.stagingBytes += wRaw.size + sRaw.size;
@@ -639,6 +642,7 @@ export class Generator {
 	readonly stopFlags: GPUBuffer;
 	readonly tEmbs: GPUBuffer;
 	readonly schedule: ReturnType<typeof guidanceSchedule>;
+	readonly scheduleName: ScheduleName;
 	/** Stop flag + all flow steps for one patch; leaves the patch in x, patches[i], prefix_cond. */
 	readonly flowProgram: Program;
 	/** AR step: encode x, advance both LMs, update lm_h / res_h. */
@@ -690,6 +694,7 @@ export class Generator {
 			this.stopFlags = track(g.f32(this.maxPatches * B, 'stop'));
 			this.tEmbs = track(g.f32(steps * c.flow.hidden_size, 't_embs'));
 			this.schedule = guidanceSchedule(steps, scheduleName);
+			this.scheduleName = scheduleName;
 			[this.flowProgram, this.arProgram] = m.ops.withArena(this.arena, () => this.recordPatch(track));
 		} catch (e) {
 			this.destroy();

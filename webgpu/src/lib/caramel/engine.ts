@@ -170,6 +170,20 @@ export class CaramelEngine {
 	/** Cap cached generator KV slots (cacheLen * batchSize) to avoid VRAM spikes on long batched prompts. */
 	private static MAX_GEN_SLOTS = 4096;
 
+	/**
+	 * KV slots a line needs: the smallest power of two (at least 64) that holds the prefix, `cap`
+	 * patches and the same 4-slot margin as `limits()`, never more than `limits().cacheLen`.
+	 * `limits()` keeps caramel.py's 512-slot floor, which only feeds `cap` when the cache would
+	 * pass max_length; the KV cache itself can be smaller. Attention reads only the filled slots
+	 * (and the cache length is only a stride), so any cache that holds the line gives the same
+	 * values, bit for bit.
+	 */
+	static kvSlots(prefixLen: number, cap: number, cacheLen: number): number {
+		let n = 64;
+		while (n < prefixLen + cap + 4) n *= 2;
+		return Math.min(n, cacheLen);
+	}
+
 	generator(
 		cacheLen: number,
 		steps: number,
@@ -177,13 +191,27 @@ export class CaramelEngine {
 		batchSize = 1,
 		l11Prune = this.perf.l11Prune
 	): Generator {
-		const key = `${cacheLen}:${steps}:${schedule}:${batchSize}:${l11Prune}`;
-		let g = this.gens.get(key);
-		if (g) {
+		const sameShape = (gen: Generator) =>
+			gen.steps === steps && gen.scheduleName === schedule && gen.batchSize === batchSize && gen.l11Prune === l11Prune;
+		// A cached generator with at least `cacheLen` slots computes the same values (see kvSlots):
+		// reuse the smallest such one rather than allocating another.
+		let hit: [string, Generator] | null = null;
+		for (const e of this.gens) {
+			if (sameShape(e[1]) && e[1].cacheLen >= cacheLen && (!hit || e[1].cacheLen < hit[1].cacheLen)) hit = e;
+		}
+		if (hit) {
 			// Refresh LRU position.
-			this.gens.delete(key);
-			this.gens.set(key, g);
-			return g;
+			this.gens.delete(hit[0]);
+			this.gens.set(hit[0], hit[1]);
+			return hit[1];
+		}
+		const key = `${cacheLen}:${steps}:${schedule}:${batchSize}:${l11Prune}`;
+		// Smaller generators of the same shape are superseded by this one.
+		for (const [k, gen] of [...this.gens]) {
+			if (sameShape(gen)) {
+				gen.destroy();
+				this.gens.delete(k);
+			}
 		}
 		const newSlots = cacheLen * batchSize;
 		const usedSlots = () => {
@@ -196,7 +224,7 @@ export class CaramelEngine {
 			this.gens.get(oldestKey)!.destroy();
 			this.gens.delete(oldestKey);
 		}
-		g = new Generator(this.model, cacheLen, steps, schedule, batchSize, l11Prune);
+		const g = new Generator(this.model, cacheLen, steps, schedule, batchSize, l11Prune);
 		this.gens.set(key, g);
 		return g;
 	}
@@ -257,7 +285,7 @@ export class CaramelEngine {
 			};
 			return;
 		}
-		const gen = this.generator(cacheLen, steps, schedule, 1, l11Prune);
+		const gen = this.generator(CaramelEngine.kvSlots(prefixLen, cap, cacheLen), steps, schedule, 1, l11Prune);
 		await gen.buildTables();
 		if (req.signal?.aborted) {
 			const t1 = performance.now();
@@ -446,7 +474,7 @@ export class CaramelEngine {
 			yield emptyDone();
 			return;
 		}
-		const gen = this.generator(cacheLen, steps, schedule, B, l11Prune);
+		const gen = this.generator(CaramelEngine.kvSlots(prefixLen, cap, cacheLen), steps, schedule, B, l11Prune);
 		await gen.buildTables();
 		if (req.signal?.aborted) {
 			yield emptyDone();

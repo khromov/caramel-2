@@ -1,4 +1,4 @@
-import { Gpu, Program, UniformArena, view, type VocMode } from './gpu';
+import { Gpu, Program, SlabPool, UniformArena, refSize, view, type VocMode } from './gpu';
 import { Ops, type Linear } from './ops';
 import {
 	f32ToBf16,
@@ -110,6 +110,14 @@ export class Vocoder {
 			weightBytes += b.size;
 			return b;
 		};
+		/** Linear weights and scales go to slabs (see SlabPool); the small per-channel f32 params stay separate. */
+		const pool = new SlabPool(gpu, 'voc-weights');
+		const uploadW = (data: ArrayBufferView, label: string) => {
+			const b = pool.alloc(data.byteLength, label);
+			gpu.write(b, 0, data);
+			weightBytes += refSize(b);
+			return b;
+		};
 		const up = async (name: string) => upload(await f(name), name);
 		/** A weight the checkpoint already stores pre-quantized (or as bf16): its bytes go to the GPU as they are. */
 		const loadDirect = async (name: string, bias?: GPUBuffer): Promise<Linear | null> => {
@@ -125,8 +133,8 @@ export class Vocoder {
 				if (sb.byteLength !== sBytes) throw new Error(`${name}_scale: expected ${sBytes} scale bytes, got ${sb.byteLength}`);
 				loaded += wb.byteLength + sb.byteLength;
 				progress?.(loaded, total);
-				const w = upload(wb, `${name}.q`);
-				const scales = upload(sb, `${name}.s`);
+				const w = uploadW(wb, `${name}.q`);
+				const scales = uploadW(sb, `${name}.s`);
 				return bias ? { fmt: pq.fmt, N, K, G: pq.G, w, scales, bias } : { fmt: pq.fmt, N, K, G: pq.G, w, scales };
 			}
 			if (t.dtype === 'BF16') {
@@ -138,7 +146,7 @@ export class Vocoder {
 				if (wb.byteLength !== N * K * 2) throw new Error(`${name}: expected ${N * K * 2} bf16 bytes, got ${wb.byteLength}`);
 				loaded += wb.byteLength;
 				progress?.(loaded, total);
-				const w = upload(wb, name);
+				const w = uploadW(wb, name);
 				return bias ? { fmt: 'bf16', N, K, w, bias } : { fmt: 'bf16', N, K, w };
 			}
 			return null;
@@ -156,7 +164,7 @@ export class Vocoder {
 			bias?: GPUBuffer
 		): Promise<Linear> => {
 			if (mode === 'baseline' || (!repackTile && mode === 'f32_repack')) {
-				return { fmt: 'f32', N, K, w: upload(raw, label), bias };
+				return { fmt: 'f32', N, K, w: uploadW(raw, label), bias };
 			}
 			const tn = 4;
 			const wgX = 8;
@@ -170,8 +178,8 @@ export class Vocoder {
 					: nTiles * (K / 4) * tileN * 8
 				: nTiles * (K / 4) * tileN * 16;
 			const src = gpu.upload(raw, 'voc_tmp');
-			const dst = gpu.buffer(dstBytes, label);
-			weightBytes += dst.size;
+			const dst = pool.alloc(dstBytes, label);
+			weightBytes += refSize(dst);
 			const arena = new UniformArena(gpu);
 			const prog = new Program();
 			try {
@@ -211,7 +219,7 @@ export class Vocoder {
 			}
 			const bf16 = f32ToBf16(data);
 			if (target === 'bf16') {
-				const w = upload(bf16, name);
+				const w = uploadW(bf16, name);
 				return bias ? { fmt: 'bf16', N, K, w, bias } : { fmt: 'bf16', N, K, w };
 			}
 			const src = gpu.buffer(N * K * 2, 'q-staging');
@@ -219,9 +227,9 @@ export class Vocoder {
 			stagingBytes += src.size;
 			gpu.write(src, 0, bf16);
 			const { wBytes, sBytes } = weightBytesFor(N, K, target, G);
-			const w = gpu.buffer(wBytes, `${name}.q`);
-			const scales = gpu.buffer(sBytes, `${name}.s`);
-			weightBytes += w.size + scales.size;
+			const w = pool.alloc(wBytes, `${name}.q`);
+			const scales = pool.alloc(sBytes, `${name}.s`);
+			weightBytes += refSize(w) + refSize(scales);
 			const prog = new Program();
 			ops.quantize(prog, src, w, scales, N * K, target, G);
 			const enc = gpu.device.createCommandEncoder();
