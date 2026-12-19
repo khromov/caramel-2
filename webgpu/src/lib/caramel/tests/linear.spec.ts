@@ -628,3 +628,49 @@ describe('rmsnorm / siluMul fused with the SDOT quantiser are bit-identical', ()
 		});
 	}
 });
+
+describe('direct q4a/q3a kernels with offset / strided x views match tiledWGSL', () => {
+	// [label, fmt, G, M, N, K, x row stride, x element offset, repack tn]. The model reads x at an offset,
+	// e.g. the prefill fusion over rows(view(encOut, 2H), off); 4-aligned views take the direct kernels,
+	// others fall back to tiledWGSL. The last case is a real flow-decoder shape (o_proj, repacked).
+	const cases: [string, 'q4a' | 'q3a', number, number, number, number, number, number, number][] = [
+		['M=4 rows at an offset', 'q4a', 32, 4, 192, 512, 512, 3 * 512, 4],
+		['M=20 strided + offset', 'q3a', 64, 20, 128, 1024, 2048, 64, 0],
+		['M=5 strided + offset', 'q4a', 64, 5, 96, 512, 1024, 512, 2],
+		['M=1 at an offset', 'q4a', 32, 1, 320, 1024, 1024, 2 * 1024, 0],
+		['M=1 q3a at an offset', 'q3a', 64, 1, 100, 512, 512, 512, 0],
+		['M=4 unaligned (tiled fallback)', 'q4a', 32, 4, 64, 256, 258, 2, 0],
+		['flow o_proj M=88 (repacked)', 'q4a', 32, 88, 1024, 2048, 2048, 0, 2]
+	];
+	for (const [label, fmt, G, M, N, K, xs, xo, tn] of cases) {
+		it(label, async () => {
+			const q = quantize(toBf16(rand(N * K, N + K + M)), N, K, fmt, G);
+			const lin: Linear = { fmt, N, K, G, w: gpu.upload(q.words), scales: gpu.upload(q.scales), bias: gpu.upload(rand(N, 5)) };
+			const xbuf = gpu.upload(rand(xo + M * xs, 41));
+			const y0 = rand(M * N, 43);
+			const runWith = async (o: Ops, l: Linear) => {
+				const ybuf = gpu.upload(y0);
+				const prog = new Program();
+				o.linear(prog, { buf: xbuf, stride: xs, off: xo }, l, view(ybuf, N), M, { act: 'silu', acc: true });
+				await prog.run(gpu);
+				return gpu.readF32(ybuf, M * N);
+			};
+			const tiledOps = new Ops(gpu, { lowBit: 'tiled' });
+			const directOps = new Ops(gpu, { lowBit: 'direct' });
+			try {
+				const want = await runWith(tiledOps, lin);
+				expect(sameBits(await runWith(directOps, lin), want)).toBe(0);
+				if (tn) {
+					const rb = lowBitRepackBytes(N, K, G, tn);
+					const cpu = repackLowBitCpu(q.words, q.scales as Uint32Array, N, K, G, tn);
+					const rep: Linear = { ...lin, w: gpu.upload(cpu.w), scales: gpu.upload(cpu.s), repack: { tn, wgX: 16 } };
+					expect(rb.wBytes).toBe(cpu.w.byteLength);
+					expect(sameBits(await runWith(directOps, rep), want)).toBe(0);
+				}
+			} finally {
+				tiledOps.destroy();
+				directOps.destroy();
+			}
+		});
+	}
+});
