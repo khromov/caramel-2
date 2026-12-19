@@ -38,7 +38,7 @@ jobs:
       - name: Build static site
         run: npm run build
       - name: Unit tests (all specs except the WebGPU kernel suite)
-        run: npx vitest run --reporter=verbose $(git ls-files 'src/*.spec.ts' 'src/*.test.ts' | grep -v 'linear\.spec\.ts$')
+        run: npx vitest run --reporter=verbose $(git ls-files 'src/*.spec.ts' 'src/*.test.ts' | grep -vx 'src/lib/caramel/tests/linear.spec.ts')
 
   # The built app in headless Chromium with ?mock (stand-in engine: no GPU, no model download).
   # The full e2e test (page.svelte.e2e.ts) needs real Chrome, a GPU and 2.4 GB from Hugging Face.
@@ -94,7 +94,9 @@ jobs:
           sudo apt-get install -y -q --no-install-recommends mesa-vulkan-drivers libvulkan1
       - name: Install dependencies
         run: npm ci
-      - name: Show the WebGPU adapter
+      # Fails unless lavapipe gives exactly the subgroup width this leg is for (vector bits / 32) and the
+      # features the kernel tests gate on: otherwise those tests would skip and the job stay green.
+      - name: Check the WebGPU adapter
         run: |
           lscpu | grep 'Model name'
           node --input-type=module -e "
@@ -108,6 +110,15 @@ jobs:
             subgroupMinSize: i.subgroupMinSize, subgroupMaxSize: i.subgroupMaxSize, isFallbackAdapter: i.isFallbackAdapter });
           console.log('features:', [...a.features].sort().join(' '));
           console.log('wgsl:', [...gpu.wgslLanguageFeatures].sort().join(' '));
+          const sg = Number(process.env.LP_NATIVE_VECTOR_WIDTH) / 32;
+          const bad = [
+            i.vendor !== 'mesa' && 'vendor is not mesa (lavapipe)',
+            (i.subgroupMinSize !== sg || i.subgroupMaxSize !== sg) && 'subgroup size is not ' + sg,
+            !a.features.has('shader-f16') && 'no shader-f16',
+            !a.features.has('subgroups') && 'no subgroups',
+            !gpu.wgslLanguageFeatures.has('packed_4x8_integer_dot_product') && 'no packed_4x8_integer_dot_product'
+          ].filter(Boolean);
+          if (bad.length) { console.error('Unexpected adapter: ' + bad.join('; ')); process.exit(1); }
           process.exit(0);
           "
       - name: Kernel tests vs CPU reference
