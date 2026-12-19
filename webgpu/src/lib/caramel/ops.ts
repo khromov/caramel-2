@@ -1,4 +1,4 @@
-import { Gpu, Program, UniformArena, type Grid, type PerfOpts, type Q8Mode, type View, type VocMode } from './gpu';
+import { Gpu, Program, UniformArena, type Grid, type LowBitMode, type PerfOpts, type Q8Mode, type View, type VocMode } from './gpu';
 import * as K from './kernels';
 import type { QuantFmt } from './quant';
 import * as KF from './kernels_fast';
@@ -45,6 +45,7 @@ export class Ops {
 	readonly pos: GPUBuffer;
 	readonly vocMode: VocMode;
 	readonly q8Mode: Q8Mode;
+	readonly lowBit: LowBitMode;
 	/** Tuning knobs for the skinny linear kernel (rows per thread by M). */
 	rpt = (M: number) => (M === 1 ? 4 : 2);
 
@@ -66,6 +67,7 @@ export class Ops {
 		this.part = gpu.f32(Ops.PART_FLOATS, 'splitk_part');
 		this.vocMode = perf.vocMode ?? 'baseline';
 		this.q8Mode = perf.q8Mode ?? 'baseline';
+		this.lowBit = perf.lowBit ?? 'tiled';
 	}
 
 	destroy(): void {
@@ -330,6 +332,10 @@ export class Ops {
 			}
 		}
 
+		// ---- q4a / q3a direct kernels (bit-identical to tiledWGSL) ----
+		if ((lin.fmt === 'q4a' || lin.fmt === 'q3a') && M >= 2 && this.lowBitDirect(prog, x, lin, y, M, act, acc, label, o.fsqScale)) return;
+		if (lin.repack) throw new Error(`${label}: repacked ${lin.fmt} weights need the direct low-bit kernel at M >= 2`);
+
 		// ---- Baseline path (bf16 / q4 / f32<=32 / q8 baseline) ----
 		const baseFmt = lin.fmt as K.WFmt;
 		if (M >= 2) {
@@ -348,6 +354,60 @@ export class Ops {
 		if (lin.scales) b.push(lin.scales);
 		if (lin.bias) b.push(lin.bias);
 		this.d(prog, code, label, b, [ceil(lin.N, K.GROUPS * RPT), ceil(M, MT), 1]);
+	}
+
+	/**
+	 * q4a / q3a at M >= 2 with `lowBitDirectWGSL`: the same split-K (Ops.tileShape), partial sums,
+	 * reduce and epilogue as `tiled`, so the output bits match it. Returns false when the direct
+	 * kernel does not apply (then `tiled` runs); repacked weights always take it.
+	 */
+	private lowBitDirect(prog: Program, x: View, lin: Linear, y: View, M: number, act: K.Act, acc: boolean, label: string, fsqScale?: number): boolean {
+		const fmt = lin.fmt as 'q4a' | 'q3a';
+		const aligned = x.stride % 4 === 0 && x.off % 4 === 0 && lin.K % 32 === 0;
+		if (!lin.repack && (this.lowBit !== 'direct' || M > 32 || !aligned)) return false;
+		if (!aligned) throw new Error(`${label}: repacked ${fmt} needs 4-aligned x and K % 32 == 0`);
+		const maxWg = this.gpu.device.limits.maxComputeWorkgroupStorageSize;
+		const { splits, kPer } = Ops.tileShape(M, lin.N, lin.K, this.targetWgs, maxWg);
+		const split = splits > 1;
+		if (split && splits * M * lin.N > Ops.PART_FLOATS) throw new Error(`${label}: split-K scratch too small`);
+		let tm: number, tn: number, wgX: number, wgY: number;
+		if (lin.repack) {
+			tn = lin.repack.tn;
+			wgX = 16;
+			tm = tn >= 4 ? 4 : 8;
+			wgY = Math.min(tn >= 4 ? 8 : 4, ceil(M, tm));
+		} else if (M <= 4) {
+			tm = M;
+			tn = 1;
+			wgX = 64;
+			wgY = 1;
+		} else {
+			tm = 4;
+			tn = 2;
+			wgX = 32;
+			wgY = ceil(M, tm);
+		}
+		const code = KF.lowBitDirectWGSL({ fmt, G: lin.G!, tm, tn, wgX, wgY, repack: !!lin.repack, split, bias: !!lin.bias, act, acc, fsqScale });
+		const u = this.arena.alloc([M, lin.N, lin.K, x.stride, x.off, y.stride, y.off, kPer]);
+		const b: (GPUBuffer | GPUBufferBinding)[] = [u, x.buf, lin.w, split ? this.part : y.buf, lin.scales!];
+		if (lin.bias && !split) b.push(lin.bias);
+		this.d(prog, code, label, b, [ceil(lin.N, tn * wgX), ceil(M, tm * wgY), splits]);
+		if (split) {
+			const ur = this.arena.alloc([M, lin.N, splits, y.stride, y.off, 0, 0, 0]);
+			const rb: (GPUBuffer | GPUBufferBinding)[] = [ur, this.part, y.buf];
+			if (lin.bias) rb.push(lin.bias);
+			this.d(prog, K.splitReduceWGSL({ bias: !!lin.bias, act, acc, fsqScale }), `${label} reduce`, rb, [ceil(lin.N, 256), M, 1]);
+		}
+		return true;
+	}
+
+	/** Tile-interleave row-major q4a words + scales for the repacked direct kernel (see repackLowBitWGSL). */
+	repackLowBit(prog: Program, srcW: GPUBuffer, srcS: GPUBuffer, dstW: GPUBuffer, dstS: GPUBuffer, N: number, Kval: number, G: number, tn: number) {
+		const tileN = tn * 16;
+		const nT = ceil(N, tileN);
+		const total = Math.max(nT * (Kval / 8) * tileN, nT * (Kval / G) * tileN);
+		const u = this.arena.alloc([N, Kval / 8, Kval / G, tn, nT, 0, 0, 0]);
+		this.d(prog, KF.repackLowBitWGSL, 'repack_lowbit', [u, srcW, dstW, srcS, dstS], grid1(total, 64));
 	}
 
 	/** Pick tile shape and split-K for an M x N x K product. */
