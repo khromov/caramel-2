@@ -4,7 +4,8 @@
 
 - **Shipped formats**: int8 (`q8`), `q4_k_m` and `q4_k_s`, plus the `bf16` original. Uniform `q4` is no longer offered by the app or `caramel.py --quant`; it stays in the eval scripts as a baseline.
 - **Published weights**: [`skhromov/caramel-2-q4_k_m`](https://huggingface.co/skhromov/caramel-2-q4_k_m) (`0904ea14`) and [`skhromov/caramel-2-q4_k_s`](https://huggingface.co/skhromov/caramel-2-q4_k_s) (`f0be5f4e`). `hub.ts` loads them as stored: 1.12 GB / 0.88 GB downloads instead of the 2.4 GB original.
-- **Default format**: int8, unless `navigator.deviceMemory` (nearest power of two in GiB, capped at 8) reports 4 (`q4_k_m`; phones with roughly 3–6 GB, e.g. Pixel 6a) or 2 or less (`q4_k_s`). A format the user loaded before wins.
+- **Default format**: int8, unless `navigator.deviceMemory` (nearest power of two in GiB, capped at 8) reports 2 (`q4_k_m`) or 1 or less (`q4_k_s`); 4 and up (e.g. a 6 GB Pixel 6a) stays int8. A format the user loaded before wins.
+- **Mobile speed**: on a Pixel 6a (7 steps, best of 4, same seed) one 4.16 s line takes 26 s in `q8`, 39 s in `q4_k_m` and 117 s in `q4_k_s`. PR #2's phone fast paths (sdot int8 matmuls, f16 vocoder) do not cover `q4a`/`q3a` or the `q8` vocoder yet; on desktop (M3) the three formats run at about the same speed.
 - **After merging the safe perf stack (PR #2)** the `bf16` and `q8` formats use an f16 vocoder (87 MiB instead of 174.5 MiB f32) on GPUs with `shader-f16`. GPU memory once loaded (M3): `bf16` 1936 MiB, `q8` 1097 MiB, `q4_k_m` 815 MiB, `q4_k_s` 584 MiB. The tables below were measured before that merge.
 - **Tuned vs held-out cases**: the presets were tuned on the 3 fixture cases, so the "Fixture DTW" rows are in-sample. Split of the 8-case free-run DTW mel vs WebGPU `bf16` (recomputed from the saved WAVs):
 

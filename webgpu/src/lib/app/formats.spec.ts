@@ -12,8 +12,8 @@ describe('recommendedFormat', () => {
 		expect(recommendedFormat(0.25)).toBe('q4_k_s');
 		expect(recommendedFormat(0.5)).toBe('q4_k_s');
 		expect(recommendedFormat(1)).toBe('q4_k_s');
-		expect(recommendedFormat(2)).toBe('q4_k_s');
-		expect(recommendedFormat(4)).toBe('q4_k_m');
+		expect(recommendedFormat(2)).toBe('q4_k_m');
+		expect(recommendedFormat(4)).toBe('q8');
 		expect(recommendedFormat(8)).toBe('q8');
 		expect(recommendedFormat(32)).toBe('q8');
 	});
