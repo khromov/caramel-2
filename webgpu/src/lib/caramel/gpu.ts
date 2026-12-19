@@ -35,13 +35,15 @@ export interface PerfOpts {
 	/**
 	 * Run bf16 linears that would take tiledWGSL (M >= 2) on the shared direct kernel
 	 * (`directLinearWGSL`): the same arithmetic in the same order (bit-identical), without workgroup
-	 * memory. Default: on for PowerVR only (2-9x faster there; on Apple M3 0.83-1.02x at M = 22 / 88).
+	 * memory. Default: on for PowerVR (2-9x faster there) and for Apple GPUs without subgroups (Safari;
+	 * 10-40x on the vocoder's 32 x 32 layers on an A13). Off on Apple with subgroups (Chrome on an M3:
+	 * 0.83-1.02x at M = 22 / 88).
 	 */
 	bf16Direct?: boolean;
 	/**
 	 * Run q8 linears that would take tiledWGSL (M = 2..4 on GPUs without subgroups, every M >= 2 with
 	 * q8Mode baseline) on the shared direct kernel (`directLinearWGSL`), bit-identical. Default: on
-	 * for PowerVR only.
+	 * for PowerVR and for Apple GPUs without subgroups (Safari; 2.7-5x per layer at M = 4 on an A13).
 	 */
 	q8Direct?: boolean;
 	l11Prune?: boolean;
@@ -60,6 +62,10 @@ export function defaultPerfOpts(gpu: Gpu): Required<PerfOpts> {
 	// Imagination PowerVR (Pixel 10 Pro, D-Series: vendor 'img-tec'). The kernels gated on it were
 	// measured only there; every other GPU keeps the kernels it ran before.
 	const powervr = vendor.includes('img-tec') || vendor.includes('imagination');
+	// Apple GPUs where WebGPU exposes no subgroups (Safari; measured on an iPhone SE / A13). With
+	// subgroups (Chrome on Apple silicon) q8 at M <= 4 takes the subgroup kernels instead, and bf16
+	// stays on tiledWGSL, which measured as fast or faster on an M3.
+	const appleNoSg = vendor.includes('apple') && !gpu.subgroups;
 	return {
 		vocMode: gpu.f16 ? 'f16_repack' : 'f32_repack',
 		q8Mode:
@@ -69,8 +75,8 @@ export function defaultPerfOpts(gpu: Gpu): Required<PerfOpts> {
 					? 'f16_sg'
 					: 'baseline',
 		lowBit: defaultLowBit(vendor),
-		bf16Direct: powervr,
-		q8Direct: powervr,
+		bf16Direct: powervr || appleNoSg,
+		q8Direct: powervr || appleNoSg,
 		l11Prune: true,
 		pipelineSync: true
 	};

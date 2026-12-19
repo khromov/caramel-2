@@ -202,10 +202,14 @@ describe('fast safe Z2/Z3 kernels', () => {
 		const dev = (overrides: Partial<Gpu>) => ({ f16: false, subgroups: false, subgroupSize: 0, sdot: false, info: { vendor: '' }, ...overrides }) as Gpu;
 		const pvr = dev({ f16: true, subgroups: false, sdot: true, info: { vendor: 'img-tec' } as GPUAdapterInfo });
 		expect(defaultPerfOpts(pvr)).toMatchObject({ q8Mode: 'f16_sg', bf16Direct: true, q8Direct: true });
-		// Other vendors only when asked for.
-		const apple = dev({ f16: true, info: { vendor: 'apple' } as GPUAdapterInfo });
+		// Apple without subgroups (Safari) takes them too; Apple with subgroups (Chrome) and other vendors only when asked for.
+		const appleSafari = dev({ f16: true, info: { vendor: 'apple' } as GPUAdapterInfo });
+		expect(resolvePerfOpts(appleSafari)).toMatchObject({ q8Mode: 'f16_sg', bf16Direct: true, q8Direct: true });
+		const apple = dev({ f16: true, subgroups: true, subgroupSize: 32, info: { vendor: 'apple' } as GPUAdapterInfo });
 		expect(resolvePerfOpts(apple)).toMatchObject({ bf16Direct: false, q8Direct: false });
 		expect(resolvePerfOpts(apple, { bf16Direct: true, q8Direct: true }).bf16Direct).toBe(true);
+		const nvidia = dev({ f16: true, info: { vendor: 'nvidia' } as GPUAdapterInfo });
+		expect(resolvePerfOpts(nvidia)).toMatchObject({ bf16Direct: false, q8Direct: false });
 	});
 
 	it('resolvePerfOpts reports the modes that actually run', () => {
