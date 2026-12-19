@@ -168,3 +168,32 @@ describe.skipIf(!haveWeights)(`WebGPU runtime (${FORMAT}) vs MLX`, () => {
 		}
 	}, 900_000);
 });
+
+describe.skipIf(!haveWeights)(`lowMemory caching (${FORMAT})`, () => {
+	let lm: CaramelEngine;
+	beforeAll(async () => {
+		lm = await CaramelEngine.load(await webgpu(), await engineSources(), { format: FORMAT, lowMemory: true });
+	}, 900_000);
+	afterAll(() => lm?.destroy());
+
+	it('alternating best-of-4 / best-of-1 takes rebuild the one cached generator without growing memory or changing audio', async () => {
+		// With lowMemory the engine keeps one generator, so every switch drops the other one (with its
+		// KV allocation, vocoder programs and their uniforms) and builds it again.
+		const req = { text: 'Hi there.', voice: 'caramel-2-female', style: 'normal' as const, seed: 697, steps: 7 };
+		const live: Record<number, number[]> = { 1: [], 4: [] };
+		const audio: Record<number, Float32Array[]> = { 1: [], 4: [] };
+		for (let i = 0; i < 10; i++) {
+			const bestOf = i % 2 === 0 ? 4 : 1;
+			const r = await lm.speak({ ...req, bestOf });
+			await lm.gpu.device.queue.onSubmittedWorkDone();
+			live[bestOf].push(lm.memoryStats().liveBytes);
+			audio[bestOf].push(r.audio);
+		}
+		console.log(`[lowMemory] liveBytes best-of-4: ${live[4].join(', ')}; best-of-1: ${live[1].join(', ')}`);
+		for (const b of [1, 4]) {
+			// After the first take of each kind (lazy one-time buffers), memory is flat.
+			for (const v of live[b].slice(2)) expect(v).toBe(live[b][1]);
+			for (const a of audio[b].slice(1)) expect(new Uint8Array(a.buffer)).toEqual(new Uint8Array(audio[b][0].buffer));
+		}
+	}, 900_000);
+});

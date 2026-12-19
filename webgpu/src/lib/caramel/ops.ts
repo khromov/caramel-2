@@ -1,4 +1,4 @@
-import { Gpu, Program, UniformArena, type Grid, type LowBitMode, type PerfOpts, type Q8Mode, type View, type VocMode } from './gpu';
+import { Gpu, Program, UniformArena, type BufRef, type Grid, type LowBitMode, type PerfOpts, type Q8Mode, type View, type VocMode } from './gpu';
 import * as K from './kernels';
 import type { QuantFmt } from './quant';
 import * as KF from './kernels_fast';
@@ -10,12 +10,13 @@ export interface Linear {
 	fmt: LinearFmt;
 	N: number;
 	K: number;
-	w: GPUBuffer;
+	/** Weights: a buffer of their own, or a range of a shared slab (SlabPool). */
+	w: BufRef;
 	/** Per-group scales for q8/q4 (f32) or packed 2xf16 (scale, min) for q4a/q3a, [N, K / G]. */
-	scales?: GPUBuffer;
+	scales?: BufRef;
 	G?: number;
 	/** f32 bias [N]. */
-	bias?: GPUBuffer;
+	bias?: BufRef;
 	/** Set when W (and scales) were repacked into coalesced [ceil(N, tn*wgX), ..., tn, wgX] layout. */
 	repack?: { tn: number; wgX: number };
 }
@@ -51,9 +52,12 @@ export class Ops {
 	/** Tuning knobs for the skinny linear kernel (rows per thread by M). */
 	rpt = (M: number) => (M === 1 ? 4 : 2);
 
-	/** Shared split-K partial sums (ops run in order, so one buffer serves them all). */
-	private part: GPUBuffer;
-	private static PART_FLOATS = 4 * 1024 * 1024;
+	/**
+	 * Shared split-K partial sums (ops run in order, so one buffer serves them all). Sized to the
+	 * largest split linear recorded so far (well under 1M floats for this model), not a fixed 16 MiB.
+	 */
+	private part: GPUBuffer | null = null;
+	private static PART_MAX_FLOATS = 4 * 1024 * 1024;
 	/** Shared dynamic int8 X buffers for SDOT kernels (ops run sequentially). */
 	private xq: GPUBuffer | null = null;
 	private xs: GPUBuffer | null = null;
@@ -66,7 +70,6 @@ export class Ops {
 		this.gpu = gpu;
 		this.arena = new UniformArena(gpu);
 		this.pos = gpu.buffer(16, 'pos');
-		this.part = gpu.f32(Ops.PART_FLOATS, 'splitk_part');
 		this.vocMode = perf.vocMode ?? 'baseline';
 		this.q8Mode = perf.q8Mode ?? 'baseline';
 		this.lowBit = perf.lowBit ?? 'tiled';
@@ -84,7 +87,10 @@ export class Ops {
 		for (const b of this.retired) this.gpu.release(b);
 		this.retired = [];
 		this.gpu.release(this.pos);
-		this.gpu.release(this.part);
+		if (this.part) {
+			this.gpu.release(this.part);
+			this.part = null;
+		}
 		this.arena.destroy();
 	}
 
@@ -100,6 +106,19 @@ export class Ops {
 			this.xs = this.gpu.buffer(Math.max(needS, 128 * 128 * 4), 'sdot_xs');
 		}
 		return { xq: this.xq, xs: this.xs };
+	}
+
+	/** The split-K partials buffer, grown (geometrically) to hold `floats`. */
+	private ensurePart(floats: number, label: string): GPUBuffer {
+		if (floats > Ops.PART_MAX_FLOATS) throw new Error(`${label}: split-K scratch too small`);
+		if (!this.part || this.part.size < floats * 4) {
+			// Programs recorded earlier still bind the old buffer, so it lives until destroy().
+			const prev = this.part;
+			if (prev) this.retired.push(prev);
+			const n = Math.min(Ops.PART_MAX_FLOATS, Math.max(floats, 64 * 1024, prev ? (2 * prev.size) / 4 : 0));
+			this.part = this.gpu.f32(n, 'splitk_part');
+		}
+		return this.part;
 	}
 
 	/** Run `fn` allocating uniforms from `arena` instead of the persistent arena. */
@@ -313,7 +332,7 @@ export class Ops {
 					const kPer = Math.ceil(kTiles / splits) * 32;
 					splits = Math.ceil(lin.K / kPer);
 					const split = splits > 1;
-					if (split && splits * M * lin.N > Ops.PART_FLOATS) throw new Error(`${label}: split-K scratch too small`);
+					const part = split ? this.ensurePart(splits * M * lin.N, label) : null;
 					const code = KF.q1TiledF16WGSL({
 						MQ,
 						useF16: this.gpu.f16,
@@ -324,12 +343,12 @@ export class Ops {
 						fsqScale: o.fsqScale
 					});
 					const u = this.arena.alloc([M, lin.N, lin.K, x.stride, x.off, y.stride, y.off, kPer]);
-					const b: (GPUBuffer | GPUBufferBinding)[] = [u, x.buf, lin.w, split ? this.part : y.buf, lin.scales!];
+					const b: (GPUBuffer | GPUBufferBinding)[] = [u, x.buf, lin.w, part ?? y.buf, lin.scales!];
 					if (lin.bias && !split) b.push(lin.bias);
 					this.d(prog, code, label, b, [nT, mT, splits]);
-					if (split) {
+					if (part) {
 						const ur = this.arena.alloc([M, lin.N, splits, y.stride, y.off, 0, 0, 0]);
-						const rb: (GPUBuffer | GPUBufferBinding)[] = [ur, this.part, y.buf];
+						const rb: (GPUBuffer | GPUBufferBinding)[] = [ur, part, y.buf];
 						if (lin.bias) rb.push(lin.bias);
 						this.d(prog, K.splitReduceWGSL({ bias: !!lin.bias, act, acc, fsqScale: o.fsqScale }), `${label} reduce`, rb, [ceil(lin.N, 256), M, 1]);
 					}
@@ -387,7 +406,7 @@ export class Ops {
 		const maxWg = this.gpu.device.limits.maxComputeWorkgroupStorageSize;
 		const { splits, kPer } = Ops.tileShape(M, lin.N, lin.K, this.targetWgs, maxWg);
 		const split = splits > 1;
-		if (split && splits * M * lin.N > Ops.PART_FLOATS) throw new Error(`${label}: split-K scratch too small`);
+		const part = split ? this.ensurePart(splits * M * lin.N, label) : null;
 		let tm: number, tn: number, wgX: number, wgY: number;
 		if (lin.repack) {
 			tn = lin.repack.tn;
@@ -407,12 +426,12 @@ export class Ops {
 		}
 		const code = KF.lowBitDirectWGSL({ fmt, G: lin.G!, tm, tn, wgX, wgY, repack: !!lin.repack, split, bias: !!lin.bias, act, acc, fsqScale });
 		const u = this.arena.alloc([M, lin.N, lin.K, x.stride, x.off, y.stride, y.off, kPer]);
-		const b: (GPUBuffer | GPUBufferBinding)[] = [u, x.buf, lin.w, split ? this.part : y.buf, lin.scales!];
+		const b: (GPUBuffer | GPUBufferBinding)[] = [u, x.buf, lin.w, part ?? y.buf, lin.scales!];
 		if (lin.bias && !split) b.push(lin.bias);
 		this.d(prog, code, label, b, [ceil(lin.N, tn * wgX), ceil(M, tm * wgY), splits]);
-		if (split) {
+		if (part) {
 			const ur = this.arena.alloc([M, lin.N, splits, y.stride, y.off, 0, 0, 0]);
-			const rb: (GPUBuffer | GPUBufferBinding)[] = [ur, this.part, y.buf];
+			const rb: (GPUBuffer | GPUBufferBinding)[] = [ur, part, y.buf];
 			if (lin.bias) rb.push(lin.bias);
 			this.d(prog, K.splitReduceWGSL({ bias: !!lin.bias, act, acc, fsqScale }), `${label} reduce`, rb, [ceil(lin.N, 256), M, 1]);
 		}
@@ -420,7 +439,7 @@ export class Ops {
 	}
 
 	/** Tile-interleave row-major q4a words + scales for the repacked direct kernel (see repackLowBitWGSL). */
-	repackLowBit(prog: Program, srcW: GPUBuffer, srcS: GPUBuffer, dstW: GPUBuffer, dstS: GPUBuffer, N: number, Kval: number, G: number, tn: number) {
+	repackLowBit(prog: Program, srcW: BufRef, srcS: BufRef, dstW: BufRef, dstS: BufRef, N: number, Kval: number, G: number, tn: number) {
 		const tileN = tn * 16;
 		const nT = ceil(N, tileN);
 		const total = Math.max(nT * (Kval / 8) * tileN, nT * (Kval / G) * tileN);
@@ -450,23 +469,23 @@ export class Ops {
 		const maxWg = this.gpu.device.limits.maxComputeWorkgroupStorageSize;
 		const { MQ, NO, nT, mT, splits, kPer } = Ops.tileShape(M, lin.N, lin.K, this.targetWgs, maxWg);
 		const split = splits > 1;
-		if (split && splits * M * lin.N > Ops.PART_FLOATS) throw new Error(`${label}: split-K scratch too small`);
+		const part = split ? this.ensurePart(splits * M * lin.N, label) : null;
 		const code = K.tiledWGSL({ fmt, bias: !!lin.bias, act, acc, split, MQ, NO, G: lin.G, fsqScale });
 		const u = this.arena.alloc([M, lin.N, lin.K, x.stride, x.off, y.stride, y.off, kPer]);
-		const b: (GPUBuffer | GPUBufferBinding)[] = [u, x.buf, lin.w, split ? this.part : y.buf];
+		const b: (GPUBuffer | GPUBufferBinding)[] = [u, x.buf, lin.w, part ?? y.buf];
 		if (lin.scales) b.push(lin.scales);
 		if (lin.bias && !split) b.push(lin.bias);
 		this.d(prog, code, label, b, [nT, mT, splits]);
-		if (split) {
+		if (part) {
 			const ur = this.arena.alloc([M, lin.N, splits, y.stride, y.off, 0, 0, 0]);
-			const rb: (GPUBuffer | GPUBufferBinding)[] = [ur, this.part, y.buf];
+			const rb: (GPUBuffer | GPUBufferBinding)[] = [ur, part, y.buf];
 			if (lin.bias) rb.push(lin.bias);
 			this.d(prog, K.splitReduceWGSL({ bias: !!lin.bias, act, acc, fsqScale }), `${label} reduce`, rb, [ceil(lin.N, 256), M, 1]);
 		}
 	}
 
 	/** Quantise a bf16 [N, K] buffer into words + scales (see quantizeWGSL). */
-	quantize(prog: Program, src: GPUBuffer, words: GPUBuffer, scales: GPUBuffer, nElems: number, fmt: QuantFmt, G: number) {
+	quantize(prog: Program, src: BufRef, words: BufRef, scales: BufRef, nElems: number, fmt: QuantFmt, G: number) {
 		const groups = nElems / G;
 		const u = this.arena.alloc([groups, 0, 0, 0]);
 		this.d(prog, K.quantizeWGSL(fmt, G), 'quantize', [u, src, words, scales], grid1(groups, 64));
@@ -475,8 +494,8 @@ export class Ops {
 	/** Repack/convert f32 [N, K] vocoder weights on GPU. */
 	repackVocoder(
 		prog: Program,
-		src: GPUBuffer,
-		dst: GPUBuffer,
+		src: BufRef,
+		dst: BufRef,
 		N: number,
 		Kval: number,
 		kind: 'f32_repack' | 'f16_direct' | 'f16_repack',
@@ -492,7 +511,7 @@ export class Ops {
 	}
 
 	/** Repack q8 [N, K] weights + scales into [ceil(N, tn*wgX), K/16, tn, wgX] layout. */
-	repackQ8(prog: Program, srcW: GPUBuffer, srcS: GPUBuffer, dstW: GPUBuffer, dstS: GPUBuffer, N: number, Kval: number, tn = 4, wgX = 16) {
+	repackQ8(prog: Program, srcW: BufRef, srcS: BufRef, dstW: BufRef, dstS: BufRef, N: number, Kval: number, tn = 4, wgX = 16) {
 		const tileN = tn * wgX;
 		const nTiles = ceil(N, tileN);
 		const total = nTiles * (Kval / 16) * tileN;
@@ -523,7 +542,7 @@ export class Ops {
 		L: number,
 		qDim: number,
 		kvh: number,
-		cache: { k: GPUBuffer; v: GPUBuffer },
+		cache: { k: BufRef; v: BufRef },
 		cacheLen: number,
 		pos: Pos
 	): void {
@@ -560,14 +579,14 @@ export class Ops {
 			past: number;
 			usePos: boolean;
 			qBatchStride?: number;
-			cache?: { k: GPUBuffer; v: GPUBuffer; len: number };
+			cache?: { k: BufRef; v: BufRef; len: number };
 		}
 	): void {
 		const qDim = a.H * 128;
 		const group = a.H / a.kvh;
 		const scale = 1 / Math.sqrt(128);
-		let k: { buf: GPUBuffer; s: number; o: number; b: number; h: number };
-		let v: { buf: GPUBuffer; s: number; o: number; b: number; h: number };
+		let k: { buf: BufRef; s: number; o: number; b: number; h: number };
+		let v: { buf: BufRef; s: number; o: number; b: number; h: number };
 		if (a.cache) {
 			const bStride = a.kvh * a.cache.len * 128;
 			k = { buf: a.cache.k, s: 128, o: 0, b: bStride, h: a.cache.len * 128 };

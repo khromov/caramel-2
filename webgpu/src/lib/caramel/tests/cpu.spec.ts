@@ -3,7 +3,8 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { Helpers } from '../helpers';
 import { encodeText, promptIds, type Style } from '../text';
-import { guidanceSchedule } from '../math';
+import { guidanceSchedule, ropeTables } from '../math';
+import { CaramelEngine } from '../engine';
 import { masterAudio } from '../master';
 import { medianDuration, normalizeRefVec, scoreCandidate, scoreCandidates } from '../score';
 import { decodeWav, encodeWav } from '../wav';
@@ -514,5 +515,44 @@ describe('runtime utilities', () => {
 		expect(() =>
 			resolvePrequantShape('bad', { dtype: 'U32', shape: [512, 191] }, { shape: [512, 32] }, { fmt: 'q3a', G: 64 })
 		).toThrow();
+	});
+});
+
+describe('generator sizing (KV slots, RoPE tables)', () => {
+	it('kvSlots is the smallest power of two >= 64 that holds prefix + cap + 4, capped at cacheLen', () => {
+		for (const prefixLen of [62, 70, 81, 120, 300, 700]) {
+			for (const cap of [10, 28, 124, 400, 1200]) {
+				// limits(): cacheLen = max(512, next power of two >= prefix + cap + 4), at most max_length 8192.
+				let cacheLen = 512;
+				while (cacheLen < prefixLen + cap + 4) cacheLen *= 2;
+				cacheLen = Math.min(cacheLen, 8192);
+				const n = CaramelEngine.kvSlots(prefixLen, cap, cacheLen);
+				expect(n & (n - 1)).toBe(0);
+				expect(n).toBeGreaterThanOrEqual(64);
+				expect(n).toBeLessThanOrEqual(cacheLen);
+				if (cacheLen >= prefixLen + cap + 4) expect(n).toBeGreaterThanOrEqual(prefixLen + cap + 4);
+				if (n > 64 && n < cacheLen) expect(n / 2).toBeLessThan(prefixLen + cap + 4);
+			}
+		}
+		// The 512 floor only matters for cap: a short line needs a 128-slot cache, the reference line 256.
+		expect(CaramelEngine.kvSlots(65, 28, 512)).toBe(128);
+		expect(CaramelEngine.kvSlots(81, 124, 512)).toBe(256);
+		expect(CaramelEngine.kvSlots(300, 400, 1024)).toBe(1024);
+	});
+
+	it('a RoPE table for the first n positions equals the first n rows of the max_length table', () => {
+		const short = Array.from({ length: 64 }, (_, i) => 1 + i * 0.37);
+		const long = Array.from({ length: 64 }, (_, i) => 1.5 + i * 0.91);
+		for (const [maxPos, origMaxPos] of [
+			[32768, 32768],
+			[131072, 4096]
+		]) {
+			const full = ropeTables(128, 10000, maxPos, origMaxPos, short, long, 8192);
+			for (const n of [64, 128, 256, 512, 4096]) {
+				const part = ropeTables(128, 10000, maxPos, origMaxPos, short, long, n);
+				expect(new Uint32Array(part.cos.buffer)).toEqual(new Uint32Array(full.cos.buffer, 0, n * 64));
+				expect(new Uint32Array(part.sin.buffer)).toEqual(new Uint32Array(full.sin.buffer, 0, n * 64));
+			}
+		}
 	});
 });

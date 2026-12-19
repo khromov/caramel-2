@@ -1,6 +1,8 @@
 /** Every linear-kernel path (baseline GEMV / tiled / split-K x bf16 / f32 / q8 / q4 / q4a / q3a, plus the fast safe Z2/Z3 kernels) vs a CPU reference. */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { defaultPerfOpts, Gpu, Program, resolvePerfOpts, view } from '../gpu';
+import { defaultPerfOpts, Gpu, Program, refBuffer, refOffset, resolvePerfOpts, SlabPool, view, type BufRef } from '../gpu';
+import { Loader } from '../model';
+import { memorySource, openSafetensors } from '../safetensors';
 import { Ops, type Linear } from '../ops';
 import { dequantize, quantize, unpack2x16float, weightBytesFor, type QuantFmt } from '../quant';
 import { lowBitGemvWGSL, lowBitRepackBytes, repackLowBitCpu } from '../kernels_fast';
@@ -671,6 +673,159 @@ describe('direct q4a/q3a kernels with offset / strided x views match tiledWGSL',
 				tiledOps.destroy();
 				directOps.destroy();
 			}
+		});
+	}
+});
+
+/** A safetensors file in memory holding the given bf16 tensors. */
+function bf16Safetensors(tensors: Record<string, { shape: number[]; data: Uint16Array }>): Uint8Array {
+	const header: Record<string, unknown> = {};
+	let off = 0;
+	for (const [name, t] of Object.entries(tensors)) {
+		header[name] = { dtype: 'BF16', shape: t.shape, data_offsets: [off, off + t.data.byteLength] };
+		off += t.data.byteLength;
+	}
+	let json = JSON.stringify(header);
+	while ((8 + json.length) % 8) json += ' ';
+	const out = new Uint8Array(8 + json.length + off);
+	new DataView(out.buffer).setBigUint64(0, BigInt(json.length), true);
+	out.set(new TextEncoder().encode(json), 8);
+	let o = 8 + json.length;
+	for (const t of Object.values(tensors)) {
+		out.set(new Uint8Array(t.data.buffer, t.data.byteOffset, t.data.byteLength), o);
+		o += t.data.byteLength;
+	}
+	return out;
+}
+
+const readRef = async (r: BufRef, bytes: number) => new Uint8Array(await gpu.read(refBuffer(r), bytes, refOffset(r)));
+
+describe('load-time staging ring and weight slabs', () => {
+	// Small tensors keep every staging upload under 4 MiB, so the Loader stages them in the
+	// StagingRing and places the weights in slabs. The reference quantises and repacks the same
+	// bf16 bytes with buffers of their own, as before either existed.
+	let fastOps: Ops;
+	beforeAll(() => {
+		fastOps = new Ops(gpu, resolvePerfOpts(gpu));
+	});
+	afterAll(() => fastOps?.destroy());
+
+	const loadCases: { label: string; fmt: QuantFmt | 'bf16'; G?: number; parts: number[]; K: number; lowBitTn?: number; sdotRepack?: boolean }[] = [
+		{ label: 'q4a G32, GPU low-bit repack, two fused parts', fmt: 'q4a', G: 32, parts: [96, 64], K: 256, lowBitTn: 4 },
+		{ label: 'q4a G64, GPU low-bit repack', fmt: 'q4a', G: 64, parts: [128], K: 512, lowBitTn: 2 },
+		{ label: 'q8 G64, sdot repack when supported', fmt: 'q8', G: 64, parts: [128, 64], K: 256, sdotRepack: true },
+		{ label: 'q3a G64, no repack', fmt: 'q3a', G: 64, parts: [96], K: 256 },
+		{ label: 'bf16', fmt: 'bf16', parts: [80], K: 128 }
+	];
+	for (const c of loadCases) {
+		it(c.label, async () => {
+			const N = c.parts.reduce((a, b) => a + b, 0);
+			const tensors: Record<string, { shape: number[]; data: Uint16Array }> = {};
+			c.parts.forEach((n, i) => (tensors[`w${i}`] = { shape: [n, c.K], data: toBf16(rand(n * c.K, 31 + i * 7 + c.K)) }));
+			const st = await openSafetensors(memorySource(bf16Safetensors(tensors)));
+			const names = Object.keys(tensors);
+			const repack = c.sdotRepack ? { tn: 4, wgX: 16 } : undefined;
+			gpu.device.pushErrorScope('validation');
+			const L = new Loader(gpu, fastOps, st, { name: 'test', linear: () => ({ fmt: c.fmt }) });
+			const lin = await L.linear(names, undefined, c.fmt === 'bf16' ? 'bf16' : { fmt: c.fmt, G: c.G }, repack, c.lowBitTn);
+			await L.finish();
+			await gpu.device.queue.onSubmittedWorkDone();
+			const err = await gpu.device.popErrorScope();
+			expect(err?.message ?? null).toBeNull();
+
+			// Reference: the same bf16 bytes through quantise (+ repack) in buffers of their own.
+			const all = new Uint16Array(N * c.K);
+			let o = 0;
+			for (const t of Object.values(tensors)) {
+				all.set(t.data, o);
+				o += t.data.length;
+			}
+			if (c.fmt === 'bf16') {
+				expect(lin.fmt).toBe('bf16');
+				expect(await readRef(lin.w, N * c.K * 2)).toEqual(new Uint8Array(all.buffer));
+				return;
+			}
+			const G = c.G!;
+			const { wBytes, sBytes } = weightBytesFor(N, c.K, c.fmt, G);
+			const src = gpu.upload(all);
+			const w = gpu.buffer(wBytes);
+			const sc = gpu.buffer(sBytes);
+			const prog = new Program();
+			fastOps.quantize(prog, src, w, sc, N * c.K, c.fmt, G);
+			let refW: BufRef = w;
+			let refS: BufRef = sc;
+			let bytesW = wBytes;
+			let bytesS = sBytes;
+			if (lin.repack && c.fmt === 'q4a') {
+				const rb = lowBitRepackBytes(N, c.K, G, c.lowBitTn!);
+				refW = gpu.buffer(rb.wBytes);
+				refS = gpu.buffer(rb.sBytes);
+				bytesW = rb.wBytes;
+				bytesS = rb.sBytes;
+				fastOps.repackLowBit(prog, w, sc, refW, refS, N, c.K, G, c.lowBitTn!);
+			} else if (lin.repack && c.fmt === 'q8') {
+				const tileN = repack!.tn * repack!.wgX;
+				const nTiles = Math.ceil(N / tileN);
+				bytesW = nTiles * (c.K / 16) * tileN * 16;
+				bytesS = nTiles * (c.K / 64) * tileN * 4;
+				refW = gpu.buffer(bytesW);
+				refS = gpu.buffer(bytesS);
+				fastOps.repackQ8(prog, w, sc, refW, refS, N, c.K, repack!.tn, repack!.wgX);
+			}
+			await prog.run(gpu);
+			if (c.lowBitTn && fastOps.lowBit === 'direct') expect(lin.repack?.tn).toBe(c.lowBitTn);
+			expect(await readRef(lin.w, bytesW)).toEqual(await readRef(refW, bytesW));
+			expect(await readRef(lin.scales!, bytesS)).toEqual(await readRef(refS, bytesS));
+		});
+	}
+
+	// Slab-bound weights (non-zero binding offsets) give the same output bits as weights in buffers of their own.
+	const slabFormats: { label: string; fmt: 'bf16' | 'f32' | QuantFmt; G?: number }[] = [
+		{ label: 'bf16', fmt: 'bf16' },
+		{ label: 'f32', fmt: 'f32' },
+		{ label: 'q8', fmt: 'q8', G: 64 },
+		{ label: 'q4a G32', fmt: 'q4a', G: 32 },
+		{ label: 'q3a G64', fmt: 'q3a', G: 64 }
+	];
+	for (const f of slabFormats) {
+		it.each([1, 4, 22])(`Ops.linear ${f.label}: slab-bound weights match own buffers bitwise, M=%i`, async (M) => {
+			const N = 192;
+			const K = 256;
+			const wf = rand(N * K, 17 + M);
+			const x = gpu.upload(rand(M * K, 5 + M));
+			const biasData = rand(N, 3);
+			let words: ArrayBufferView;
+			let scales: ArrayBufferView | null = null;
+			let G: number | undefined;
+			if (f.fmt === 'bf16') words = toBf16(wf);
+			else if (f.fmt === 'f32') words = wf;
+			else {
+				const q = quantize(toBf16(wf), N, K, f.fmt, f.G);
+				words = q.words;
+				scales = q.scales;
+				G = q.G;
+			}
+			const own: Linear = { fmt: f.fmt, N, K, G, w: gpu.upload(words), bias: gpu.upload(biasData) };
+			if (scales) own.scales = gpu.upload(scales);
+			const pool = new SlabPool(gpu, 'test-slab');
+			pool.alloc(1000); // something before, so the weights sit at a non-zero offset
+			const put = (d: ArrayBufferView) => {
+				const r = pool.alloc(d.byteLength);
+				gpu.write(r, 0, d);
+				return r;
+			};
+			const slab: Linear = { fmt: f.fmt, N, K, G, w: put(words), bias: put(biasData) };
+			if (scales) slab.scales = put(scales);
+			expect(refOffset(slab.w)).toBeGreaterThan(0);
+			const outs: Uint8Array[] = [];
+			for (const lin of [own, slab]) {
+				const y = gpu.f32(M * N);
+				const prog = new Program();
+				fastOps.linear(prog, view(x, K), lin, view(y, N), M, { act: 'silu' });
+				await prog.run(gpu);
+				outs.push(new Uint8Array(await gpu.read(y, M * N * 4)));
+			}
+			expect(outs[1]).toEqual(outs[0]);
 		});
 	}
 });

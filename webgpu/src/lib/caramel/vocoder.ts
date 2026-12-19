@@ -1,4 +1,4 @@
-import { Gpu, Program, UniformArena, view, type VocMode } from './gpu';
+import { Gpu, Program, SlabPool, StagingRing, UniformArena, refSize, view, type BufRef, type VocMode } from './gpu';
 import { Ops, type Linear } from './ops';
 import {
 	f32ToBf16,
@@ -85,17 +85,32 @@ export class Vocoder {
 		let weightBytes = 0;
 		const staging: GPUBuffer[] = [];
 		let stagingBytes = 0;
+		/** Staging uploads below 4 MiB (see StagingRing); reset at each drain, released at the end. */
+		const ring = new StagingRing(gpu);
 		const drain = async () => {
-			if (staging.length === 0) return;
+			if (stagingBytes === 0) return;
 			await gpu.device.queue.onSubmittedWorkDone();
 			for (const b of staging) gpu.release(b);
 			staging.length = 0;
 			stagingBytes = 0;
+			ring.reset();
 		};
 		const releaseStaging = () => {
 			for (const b of staging) gpu.release(b);
 			staging.length = 0;
 			stagingBytes = 0;
+			ring.release();
+		};
+		/** One staging upload (callers check ring.fits for the whole program first). */
+		const stage = (data: ArrayBufferView, label: string): BufRef => {
+			const b: BufRef = StagingRing.dedicated(data.byteLength) ? gpu.buffer(data.byteLength, label) : ring.alloc(data.byteLength);
+			if ('buffer' in b) stagingBytes += refSize(b);
+			else {
+				staging.push(b);
+				stagingBytes += b.size;
+			}
+			gpu.write(b, 0, data);
+			return b;
 		};
 		for (const t of st.tensors.values()) total += t.end - t.begin;
 		const f = async (name: string) => {
@@ -108,6 +123,14 @@ export class Vocoder {
 		const upload = (data: ArrayBufferView, label: string) => {
 			const b = gpu.upload(data, label);
 			weightBytes += b.size;
+			return b;
+		};
+		/** Linear weights and scales go to slabs (see SlabPool); the small per-channel f32 params stay separate. */
+		const pool = new SlabPool(gpu, 'voc-weights');
+		const uploadW = (data: ArrayBufferView, label: string) => {
+			const b = pool.alloc(data.byteLength, label);
+			gpu.write(b, 0, data);
+			weightBytes += refSize(b);
 			return b;
 		};
 		const up = async (name: string) => upload(await f(name), name);
@@ -125,8 +148,8 @@ export class Vocoder {
 				if (sb.byteLength !== sBytes) throw new Error(`${name}_scale: expected ${sBytes} scale bytes, got ${sb.byteLength}`);
 				loaded += wb.byteLength + sb.byteLength;
 				progress?.(loaded, total);
-				const w = upload(wb, `${name}.q`);
-				const scales = upload(sb, `${name}.s`);
+				const w = uploadW(wb, `${name}.q`);
+				const scales = uploadW(sb, `${name}.s`);
 				return bias ? { fmt: pq.fmt, N, K, G: pq.G, w, scales, bias } : { fmt: pq.fmt, N, K, G: pq.G, w, scales };
 			}
 			if (t.dtype === 'BF16') {
@@ -138,7 +161,7 @@ export class Vocoder {
 				if (wb.byteLength !== N * K * 2) throw new Error(`${name}: expected ${N * K * 2} bf16 bytes, got ${wb.byteLength}`);
 				loaded += wb.byteLength;
 				progress?.(loaded, total);
-				const w = upload(wb, name);
+				const w = uploadW(wb, name);
 				return bias ? { fmt: 'bf16', N, K, w, bias } : { fmt: 'bf16', N, K, w };
 			}
 			return null;
@@ -156,7 +179,7 @@ export class Vocoder {
 			bias?: GPUBuffer
 		): Promise<Linear> => {
 			if (mode === 'baseline' || (!repackTile && mode === 'f32_repack')) {
-				return { fmt: 'f32', N, K, w: upload(raw, label), bias };
+				return { fmt: 'f32', N, K, w: uploadW(raw, label), bias };
 			}
 			const tn = 4;
 			const wgX = 8;
@@ -169,18 +192,20 @@ export class Vocoder {
 					? N * K * 2
 					: nTiles * (K / 4) * tileN * 8
 				: nTiles * (K / 4) * tileN * 16;
-			const src = gpu.upload(raw, 'voc_tmp');
-			const dst = gpu.buffer(dstBytes, label);
-			weightBytes += dst.size;
+			if (!ring.fits([raw.byteLength])) await drain();
+			const src = stage(raw, 'voc_tmp');
+			const dst = pool.alloc(dstBytes, label);
+			weightBytes += refSize(dst);
 			const arena = new UniformArena(gpu);
 			const prog = new Program();
 			try {
 				ops.withArena(arena, () => ops.repackVocoder(prog, src, dst, N, K, kind, tn, wgX));
 				await prog.run(gpu);
 			} finally {
-				gpu.release(src);
 				arena.destroy();
 			}
+			// prog.run waited for the queue, so the upload can go now.
+			await drain();
 			return {
 				fmt: isF16 ? 'f16' : 'f32',
 				N,
@@ -211,17 +236,15 @@ export class Vocoder {
 			}
 			const bf16 = f32ToBf16(data);
 			if (target === 'bf16') {
-				const w = upload(bf16, name);
+				const w = uploadW(bf16, name);
 				return bias ? { fmt: 'bf16', N, K, w, bias } : { fmt: 'bf16', N, K, w };
 			}
-			const src = gpu.buffer(N * K * 2, 'q-staging');
-			staging.push(src);
-			stagingBytes += src.size;
-			gpu.write(src, 0, bf16);
+			if (!ring.fits([bf16.byteLength])) await drain();
+			const src = stage(bf16, 'q-staging');
 			const { wBytes, sBytes } = weightBytesFor(N, K, target, G);
-			const w = gpu.buffer(wBytes, `${name}.q`);
-			const scales = gpu.buffer(sBytes, `${name}.s`);
-			weightBytes += w.size + scales.size;
+			const w = pool.alloc(wBytes, `${name}.q`);
+			const scales = pool.alloc(sBytes, `${name}.s`);
+			weightBytes += refSize(w) + refSize(scales);
 			const prog = new Program();
 			ops.quantize(prog, src, w, scales, N * K, target, G);
 			const enc = gpu.device.createCommandEncoder();
@@ -304,6 +327,7 @@ export class Vocoder {
 			v.outW = await up('out.w');
 			v.outB = await up('out.b');
 			await drain();
+			ring.release();
 			v._weightBytes = weightBytes;
 			return v;
 		} catch (e) {
@@ -326,6 +350,11 @@ export class VocoderStream {
 	readonly audio: GPUBuffer;
 	private state: GPUBuffer[] = [];
 	private progs = new Map<number, Map<GPUBuffer | null, Program>>();
+	/**
+	 * Uniforms of the programs that read a generator's patch buffer, one arena per buffer, so
+	 * forget() frees them with the programs. Programs without a source use the Ops arena.
+	 */
+	private srcArenas = new Map<GPUBuffer, UniformArena>();
 	private bufs: Record<string, GPUBuffer>;
 	private hist = new Map<string, GPUBuffer>();
 	private tails: GPUBuffer[] = [];
@@ -338,14 +367,23 @@ export class VocoderStream {
 		this.voc = voc;
 		this.maxFrames = maxFrames;
 		const T = maxFrames;
-		let maxElems = T * voc.in1.N;
+		// Each scratch buffer sized to the most `record` writes to it (it reads no further):
+		// x = in1 / overlap-add / residual outputs, t = dwconv and snake outputs, y = residual
+		// dwconv outputs, z = up-conv outputs [T, 2 * stride * cout].
+		let nx = T * voc.in1.N;
+		let nt = T * voc.latDim;
+		let ny = 0;
+		let nz = 0;
 		let t = T;
 		for (const b of voc.blocks) {
-			maxElems = Math.max(maxElems, t * b.cin, t * 2 * b.stride * b.cout, t * b.stride * b.cout);
+			const out = t * b.stride * b.cout;
+			nx = Math.max(nx, out);
+			nt = Math.max(nt, t * b.cin, out);
+			ny = Math.max(ny, out);
+			nz = Math.max(nz, t * b.up.N);
 			t *= b.stride;
 		}
-		const mk = (label: string) => g.f32(maxElems, label);
-		this.bufs = { x: mk('voc_x'), t: mk('voc_t'), y: mk('voc_y'), z: mk('voc_z') };
+		this.bufs = { x: g.f32(nx, 'voc_x'), t: g.f32(nt, 'voc_t'), y: g.f32(ny, 'voc_y'), z: g.f32(nz, 'voc_z') };
 		this.lat = g.f32(T * voc.latDim, 'voc_lat');
 		this.audio = g.f32(T * voc.hop, 'voc_audio');
 		this.staging = g.device.createBuffer({
@@ -375,6 +413,8 @@ export class VocoderStream {
 
 	destroy(): void {
 		this.staging.destroy();
+		for (const a of this.srcArenas.values()) a.destroy();
+		this.srcArenas.clear();
 	}
 
 	/** Chunks (of maxFrames latent frames) per command buffer and map in `begin`. */
@@ -448,6 +488,13 @@ export class VocoderStream {
 		};
 	}
 
+	/** Drop the programs that read latents from `src` (a generator's patch buffer that is going away), and their uniforms. */
+	forget(src: GPUBuffer): void {
+		for (const bySrc of this.progs.values()) bySrc.delete(src);
+		this.srcArenas.get(src)?.destroy();
+		this.srcArenas.delete(src);
+	}
+
 	/** Zero the convolution history (start of a new utterance). */
 	reset(): void {
 		const enc = this.voc.gpu.device.createCommandEncoder();
@@ -464,7 +511,13 @@ export class VocoderStream {
 		if (!bySrc) this.progs.set(frames, (bySrc = new Map()));
 		let p = bySrc.get(src ?? null);
 		if (!p) {
-			p = this.record(frames, src);
+			if (src) {
+				let arena = this.srcArenas.get(src);
+				if (!arena) this.srcArenas.set(src, (arena = new UniformArena(this.voc.gpu)));
+				p = this.voc.ops.withArena(arena, () => this.record(frames, src));
+			} else {
+				p = this.record(frames, src);
+			}
 			bySrc.set(src ?? null, p);
 		}
 		return p;
