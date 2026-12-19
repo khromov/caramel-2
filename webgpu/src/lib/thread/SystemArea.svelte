@@ -6,7 +6,7 @@
 <script lang="ts">
 	import { asset } from '$app/paths';
 	import { EXAMPLES } from '../app/examples';
-	import { FORMAT_ORDER, FORMATS } from '../app/studio.svelte';
+	import { FORMAT_ORDER, FORMATS, LOW_MEMORY_NOTE } from '../app/studio.svelte';
 	import type { EnginePhase, ThreadApp } from './thread.svelte';
 	import FormatGlyph from './FormatGlyph.svelte';
 	import Icon from './Icon.svelte';
@@ -140,6 +140,7 @@
 						<span class="ask">Download the voice to get started.</span>
 						{@render cards(false)}
 						<span class="fine"><Icon name="lock" size={13} /> Downloads once and stays in this browser. Nothing you type or hear is uploaded.</span>
+						{#if s.lowMemory}<span class="fine"><Icon name="info" size={13} /> {LOW_MEMORY_NOTE}</span>{/if}
 					</div>
 				{:else if phase === 'download'}
 					<div class="msg wide">
@@ -163,6 +164,7 @@
 					<div class="msg ready">
 						Ready. Say something <Icon name="down" size={15} />
 						<span class="sub mono">{fmtLabel}{s.gpuName ? ` · ${s.gpuName}` : ''}</span>
+						{#if s.lowMemory && s.bestOf === 1}<span class="sub lowmem">{LOW_MEMORY_NOTE}</span>{/if}
 					</div>
 				{/if}
 			</div>
@@ -294,6 +296,10 @@
 	}
 	.ask {
 		font-weight: 600;
+	}
+	.lowmem {
+		margin-top: 2px;
+		color: var(--text-2);
 	}
 	.fine {
 		display: inline-flex;

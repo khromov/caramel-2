@@ -50,6 +50,17 @@ export const FORMATS: Record<Format, FormatInfo> = {
  * The 4-bit/3-bit layers have no mobile fast path yet (a Pixel 6a runs Q4_K_M ~1.5× and Q4_K_S
  * ~4.5× slower than int8), so the smaller formats are only the default where int8 may not fit.
  */
+/**
+ * Devices that report this little RAM (`navigator.deviceMemory` ≤ 2 GiB, e.g. 2 GB phones) make one
+ * take per line by default: best of 4 is several times slower there and close to the memory limit.
+ */
+export function isLowMemory(deviceMemoryGB?: number): boolean {
+	return typeof deviceMemoryGB === 'number' && deviceMemoryGB > 0 && deviceMemoryGB <= 2;
+}
+
+/** Shown wherever the low-memory single-take default applies. */
+export const LOW_MEMORY_NOTE = 'Low memory on this device, so I make one take per line instead of the best of 4. Takes can be slightly worse.';
+
 export function recommendedFormat(deviceMemoryGB?: number): Format {
 	if (typeof deviceMemoryGB !== 'number' || !(deviceMemoryGB > 0)) return 'q8';
 	if (deviceMemoryGB <= 1) return 'q4_k_s';
@@ -228,6 +239,8 @@ export class Studio {
 	format = $state<Format>('q8');
 	/** Default for this device (see recommendedFormat); set by init(). */
 	recommended = $state<Format>('q8');
+	/** Little RAM on this device (see isLowMemory): one take per line by default. Set by init(). */
+	lowMemory = $state(false);
 	loadedFormat = $state<Format | null>(null);
 	progress = $state<HubProgress | null>(null);
 	gpuName = $state('');
@@ -288,6 +301,8 @@ export class Studio {
 		const mem = typeof navigator !== 'undefined' ? (navigator as Navigator & { deviceMemory?: number }).deviceMemory : undefined;
 		this.recommended = recommendedFormat(mem);
 		this.format = this.recommended;
+		this.lowMemory = isLowMemory(mem);
+		if (this.lowMemory) this.bestOf = 1;
 		if (this.mock) return;
 		await this.refreshCached();
 	}

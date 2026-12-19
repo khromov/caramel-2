@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { FILES, totalBytes } from '../caramel/hub';
-import { FORMAT_ORDER, recommendedFormat } from './studio.svelte';
+import { FORMAT_ORDER, isLowMemory, recommendedFormat } from './studio.svelte';
 
 describe('recommendedFormat', () => {
 	it('defaults to int8 when the browser does not report memory', () => {
@@ -28,5 +28,18 @@ describe('hub files', () => {
 		expect(totalBytes('q4_k_s')).toBeLessThan(totalBytes('q4_k_m'));
 		expect(totalBytes('q4_k_m')).toBeLessThan(totalBytes('q8'));
 		expect(totalBytes('q8')).toBeLessThan(totalBytes('bf16'));
+	});
+});
+
+describe('isLowMemory', () => {
+	it('is true only for reported 2 GiB or less', () => {
+		expect(isLowMemory(undefined)).toBe(false);
+		expect(isLowMemory(0)).toBe(false);
+		expect(isLowMemory(Number.NaN)).toBe(false);
+		expect(isLowMemory(0.5)).toBe(true);
+		expect(isLowMemory(1)).toBe(true);
+		expect(isLowMemory(2)).toBe(true);
+		expect(isLowMemory(4)).toBe(false);
+		expect(isLowMemory(8)).toBe(false);
 	});
 });
