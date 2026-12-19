@@ -1,4 +1,4 @@
-import { Gpu, Program, SlabPool, UniformArena, cols, refSize, rows, view, type Q8Mode, type View } from './gpu';
+import { Gpu, Program, SlabPool, StagingRing, UniformArena, cols, refBuffer, refOffset, refSize, rows, view, type BufRef, type Q8Mode, type View } from './gpu';
 import { guidanceSchedule, ropeTables, sinEmb, bf16ToF32, type ScheduleName } from './math';
 import { Ops, type Linear, type Pos, type Rope } from './ops';
 import { lowBitRepackBytes, repackLowBitCpu } from './kernels_fast';
@@ -104,9 +104,12 @@ export function isQuantizedLinear(name: string): boolean {
 class Loader {
 	private gpu: Gpu;
 	private ops: Ops;
-	/** bf16 staging buffers awaiting GPU quantisation; freed once the queue drains. */
+	/** Staging uploads of 4 MiB or more (their own buffers), freed once the queue drains. */
 	private staging: GPUBuffer[] = [];
+	/** Bytes staged since the last drain, ring and own buffers together. */
 	private stagingBytes = 0;
+	/** Smaller staging uploads (see StagingRing); reused after each drain, released by finish(). */
+	private ring: StagingRing;
 	private st: SafeTensors;
 	private policy: QuantPolicy;
 	private quantMeta: QuantCheckpointMeta | null;
@@ -122,6 +125,7 @@ class Loader {
 		this.gpu = gpu;
 		this.ops = ops;
 		this.pool = new SlabPool(gpu, 'weights');
+		this.ring = new StagingRing(gpu);
 		this.st = st;
 		this.policy = policy;
 		this.quantMeta = parseQuantMeta(st.metadata?.quantization);
@@ -219,8 +223,9 @@ class Loader {
 			}
 			// With the sdot repack these uploads are staging: the repacked copy is what stays resident.
 			const doRepack = wantRepack(pq.fmt, pq.G, K);
-			const w = doRepack ? this.gpu.buffer(wBytes, names[0] + '.q-raw') : this.pool.alloc(wBytes, names[0] + '.q');
-			const sc = doRepack ? this.gpu.buffer(sBytes, names[0] + '.s-raw') : this.pool.alloc(sBytes, names[0] + '.s');
+			if (doRepack) await this.reserve([wBytes, sBytes]);
+			const w = doRepack ? this.stage(wBytes, names[0] + '.q-raw') : this.pool.alloc(wBytes, names[0] + '.q');
+			const sc = doRepack ? this.stage(sBytes, names[0] + '.s-raw') : this.pool.alloc(sBytes, names[0] + '.s');
 			if (!doRepack) this.weightBytes += refSize(w) + refSize(sc);
 			let wo = 0;
 			let so = 0;
@@ -242,7 +247,7 @@ class Loader {
 			}
 			if (doRepack) {
 				const prog = new Program();
-				lin = this.repackQ8(prog, names[0], w as GPUBuffer, sc as GPUBuffer, N, K, repack!);
+				lin = this.repackQ8(prog, names[0], w, sc, N, K, repack!);
 				this.submit(prog);
 				if (this.stagingBytes >= 32 * MB) await this.drain();
 			} else {
@@ -279,9 +284,13 @@ class Loader {
 				// Upload the bf16 bytes as-is, then quantise on the GPU.
 				const q = fmt as QuantFmt;
 				const G = lq.G ?? GROUP[q];
-				const src = this.gpu.buffer(N * K * 2, 'q-staging');
-				this.staging.push(src);
-				this.stagingBytes += src.size;
+				const { wBytes, sBytes } = weightBytesFor(N, K, q, G);
+				const doRepack = wantRepack(q, G, K);
+				const doLowBit = wantLowBit(q, G, K);
+				// Raw words that get repacked are staging too; the rest stay resident in slabs.
+				const raw = doRepack || doLowBit;
+				await this.reserve(raw ? [N * K * 2, wBytes, sBytes] : [N * K * 2]);
+				const src = this.stage(N * K * 2, 'q-staging');
 				let off = 0;
 				for (const n of names) {
 					const bytes = await rawBytes(this.st, n);
@@ -289,25 +298,18 @@ class Loader {
 					off += bytes.byteLength;
 					this.tick(bytes.byteLength, n);
 				}
-				const { wBytes, sBytes } = weightBytesFor(N, K, q, G);
-				const doRepack = wantRepack(q, G, K);
-				const doLowBit = wantLowBit(q, G, K);
-				// Raw words that get repacked are staging (their own buffers, freed at drain); the rest stay resident in slabs.
-				const raw = doRepack || doLowBit;
-				const w = raw ? this.gpu.buffer(wBytes, names[0] + '.q-raw') : this.pool.alloc(wBytes, names[0] + '.q');
-				const scales = raw ? this.gpu.buffer(sBytes, names[0] + '.s-raw') : this.pool.alloc(sBytes, names[0] + '.s');
+				const w = raw ? this.stage(wBytes, names[0] + '.q-raw') : this.pool.alloc(wBytes, names[0] + '.q');
+				const scales = raw ? this.stage(sBytes, names[0] + '.s-raw') : this.pool.alloc(sBytes, names[0] + '.s');
 				const prog = new Program();
 				this.ops.quantize(prog, src, w, scales, N * K, q, G);
 				if (doRepack) {
-					lin = this.repackQ8(prog, names[0], w as GPUBuffer, scales as GPUBuffer, N, K, repack!);
+					lin = this.repackQ8(prog, names[0], w, scales, N, K, repack!);
 				} else if (doLowBit) {
 					const rb = lowBitRepackBytes(N, K, G, lowBitTn!);
 					const wr = this.pool.alloc(rb.wBytes, names[0] + '.qr');
 					const sr = this.pool.alloc(rb.sBytes, names[0] + '.sr');
 					this.weightBytes += refSize(wr) + refSize(sr);
 					this.ops.repackLowBit(prog, w, scales, wr, sr, N, K, G, lowBitTn!);
-					this.staging.push(w as GPUBuffer, scales as GPUBuffer);
-					this.stagingBytes += refSize(w) + refSize(scales);
 					lin = { fmt: 'q4a', N, K, G, w: wr, scales: sr, repack: { tn: lowBitTn!, wgX: 16 } };
 				} else {
 					this.weightBytes += refSize(w) + refSize(scales);
@@ -321,28 +323,54 @@ class Loader {
 		return lin;
 	}
 
+	/** Make room in the ring for one program's staging uploads, draining first if they do not fit. */
+	private async reserve(sizes: number[]): Promise<void> {
+		if (!this.ring.fits(sizes)) await this.drain();
+	}
+
+	/** A staging upload: in the ring below 4 MiB, else a buffer of its own; both freed by drain(). */
+	private stage(bytes: number, label: string): BufRef {
+		if (!StagingRing.dedicated(bytes)) {
+			const b = this.ring.alloc(bytes);
+			this.stagingBytes += refSize(b);
+			return b;
+		}
+		const b = this.gpu.buffer(bytes, label);
+		this.staging.push(b);
+		this.stagingBytes += b.size;
+		return b;
+	}
+
 	async drain(): Promise<void> {
 		await this.gpu.device.queue.onSubmittedWorkDone();
 		for (const b of this.staging) this.gpu.release(b);
 		this.staging = [];
 		this.stagingBytes = 0;
+		this.ring.reset();
+	}
+
+	/** Drain and give the ring back: loading is over. */
+	async finish(): Promise<void> {
+		await this.drain();
+		this.ring.release();
 	}
 
 	releaseStaging(): void {
 		for (const b of this.staging) this.gpu.release(b);
 		this.staging = [];
 		this.stagingBytes = 0;
+		this.ring.release();
 	}
 
 	/**
 	 * Queue the sdot tile repack of raw q8 (G = 64) words + scales onto `prog`, after any quantize
-	 * pass already on it. The raw buffers become staging; the repacked pair is what stays resident.
+	 * pass already on it. The raw words are staging (see stage()); the repacked pair stays resident.
 	 */
 	private repackQ8(
 		prog: Program,
 		name: string,
-		wRaw: GPUBuffer,
-		sRaw: GPUBuffer,
+		wRaw: BufRef,
+		sRaw: BufRef,
 		N: number,
 		K: number,
 		repack: { tn: number; wgX: number }
@@ -353,8 +381,6 @@ class Loader {
 		const scales = this.pool.alloc(nTiles * (K / 64) * tileN * 4, name + '.sr');
 		this.weightBytes += refSize(w) + refSize(scales);
 		this.ops.repackQ8(prog, wRaw, sRaw, w, scales, N, K, repack.tn, repack.wgX);
-		this.staging.push(wRaw, sRaw);
-		this.stagingBytes += wRaw.size + sRaw.size;
 		return { fmt: 'q8', N, K, G: 64, w, scales, repack };
 	}
 
@@ -439,7 +465,6 @@ export class AcousticModel {
 	fusion!: Linear;
 	stopProj!: Linear;
 	stopHead!: Linear;
-	lmRope!: Rope;
 	localRope!: Rope;
 	private st: SafeTensors;
 	voices = new Map<string, VoicePrefix>();
@@ -505,15 +530,13 @@ export class AcousticModel {
 			m.fusion = await L.linear(['fusion_concat_proj.weight'], 'fusion_concat_proj.bias');
 			m.stopProj = await L.linear(['stop_proj.weight'], 'stop_proj.bias');
 			m.stopHead = await small(['stop_head.weight']);
-			await L.drain();
+			await L.finish();
 			m._weightBytes = L.weightBytes;
 		} catch (e) {
 			L.releaseStaging();
 			throw e;
 		}
 
-		const lm = ropeTables(b.head_dim, b.rope_theta, b.max_pos, b.rope_orig_max_pos, b.rope_short_factor, b.rope_long_factor, cfg.max_length);
-		m.lmRope = { cos: gpu.upload(lm.cos, 'lm_cos'), sin: gpu.upload(lm.sin, 'lm_sin') };
 		const loc = ropeTables(cfg.flow.head_dim, b.rope_theta, b.max_pos, b.rope_orig_max_pos, b.rope_short_factor, b.rope_long_factor, 64);
 		m.localRope = { cos: gpu.upload(loc.cos, 'loc_cos'), sin: gpu.upload(loc.sin, 'loc_sin') };
 
@@ -576,7 +599,7 @@ export class AcousticModel {
 			past: number;
 			normRows?: number;
 			pruneLast?: { start: number; count: number };
-			kv?: { caches: { k: GPUBuffer; v: GPUBuffer }[]; len: number; pos: Pos; S: number };
+			kv?: { caches: { k: BufRef; v: BufRef }[]; len: number; pos: Pos; S: number };
 		}
 	): void {
 		const ops = this.ops;
@@ -676,8 +699,10 @@ export class Generator {
 	readonly batchSize: number;
 	readonly l11Prune: boolean;
 	readonly maxPatches: number;
-	readonly baseCaches: { k: GPUBuffer; v: GPUBuffer }[];
-	readonly resCaches: { k: GPUBuffer; v: GPUBuffer }[];
+	readonly baseCaches: { k: BufRef; v: BufRef }[];
+	readonly resCaches: { k: BufRef; v: BufRef }[];
+	/** RoPE tables for positions [0, cacheLen): the only positions this generator's lines reach. */
+	readonly lmRope: Rope;
 	readonly lmH: GPUBuffer;
 	readonly resH: GPUBuffer;
 	readonly x: GPUBuffer;
@@ -720,14 +745,27 @@ export class Generator {
 			return buf;
 		};
 		try {
-			const kvElems = B * b.num_kv_heads * cacheLen * 128;
-			const mk = (n: number, label: string) =>
-				Array.from({ length: n }, (_, i) => ({
-					k: track(g.f32(kvElems, `${label}k${i}`)),
-					v: track(g.f32(kvElems, `${label}v${i}`))
-				}));
-			this.baseCaches = mk(b.num_layers, 'base');
-			this.resCaches = mk(b.residual_layers, 'res');
+			// All K/V caches share as few allocations as possible (one, up to maxBufferSize), so a
+			// generator's caches go back to the system whole when it is destroyed. Only kv_write
+			// (writing K and V) and attention (reading one, writing other buffers) bind them, so no
+			// dispatch binds this memory both read-only and writable.
+			const kvBytes = B * b.num_kv_heads * cacheLen * 128 * 4;
+			const nCaches = 2 * (b.num_layers + b.residual_layers);
+			const perArena = Math.max(1, Math.floor(g.device.limits.maxBufferSize / kvBytes));
+			const caches: BufRef[] = [];
+			for (let i0 = 0; i0 < nCaches; i0 += perArena) {
+				const n = Math.min(perArena, nCaches - i0);
+				const arena = track(g.buffer(n * kvBytes, `kv${i0 / perArena}`));
+				for (let i = 0; i < n; i++) caches.push({ buffer: arena, offset: i * kvBytes, size: kvBytes });
+			}
+			const mk = (n: number, first: number) =>
+				Array.from({ length: n }, (_, i) => ({ k: caches[first + 2 * i], v: caches[first + 2 * i + 1] }));
+			this.baseCaches = mk(b.num_layers, 0);
+			this.resCaches = mk(b.residual_layers, 2 * b.num_layers);
+			// Each position's values are computed on their own, so this table equals the first
+			// cacheLen rows of a max_length one.
+			const lm = ropeTables(b.head_dim, b.rope_theta, b.max_pos, b.rope_orig_max_pos, b.rope_short_factor, b.rope_long_factor, cacheLen);
+			this.lmRope = { cos: track(g.upload(lm.cos, 'lm_cos')), sin: track(g.upload(lm.sin, 'lm_sin')) };
 			const H = b.hidden_size;
 			const P = c.patch_size * c.feat_dim;
 			this.lmH = track(g.f32(B * H, 'lm_h'));
@@ -892,7 +930,7 @@ export class Generator {
 		const bsc = trackScratch(m.scratch(m.base, B, B * m.base.heads * this.cacheLen));
 		ops.copy(prog, cols(view(cat, 2 * H), H), view(bx, H), B, H);
 		m.recordStack(prog, m.base, view(bx, H), view(bnorm, H), bsc, {
-			B, L: 1, rope: m.lmRope, ropePos: 'buf', causal: false, past: 0,
+			B, L: 1, rope: this.lmRope, ropePos: 'buf', causal: false, past: 0,
 			kv: { caches: this.baseCaches, len: this.cacheLen, pos: 'buf', S: this.cacheLen }
 		});
 		const fsqTmp = track(g.f32(B * c.fsq_dim, 'fsq'));
@@ -901,7 +939,7 @@ export class Generator {
 		ops.copy(prog, view(this.lmH, H), view(cat, 2 * H), B, H);
 
 		const rx = track(g.f32(B * H, 'rx'));
-		const resRope = b.residual_no_rope ? null : m.lmRope;
+		const resRope = b.residual_no_rope ? null : this.lmRope;
 		ops.linear(prog, view(cat, 2 * H), m.fusion, view(rx, H), B, { label: 'fusion' });
 		m.recordStack(prog, m.residual, view(rx, H), view(this.resH, H), bsc, {
 			B, L: 1, rope: resRope, ropePos: resRope ? 'buf' : 0, causal: false, past: 0,
@@ -927,7 +965,7 @@ export class Generator {
 
 		// Voice prefix KV into cache rows [0, ref).
 		const kvh = b.num_kv_heads;
-		const put = (caches: { k: GPUBuffer; v: GPUBuffer }[], kk: Float32Array, vv: Float32Array) => {
+		const put = (caches: { k: BufRef; v: BufRef }[], kk: Float32Array, vv: Float32Array) => {
 			caches.forEach((cch, li) => {
 				for (let h = 0; h < kvh; h++) {
 					const src = (li * kvh + h) * ref * 128;
@@ -947,7 +985,7 @@ export class Generator {
 			// Chunk long prompts so attention scores stay well below maxStorageBufferBindingSize.
 			const maxStorage = g.device.limits.maxStorageBufferBindingSize;
 			const maxChunk = Math.max(1, Math.min(256, Math.floor((maxStorage * 0.75) / (m.base.heads * (ref + L) * 4))));
-			const resRope = b.residual_no_rope ? null : m.lmRope;
+			const resRope = b.residual_no_rope ? null : this.lmRope;
 
 			for (let off = 0; off < L; off += maxChunk) {
 				const c = Math.min(maxChunk, L - off);
@@ -962,7 +1000,7 @@ export class Generator {
 				const resChunk = rows(view(resOut, H), off);
 				ops.withArena(arena, () => {
 					m.recordStack(prog, m.base, view(px, H), encChunk, sc, {
-						B: 1, L: c, rope: m.lmRope, ropePos: pos, causal: true, past: pos,
+						B: 1, L: c, rope: this.lmRope, ropePos: pos, causal: true, past: pos,
 						kv: { caches: this.baseCaches, len: this.cacheLen, pos, S }
 					});
 					ops.linear(prog, encChunk, m.fusion, view(resIn, H), c, { label: 'fusion' });
@@ -993,10 +1031,12 @@ export class Generator {
 					const enc = g.device.createCommandEncoder();
 					for (const caches of [this.baseCaches, this.resCaches]) {
 						for (const cch of caches) {
-							for (const buf of [cch.k, cch.v]) {
-								enc.copyBufferToBuffer(buf, 0, tmp, 0, sliceBytes);
+							for (const ref of [cch.k, cch.v]) {
+								const buf = refBuffer(ref);
+								const at = refOffset(ref);
+								enc.copyBufferToBuffer(buf, at, tmp, 0, sliceBytes);
 								for (let bi = 1; bi < this.batchSize; bi++) {
-									enc.copyBufferToBuffer(tmp, 0, buf, bi * sliceBytes, sliceBytes);
+									enc.copyBufferToBuffer(tmp, 0, buf, at + bi * sliceBytes, sliceBytes);
 								}
 							}
 						}

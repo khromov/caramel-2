@@ -542,7 +542,7 @@ export class Ops {
 		L: number,
 		qDim: number,
 		kvh: number,
-		cache: { k: GPUBuffer; v: GPUBuffer },
+		cache: { k: BufRef; v: BufRef },
 		cacheLen: number,
 		pos: Pos
 	): void {
@@ -579,14 +579,14 @@ export class Ops {
 			past: number;
 			usePos: boolean;
 			qBatchStride?: number;
-			cache?: { k: GPUBuffer; v: GPUBuffer; len: number };
+			cache?: { k: BufRef; v: BufRef; len: number };
 		}
 	): void {
 		const qDim = a.H * 128;
 		const group = a.H / a.kvh;
 		const scale = 1 / Math.sqrt(128);
-		let k: { buf: GPUBuffer; s: number; o: number; b: number; h: number };
-		let v: { buf: GPUBuffer; s: number; o: number; b: number; h: number };
+		let k: { buf: BufRef; s: number; o: number; b: number; h: number };
+		let v: { buf: BufRef; s: number; o: number; b: number; h: number };
 		if (a.cache) {
 			const bStride = a.kvh * a.cache.len * 128;
 			k = { buf: a.cache.k, s: 128, o: 0, b: bStride, h: a.cache.len * 128 };

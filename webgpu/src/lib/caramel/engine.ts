@@ -25,6 +25,12 @@ export interface LoadOptions extends GpuOptions {
 	policy?: QuantPolicy;
 	progress?: LoadProgress;
 	signal?: AbortSignal;
+	/**
+	 * Keep at most one generator (KV caches and recorded programs) cached instead of two, so
+	 * switching between best-of-1 and best-of-4 frees the other one first. For small-RAM devices;
+	 * only caching changes (a generator is rebuilt when needed), never the output.
+	 */
+	lowMemory?: boolean;
 }
 
 /**
@@ -84,6 +90,8 @@ export class CaramelEngine {
 	private vstream: VocoderStream;
 	private gens = new Map<string, Generator>();
 	private busy = false;
+	/** Generators kept cached (see LoadOptions.lowMemory). */
+	private maxGens: number;
 
 	private constructor(
 		gpu: Gpu,
@@ -91,7 +99,8 @@ export class CaramelEngine {
 		helpers: Helpers,
 		model: AcousticModel,
 		vocoder: Vocoder,
-		perf: Required<PerfOpts>
+		perf: Required<PerfOpts>,
+		lowMemory = false
 	) {
 		this.gpu = gpu;
 		this.ops = ops;
@@ -100,6 +109,7 @@ export class CaramelEngine {
 		this.vocoder = vocoder;
 		this.perf = perf;
 		this.vstream = vocoder.stream(8);
+		this.maxGens = lowMemory ? 1 : CaramelEngine.MAX_GENS;
 	}
 
 	static async load(gpuApi: GPU, src: EngineSources, opts: LoadOptions = {}): Promise<CaramelEngine> {
@@ -145,7 +155,7 @@ export class CaramelEngine {
 				perf.vocMode
 			);
 			await gpu.device.queue.onSubmittedWorkDone();
-			return new CaramelEngine(gpu, ops, helpers, am, voc, perf);
+			return new CaramelEngine(gpu, ops, helpers, am, voc, perf, !!opts.lowMemory);
 		} catch (e) {
 			gpu.destroy();
 			throw e;
@@ -207,26 +217,28 @@ export class CaramelEngine {
 		}
 		const key = `${cacheLen}:${steps}:${schedule}:${batchSize}:${l11Prune}`;
 		// Smaller generators of the same shape are superseded by this one.
-		for (const [k, gen] of [...this.gens]) {
-			if (sameShape(gen)) {
-				gen.destroy();
-				this.gens.delete(k);
-			}
-		}
+		for (const [k, gen] of [...this.gens]) if (sameShape(gen)) this.dropGenerator(k);
 		const newSlots = cacheLen * batchSize;
 		const usedSlots = () => {
 			let s = 0;
 			for (const gen of this.gens.values()) s += gen.cacheLen * gen.batchSize;
 			return s;
 		};
-		while (this.gens.size > 0 && (this.gens.size >= CaramelEngine.MAX_GENS || usedSlots() + newSlots > CaramelEngine.MAX_GEN_SLOTS)) {
-			const oldestKey = this.gens.keys().next().value!;
-			this.gens.get(oldestKey)!.destroy();
-			this.gens.delete(oldestKey);
+		while (this.gens.size > 0 && (this.gens.size >= this.maxGens || usedSlots() + newSlots > CaramelEngine.MAX_GEN_SLOTS)) {
+			this.dropGenerator(this.gens.keys().next().value!);
 		}
 		const g = new Generator(this.model, cacheLen, steps, schedule, batchSize, l11Prune);
 		this.gens.set(key, g);
 		return g;
+	}
+
+	/** Destroy a cached generator, with the vocoder programs recorded against its patch buffer. */
+	private dropGenerator(key: string): void {
+		const gen = this.gens.get(key);
+		if (!gen) return;
+		this.vstream.forget(gen.patches);
+		gen.destroy();
+		this.gens.delete(key);
 	}
 
 	/** Noise exactly as caramel.py draws it: seed, then normal((cap, 1, 4, 64), bfloat16). */

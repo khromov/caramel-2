@@ -214,6 +214,8 @@ export async function loadEngine(
 				voices: fileSource(files.voices)
 			},
 			{
+				// Small-RAM devices (Chromium reports deviceMemory, rounded, in GiB) cache one generator, not two.
+				lowMemory: ((navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 8) <= 2,
 				...opts,
 				format,
 				signal: linked.signal,

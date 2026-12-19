@@ -298,6 +298,8 @@ export class SlabPool {
 	static readonly SLAB = 8 * 1024 * 1024;
 	/** Dawn's Vulkan backend gives buffers of at least this size their own allocation. */
 	static readonly DEDICATED = 4 * 1024 * 1024;
+	/** Item alignment in bytes; 0 = the device's minStorageBufferOffsetAlignment. */
+	static itemAlign = 0;
 	private gpu: Gpu;
 	private label: string;
 	private slabs: { buf: GPUBuffer; used: number }[] = [];
@@ -310,7 +312,8 @@ export class SlabPool {
 	alloc(bytes: number, label = 'buf'): BufRef {
 		const size = Math.max(16, Math.ceil(bytes / 16) * 16);
 		if (size >= SlabPool.DEDICATED) return this.gpu.buffer(size, label);
-		const align = Math.max(16, this.gpu.device.limits.minStorageBufferOffsetAlignment ?? 256);
+		const minAlign = Math.max(16, this.gpu.device.limits.minStorageBufferOffsetAlignment ?? 256);
+		const align = Math.max(minAlign, Math.ceil(SlabPool.itemAlign / minAlign) * minAlign);
 		const at = (s: { used: number }) => Math.ceil(s.used / align) * align;
 		let slab = this.slabs.find((s) => at(s) + size <= s.buf.size);
 		if (!slab) {
@@ -320,6 +323,67 @@ export class SlabPool {
 		const offset = at(slab);
 		slab.used = offset + size;
 		return { buffer: slab.buf, offset, size };
+	}
+}
+
+/**
+ * Load-time staging (weights uploaded only to be repacked or quantised on the GPU) below Dawn's
+ * sub-allocation threshold, placed back to back in one 8 MiB buffer.
+ *
+ * As separate buffers these would be sub-allocated, and Dawn keeps freed sub-allocation blocks
+ * for the rest of the device's life, so the staging high-water mark stayed resident after loading.
+ * The ring is one exact allocation that goes back to the system when released. A group of items
+ * read by one program must fit without wrapping: call `fits` first and drain (wait for the queue,
+ * then `reset`) when it does not. Items of 4 MiB or more do not belong here.
+ */
+export class StagingRing {
+	static readonly SIZE = 8 * 1024 * 1024;
+	private gpu: Gpu;
+	private buf: GPUBuffer | null = null;
+	private used = 0;
+
+	constructor(gpu: Gpu) {
+		this.gpu = gpu;
+	}
+
+	private align(): number {
+		return Math.max(16, this.gpu.device.limits.minStorageBufferOffsetAlignment ?? 256);
+	}
+
+	/** True when an upload of `bytes` should get its own buffer instead (Dawn allocates those exactly). */
+	static dedicated(bytes: number): boolean {
+		return Math.max(16, Math.ceil(bytes / 16) * 16) >= SlabPool.DEDICATED;
+	}
+
+	/** True when items of these sizes (dedicated ones skipped) fit after the current contents. */
+	fits(sizes: number[]): boolean {
+		const a = this.align();
+		let at = this.used;
+		for (const s of sizes) {
+			if (StagingRing.dedicated(s)) continue;
+			at = Math.ceil(at / a) * a + Math.max(16, Math.ceil(s / 16) * 16);
+		}
+		return at <= StagingRing.SIZE;
+	}
+
+	alloc(bytes: number): GPUBufferBinding {
+		const size = Math.max(16, Math.ceil(bytes / 16) * 16);
+		const offset = Math.ceil(this.used / this.align()) * this.align();
+		if (offset + size > StagingRing.SIZE) throw new Error('staging ring overflow: call fits() and drain first');
+		if (!this.buf) this.buf = this.gpu.buffer(StagingRing.SIZE, 'staging-ring');
+		this.used = offset + size;
+		return { buffer: this.buf, offset, size };
+	}
+
+	/** Reuse the space. Only once no queued or recorded work still reads the contents. */
+	reset(): void {
+		this.used = 0;
+	}
+
+	release(): void {
+		if (this.buf) this.gpu.release(this.buf);
+		this.buf = null;
+		this.used = 0;
 	}
 }
 
