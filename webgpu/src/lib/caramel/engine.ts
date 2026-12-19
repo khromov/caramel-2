@@ -676,18 +676,28 @@ export class CaramelEngine {
 		let bestScore = -1e9;
 		let bestWav: Float32Array | null = null;
 		let bestStopped = false;
+		const candPatches = (k: number) => {
+			const patches = new Float32Array(lengths[k] * PF);
+			for (let p = 0; p < lengths[k]; p++) {
+				patches.set(allPatches.subarray((p * B + k) * PF, (p * B + k + 1) * PF), p * PF);
+			}
+			return patches;
+		};
+		// Candidate k + 1's decode is queued on the GPU before candidate k is scored on the CPU.
+		let nextPatches = candPatches(0);
+		let nextWav = this.vstream.begin(nextPatches, req.signal);
 		for (let k = 0; k < B; k++) {
 			if (req.signal?.aborted) {
+				await nextWav().catch(() => {});
 				yield emptyDone(tPrefill - t0);
 				return;
 			}
-			const len = lengths[k];
-			const patches = new Float32Array(len * PF);
-			for (let p = 0; p < len; p++) {
-				patches.set(allPatches.subarray((p * B + k) * PF, (p * B + k + 1) * PF), p * PF);
+			const patches = nextPatches;
+			const wav = await nextWav();
+			if (k + 1 < B && !req.signal?.aborted) {
+				nextPatches = candPatches(k + 1);
+				nextWav = this.vstream.begin(nextPatches, req.signal);
 			}
-			this.vstream.reset();
-			const wav = await this.vstream.decode(patches, req.signal);
 			if (req.signal?.aborted) {
 				yield emptyDone(tPrefill - t0);
 				return;

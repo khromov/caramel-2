@@ -385,6 +385,70 @@ export class VocoderStream {
 		this.staging.destroy();
 	}
 
+	/** Chunks (of maxFrames latent frames) per command buffer and map in `begin`. */
+	static GROUP_CHUNKS = 16;
+
+	/**
+	 * Start decoding latents [frames, 64] from a fresh state. Same programs, chunking and data as
+	 * `reset()` + `decode()`, so the samples are bit-identical, but up to GROUP_CHUNKS chunks go into
+	 * one command buffer with one map (instead of one submit and one map per chunk). The first
+	 * command buffer is submitted before this returns, so the GPU can work while the caller does
+	 * other things; the returned function waits for the samples (call it exactly once, before the
+	 * next `begin`). The latents copy and the group's readback buffer exist only until then.
+	 */
+	begin(latents: Float32Array, signal?: AbortSignal): () => Promise<Float32Array> {
+		const dev = this.voc.gpu.device;
+		const C = this.voc.latDim;
+		const hop = this.voc.hop;
+		const frames = latents.length / C;
+		const out = new Float32Array(frames * hop);
+		if (frames === 0) return async () => out;
+		const chunkFrames = this.maxFrames;
+		const nChunks = Math.ceil(frames / chunkFrames);
+		const groupFrames = Math.min(frames, VocoderStream.GROUP_CHUNKS * chunkFrames);
+		const latAll = dev.createBuffer({ size: Math.ceil(latents.byteLength / 4) * 4, usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST, label: 'voc_lat_all' });
+		const staging = dev.createBuffer({ size: groupFrames * hop * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST, label: 'voc_group_staging' });
+		dev.queue.writeBuffer(latAll, 0, latents.buffer, latents.byteOffset, latents.byteLength);
+		const submitGroup = (c0: number): number => {
+			const enc = dev.createCommandEncoder();
+			if (c0 === 0) for (const b of this.state) enc.clearBuffer(b);
+			let bytes = 0;
+			for (let c = c0; c < Math.min(nChunks, c0 + VocoderStream.GROUP_CHUNKS); c++) {
+				const f0 = c * chunkFrames;
+				const n = Math.min(chunkFrames, frames - f0);
+				enc.copyBufferToBuffer(latAll, f0 * C * 4, this.lat, 0, n * C * 4);
+				const pass = enc.beginComputePass();
+				this.program(n).encode(pass);
+				pass.end();
+				enc.copyBufferToBuffer(this.audio, 0, staging, (f0 - c0 * chunkFrames) * hop * 4, n * hop * 4);
+				bytes = (f0 + n - c0 * chunkFrames) * hop * 4;
+			}
+			dev.queue.submit([enc.finish()]);
+			return bytes;
+		};
+		let pendingBytes = submitGroup(0);
+		return async () => {
+			try {
+				for (let c0 = 0; c0 < nChunks; c0 += VocoderStream.GROUP_CHUNKS) {
+					let mapped = false;
+					try {
+						await staging.mapAsync(GPUMapMode.READ, 0, pendingBytes);
+						mapped = true;
+						out.set(new Float32Array(staging.getMappedRange(0, pendingBytes)), c0 * chunkFrames * hop);
+					} finally {
+						if (mapped) staging.unmap();
+					}
+					if (signal?.aborted) return new Float32Array(0);
+					if (c0 + VocoderStream.GROUP_CHUNKS < nChunks) pendingBytes = submitGroup(c0 + VocoderStream.GROUP_CHUNKS);
+				}
+				return out;
+			} finally {
+				staging.destroy();
+				latAll.destroy();
+			}
+		};
+	}
+
 	/** Zero the convolution history (start of a new utterance). */
 	reset(): void {
 		const enc = this.voc.gpu.device.createCommandEncoder();

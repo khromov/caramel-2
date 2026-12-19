@@ -1,4 +1,4 @@
-import { Gpu, Program, UniformArena, type BufRef, type Grid, type PerfOpts, type Q8Mode, type View, type VocMode } from './gpu';
+import { Gpu, Program, UniformArena, type BufRef, type Grid, type LowBitMode, type PerfOpts, type Q8Mode, type View, type VocMode } from './gpu';
 import * as K from './kernels';
 import type { QuantFmt } from './quant';
 import * as KF from './kernels_fast';
@@ -46,6 +46,9 @@ export class Ops {
 	readonly pos: GPUBuffer;
 	readonly vocMode: VocMode;
 	readonly q8Mode: Q8Mode;
+	readonly lowBit: LowBitMode;
+	/** Fuse rmsnorm / siluMul with the SDOT activation quantiser (bit-identical; see normLinear). */
+	fuseQuantX = true;
 	/** Tuning knobs for the skinny linear kernel (rows per thread by M). */
 	rpt = (M: number) => (M === 1 ? 4 : 2);
 
@@ -69,6 +72,7 @@ export class Ops {
 		this.pos = gpu.buffer(16, 'pos');
 		this.vocMode = perf.vocMode ?? 'baseline';
 		this.q8Mode = perf.q8Mode ?? 'baseline';
+		this.lowBit = perf.lowBit ?? 'tiled';
 	}
 
 	destroy(): void {
@@ -149,7 +153,7 @@ export class Ops {
 		lin: Linear,
 		y: View,
 		M: number,
-		o: { act?: K.Act; acc?: boolean; label?: string; fsqScale?: number } = {}
+		o: { act?: K.Act; acc?: boolean; label?: string; fsqScale?: number; preQuantized?: boolean } = {}
 	): void {
 		const act = o.act ?? 'none';
 		const acc = !!o.acc;
@@ -234,8 +238,10 @@ export class Ops {
 				}
 				const nG = lin.K / 64;
 				const { xq, xs } = this.ensureXq(M, lin.K);
-				const uq = this.arena.alloc([M, lin.K, nG, x.stride, x.off, 0, 0, 0]);
-				this.d(prog, KF.quantizeX64WGSL(this.gpu.subgroupSize), `${label} quantX`, [uq, x.buf, xq, xs], [ceil(nG, 4), M, 1]);
+				if (!o.preQuantized) {
+					const uq = this.arena.alloc([M, lin.K, nG, x.stride, x.off, 0, 0, 0]);
+					this.d(prog, KF.quantizeX64WGSL(this.gpu.subgroupSize), `${label} quantX`, [uq, x.buf, xq, xs], [ceil(nG, 4), M, 1]);
+				}
 
 				const { tn, wgX } = lin.repack;
 				let tm = 4;
@@ -271,8 +277,10 @@ export class Ops {
 			if (this.q8Mode === 'sdot' && this.gpu.sdot && this.gpu.subgroups && M <= 4 && lin.K % 256 === 0 && aligned4) {
 				const nG = lin.K / 64;
 				const { xq, xs } = this.ensureXq(M, lin.K);
-				const uq = this.arena.alloc([M, lin.K, nG, x.stride, x.off, 0, 0, 0]);
-				this.d(prog, KF.quantizeX64WGSL(this.gpu.subgroupSize), `${label} quantX`, [uq, x.buf, xq, xs], [ceil(nG, 4), M, 1]);
+				if (!o.preQuantized) {
+					const uq = this.arena.alloc([M, lin.K, nG, x.stride, x.off, 0, 0, 0]);
+					this.d(prog, KF.quantizeX64WGSL(this.gpu.subgroupSize), `${label} quantX`, [uq, x.buf, xq, xs], [ceil(nG, 4), M, 1]);
+				}
 				const rpt = lin.N >= 4096 ? 1 : 2;
 				const sgsPerWg = 4;
 				const code = KF.q5SdotSgQ8WGSL({
@@ -349,6 +357,12 @@ export class Ops {
 			}
 		}
 
+		if (o.preQuantized) throw new Error(`${label}: preQuantized input needs an SDOT linear`);
+
+		// ---- q4a / q3a direct kernels (bit-identical to tiledWGSL) ----
+		if ((lin.fmt === 'q4a' || lin.fmt === 'q3a') && M >= 2 && this.lowBitDirect(prog, x, lin, y, M, act, acc, label, o.fsqScale)) return;
+		if (lin.repack) throw new Error(`${label}: repacked ${lin.fmt} weights need the direct low-bit kernel at M >= 2`);
+
 		// ---- Baseline path (bf16 / q4 / f32<=32 / q8 baseline) ----
 		const baseFmt = lin.fmt as K.WFmt;
 		if (M >= 2) {
@@ -361,12 +375,76 @@ export class Ops {
 		if (x.stride % align || x.off % align) throw new Error(`${label}: x view not ${align}-aligned`);
 		// Baseline linearWGSL uses LANES = 32, so only enable subgroups when hardware subgroupSize === 32.
 		const sg32 = this.gpu.subgroups && this.gpu.subgroupSize === 32;
+		if ((baseFmt === 'q4a' || baseFmt === 'q3a') && this.lowBit === 'direct' && this.gpu.subgroups && !sg32 && MT === 1 && RPT === 4) {
+			// Same bits as linearWGSL's workgroup-tree reduction below, without barriers (lowBitGemvWGSL).
+			const sgsPerWg = 8;
+			const code = KF.lowBitGemvWGSL({ fmt: baseFmt, G: lin.G!, rpt: RPT, sgsPerWg, bias: !!lin.bias, act, acc, fsqScale: o.fsqScale });
+			const u = this.arena.alloc([M, lin.N, lin.K, x.stride, x.off, y.stride, y.off, 0]);
+			const b: (GPUBuffer | GPUBufferBinding)[] = [u, x.buf, lin.w, y.buf, lin.scales!];
+			if (lin.bias) b.push(lin.bias);
+			this.d(prog, code, label, b, [ceil(lin.N, sgsPerWg * RPT), 1, 1]);
+			return;
+		}
 		const code = K.linearWGSL({ fmt: baseFmt, MT, RPT, bias: !!lin.bias, act, acc, sg: sg32, G: lin.G, fsqScale: o.fsqScale });
 		const u = this.arena.alloc([M, lin.N, lin.K, x.stride, x.off, y.stride, y.off, 0]);
 		const b: (GPUBuffer | GPUBufferBinding)[] = [u, x.buf, lin.w, y.buf];
 		if (lin.scales) b.push(lin.scales);
 		if (lin.bias) b.push(lin.bias);
 		this.d(prog, code, label, b, [ceil(lin.N, K.GROUPS * RPT), ceil(M, MT), 1]);
+	}
+
+	/**
+	 * q4a / q3a at M >= 2 with `lowBitDirectWGSL`: the same split-K (Ops.tileShape), partial sums,
+	 * reduce and epilogue as `tiled`, so the output bits match it. Returns false when the direct
+	 * kernel does not apply (then `tiled` runs); repacked weights always take it.
+	 */
+	private lowBitDirect(prog: Program, x: View, lin: Linear, y: View, M: number, act: K.Act, acc: boolean, label: string, fsqScale?: number): boolean {
+		const fmt = lin.fmt as 'q4a' | 'q3a';
+		const aligned = x.stride % 4 === 0 && x.off % 4 === 0 && lin.K % 32 === 0;
+		if (!lin.repack && (this.lowBit !== 'direct' || M > 32 || !aligned)) return false;
+		if (!aligned) throw new Error(`${label}: repacked ${fmt} needs 4-aligned x and K % 32 == 0`);
+		const maxWg = this.gpu.device.limits.maxComputeWorkgroupStorageSize;
+		const { splits, kPer } = Ops.tileShape(M, lin.N, lin.K, this.targetWgs, maxWg);
+		const split = splits > 1;
+		const part = split ? this.ensurePart(splits * M * lin.N, label) : null;
+		let tm: number, tn: number, wgX: number, wgY: number;
+		if (lin.repack) {
+			tn = lin.repack.tn;
+			wgX = 16;
+			tm = tn >= 4 ? 4 : 8;
+			wgY = Math.min(tn >= 4 ? 8 : 4, ceil(M, tm));
+		} else if (M <= 4) {
+			tm = M;
+			tn = 1;
+			wgX = 64;
+			wgY = 1;
+		} else {
+			tm = 4;
+			tn = 2;
+			wgX = 32;
+			wgY = ceil(M, tm);
+		}
+		const code = KF.lowBitDirectWGSL({ fmt, G: lin.G!, tm, tn, wgX, wgY, repack: !!lin.repack, split, bias: !!lin.bias, act, acc, fsqScale });
+		const u = this.arena.alloc([M, lin.N, lin.K, x.stride, x.off, y.stride, y.off, kPer]);
+		const b: (GPUBuffer | GPUBufferBinding)[] = [u, x.buf, lin.w, part ?? y.buf, lin.scales!];
+		if (lin.bias && !split) b.push(lin.bias);
+		this.d(prog, code, label, b, [ceil(lin.N, tn * wgX), ceil(M, tm * wgY), splits]);
+		if (part) {
+			const ur = this.arena.alloc([M, lin.N, splits, y.stride, y.off, 0, 0, 0]);
+			const rb: (GPUBuffer | GPUBufferBinding)[] = [ur, part, y.buf];
+			if (lin.bias) rb.push(lin.bias);
+			this.d(prog, K.splitReduceWGSL({ bias: !!lin.bias, act, acc, fsqScale }), `${label} reduce`, rb, [ceil(lin.N, 256), M, 1]);
+		}
+		return true;
+	}
+
+	/** Tile-interleave row-major q4a words + scales for the repacked direct kernel (see repackLowBitWGSL). */
+	repackLowBit(prog: Program, srcW: BufRef, srcS: BufRef, dstW: BufRef, dstS: BufRef, N: number, Kval: number, G: number, tn: number) {
+		const tileN = tn * 16;
+		const nT = ceil(N, tileN);
+		const total = Math.max(nT * (Kval / 8) * tileN, nT * (Kval / G) * tileN);
+		const u = this.arena.alloc([N, Kval / 8, Kval / G, tn, nT, 0, 0, 0]);
+		this.d(prog, KF.repackLowBitWGSL, 'repack_lowbit', [u, srcW, dstW, srcS, dstS], grid1(total, 64));
 	}
 
 	/** Pick tile shape and split-K for an M x N x K product. */
@@ -532,6 +610,46 @@ export class Ops {
 			a.L, a.S, a.H, group, v.s, v.o, v.b, v.h, a.out.stride, a.out.off, a.usePos ? 1 : 0, 0, 0, 0, 0, 0
 		]);
 		this.d(prog, K.attnPvWGSL, 'attn_pv', [up, a.scores, v.buf, a.out.buf, this.pos], [a.L, a.H, a.B]);
+	}
+
+	/**
+	 * True when linear(x, lin) at M rows starts by quantising x per 64 for an SDOT kernel: then the
+	 * producer of x can write the quantised form directly (normLinear / siluMulLinear).
+	 */
+	private sdotQuantizesX(lin: Linear, M: number, x: View): boolean {
+		if (lin.fmt !== 'q8' || (lin.G ?? 64) !== 64 || !this.gpu.sdot || !this.gpu.subgroups) return false;
+		if (x.stride % 4 !== 0 || x.off % 4 !== 0 || lin.K % 64 !== 0) return false;
+		if (lin.repack) return true;
+		return this.q8Mode === 'sdot' && M <= 4 && lin.K % 256 === 0;
+	}
+
+	/** rmsnorm(x) into hn, then hn W^T into y. With an SDOT linear the two quantise in one pass (rmsnormQuantX64WGSL) and hn is not written. */
+	normLinear(prog: Program, x: View, wn: GPUBuffer, hn: View, lin: Linear, y: View, M: number, N: number, eps: number, o: { act?: K.Act; acc?: boolean; label?: string } = {}): void {
+		if (this.fuseQuantX && this.sdotQuantizesX(lin, M, hn) && hn.off === 0 && hn.stride === N && N === lin.K) {
+			const nG = N / 64;
+			const { xq, xs } = this.ensureXq(M, N);
+			const u = this.arena.alloc([N, x.stride, x.off, nG, 0, { f: eps }, 0, 0]);
+			this.d(prog, KF.rmsnormQuantX64WGSL(this.gpu.subgroupSize), 'rmsnorm_quantX', [u, x.buf, wn, xq, xs], [M, 1, 1]);
+			this.linear(prog, hn, lin, y, M, { ...o, preQuantized: true });
+			return;
+		}
+		this.rmsnorm(prog, x, wn, hn, M, N, eps);
+		this.linear(prog, hn, lin, y, M, o);
+	}
+
+	/** silu(gate) * up into act, then act W^T into y. With an SDOT linear the two quantise in one pass (siluMulQuantX64WGSL) and act is not written. */
+	siluMulLinear(prog: Program, gu: GPUBuffer, act: GPUBuffer, lin: Linear, y: View, M: number, I: number, o: { act?: K.Act; acc?: boolean; label?: string } = {}): void {
+		const actView: View = { buf: act, off: 0, stride: I };
+		if (this.fuseQuantX && this.sdotQuantizesX(lin, M, actView) && I === lin.K) {
+			const nG = I / 64;
+			const { xq, xs } = this.ensureXq(M, I);
+			const u = this.arena.alloc([M, I, nG, 0]);
+			this.d(prog, KF.siluMulQuantX64WGSL(this.gpu.subgroupSize), 'silu_mul_quantX', [u, gu, xq, xs], [ceil(nG, 4), M, 1]);
+			this.linear(prog, actView, lin, y, M, { ...o, preQuantized: true });
+			return;
+		}
+		this.siluMul(prog, gu, act, M, I);
+		this.linear(prog, actView, lin, y, M, o);
 	}
 
 	siluMul(prog: Program, gu: GPUBuffer, out: GPUBuffer, M: number, I: number): void {

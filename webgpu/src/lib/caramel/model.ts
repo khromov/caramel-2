@@ -1,6 +1,7 @@
 import { Gpu, Program, SlabPool, UniformArena, cols, refSize, rows, view, type Q8Mode, type View } from './gpu';
 import { guidanceSchedule, ropeTables, sinEmb, bf16ToF32, type ScheduleName } from './math';
 import { Ops, type Linear, type Pos, type Rope } from './ops';
+import { lowBitRepackBytes, repackLowBitCpu } from './kernels_fast';
 import { info, rawBytes, readF32, type SafeTensors } from './safetensors';
 import type { WFmt } from './kernels';
 import {
@@ -155,18 +156,23 @@ class Loader {
 	 * Linear from one or more [Ni, K] bf16 or pre-quantized tensors stacked along N, optional bias.
 	 * `repack` asks for the sdot tile layout: it applies only to q8 weights with the default group of
 	 * 64 on GPUs with packed dot + subgroups, and is ignored for every other format.
+	 * `lowBitTn` asks for the tile layout of the direct q4a kernel (tn columns per thread): it applies
+	 * only to q4a weights when the direct low-bit kernels are on (Ops.lowBit), and is ignored otherwise.
 	 */
 	async linear(
 		names: string[],
 		bias?: string,
 		fmtOverride?: LinearQuant | LinearFmt,
-		repack?: { tn: number; wgX: number }
+		repack?: { tn: number; wgX: number },
+		lowBitTn?: number
 	): Promise<Linear> {
 		this.checkAbort();
 		const infos = names.map((n) => info(this.st, n));
 		const pq = this.prequantMeta(names[0], infos[0].dtype);
 		const wantRepack = (fmt: QuantFmt, G: number, K: number) =>
 			fmt === 'q8' && G === 64 && !!repack && this.gpu.sdot && this.gpu.subgroups && K % 64 === 0;
+		const wantLowBit = (fmt: QuantFmt, G: number, K: number) =>
+			fmt === 'q4a' && !!lowBitTn && this.ops.lowBit === 'direct' && K % 32 === 0 && K % G === 0;
 		let lin: Linear;
 		if (pq) {
 			const shapes = names.map((n, i) => {
@@ -184,6 +190,33 @@ class Loader {
 			}
 			const N = shapes.reduce((a, s) => a + s.N, 0);
 			const { wBytes, sBytes } = weightBytesFor(N, K, pq.fmt, pq.G);
+			if (wantLowBit(pq.fmt, pq.G, K)) {
+				// Tile-interleave on the CPU and upload once: no GPU staging copy.
+				const words = new Uint32Array(wBytes / 4);
+				const scales = new Uint32Array(sBytes / 4);
+				let wo = 0;
+				let so = 0;
+				for (let i = 0; i < names.length; i++) {
+					const wb = await rawBytes(this.st, names[i]);
+					const sb = await rawBytes(this.st, `${names[i]}_scale`);
+					if (wb.byteLength !== shapes[i].wBytes) throw new Error(`${names[i]}: expected ${shapes[i].wBytes} weight bytes, got ${wb.byteLength}`);
+					if (sb.byteLength !== shapes[i].sBytes) throw new Error(`${names[i]}_scale: expected ${shapes[i].sBytes} scale bytes, got ${sb.byteLength}`);
+					new Uint8Array(words.buffer).set(wb, wo);
+					new Uint8Array(scales.buffer).set(sb, so);
+					wo += wb.byteLength;
+					so += sb.byteLength;
+					this.tick(wb.byteLength + sb.byteLength, names[i]);
+				}
+				const rp = repackLowBitCpu(words, scales, N, K, pq.G, lowBitTn!);
+				const w = this.pool.alloc(rp.w.byteLength, names[0] + '.qr');
+				const sc = this.pool.alloc(rp.s.byteLength, names[0] + '.sr');
+				this.gpu.write(w, 0, rp.w);
+				this.gpu.write(sc, 0, rp.s);
+				this.weightBytes += refSize(w) + refSize(sc);
+				const lin: Linear = { fmt: 'q4a', N, K, G: pq.G, w, scales: sc, repack: { tn: lowBitTn!, wgX: 16 } };
+				if (bias) lin.bias = await this.f32(bias);
+				return lin;
+			}
 			// With the sdot repack these uploads are staging: the repacked copy is what stays resident.
 			const doRepack = wantRepack(pq.fmt, pq.G, K);
 			const w = doRepack ? this.gpu.buffer(wBytes, names[0] + '.q-raw') : this.pool.alloc(wBytes, names[0] + '.q');
@@ -258,12 +291,24 @@ class Loader {
 				}
 				const { wBytes, sBytes } = weightBytesFor(N, K, q, G);
 				const doRepack = wantRepack(q, G, K);
-				const w = doRepack ? this.gpu.buffer(wBytes, names[0] + '.q-raw') : this.pool.alloc(wBytes, names[0] + '.q');
-				const scales = doRepack ? this.gpu.buffer(sBytes, names[0] + '.s-raw') : this.pool.alloc(sBytes, names[0] + '.s');
+				const doLowBit = wantLowBit(q, G, K);
+				// Raw words that get repacked are staging (their own buffers, freed at drain); the rest stay resident in slabs.
+				const raw = doRepack || doLowBit;
+				const w = raw ? this.gpu.buffer(wBytes, names[0] + '.q-raw') : this.pool.alloc(wBytes, names[0] + '.q');
+				const scales = raw ? this.gpu.buffer(sBytes, names[0] + '.s-raw') : this.pool.alloc(sBytes, names[0] + '.s');
 				const prog = new Program();
 				this.ops.quantize(prog, src, w, scales, N * K, q, G);
 				if (doRepack) {
 					lin = this.repackQ8(prog, names[0], w as GPUBuffer, scales as GPUBuffer, N, K, repack!);
+				} else if (doLowBit) {
+					const rb = lowBitRepackBytes(N, K, G, lowBitTn!);
+					const wr = this.pool.alloc(rb.wBytes, names[0] + '.qr');
+					const sr = this.pool.alloc(rb.sBytes, names[0] + '.sr');
+					this.weightBytes += refSize(wr) + refSize(sr);
+					this.ops.repackLowBit(prog, w, scales, wr, sr, N, K, G, lowBitTn!);
+					this.staging.push(w as GPUBuffer, scales as GPUBuffer);
+					this.stagingBytes += refSize(w) + refSize(scales);
+					lin = { fmt: 'q4a', N, K, G, w: wr, scales: sr, repack: { tn: lowBitTn!, wgX: 16 } };
 				} else {
 					this.weightBytes += refSize(w) + refSize(scales);
 					lin = { fmt: q, N, K, G, w, scales };
@@ -327,20 +372,23 @@ class Loader {
 		kvh: number,
 		eps: number,
 		nLayers = cfg.num_layers,
-		repackMode: 'none' | 'encoder' | 'decoder' = 'none'
+		repackMode: 'none' | 'encoder' | 'decoder' = 'none',
+		lowBitRepack = false
 	): Promise<Stack> {
 		const layers: Layer[] = [];
 		const rep16 = repackMode !== 'none' ? { tn: 4, wgX: 16 } : undefined;
 		const repGu = repackMode === 'decoder' ? { tn: 4, wgX: 8 } : rep16;
+		// Columns per thread of the direct q4a kernel's tile layout (measured on Mali-G78 at M = 88).
+		const lb = (tn: number) => (lowBitRepack ? tn : undefined);
 		for (let i = 0; i < nLayers; i++) {
 			const p = `${prefix}.layers.${i}`;
 			layers.push({
 				ln1: await this.f32(`${p}.input_layernorm.weight`),
 				ln2: await this.f32(`${p}.post_attention_layernorm.weight`),
-				qkv: await this.linear([`${p}.self_attn.q_proj.weight`, `${p}.self_attn.k_proj.weight`, `${p}.self_attn.v_proj.weight`], undefined, undefined, rep16),
-				o: await this.linear([`${p}.self_attn.o_proj.weight`], undefined, undefined, rep16),
-				gu: await this.linear([`${p}.mlp.gate_proj.weight`, `${p}.mlp.up_proj.weight`], undefined, undefined, repGu),
-				down: await this.linear([`${p}.mlp.down_proj.weight`], undefined, undefined, rep16)
+				qkv: await this.linear([`${p}.self_attn.q_proj.weight`, `${p}.self_attn.k_proj.weight`, `${p}.self_attn.v_proj.weight`], undefined, undefined, rep16, lb(4)),
+				o: await this.linear([`${p}.self_attn.o_proj.weight`], undefined, undefined, rep16, lb(2)),
+				gu: await this.linear([`${p}.mlp.gate_proj.weight`, `${p}.mlp.up_proj.weight`], undefined, undefined, repGu, lb(4)),
+				down: await this.linear([`${p}.mlp.down_proj.weight`], undefined, undefined, rep16, lb(4))
 			});
 		}
 		return {
@@ -429,7 +477,9 @@ export class AcousticModel {
 			m.base = await L.stack('base_lm', b, kvh, b.rms_eps);
 			m.residual = await L.stack('residual_lm', b, kvh, b.rms_eps, b.residual_layers);
 			m.encoder = await L.stack('feat_encoder.encoder', cfg.encoder, kvh, b.rms_eps, cfg.encoder.num_layers, doSdotRepack ? 'encoder' : 'none');
-			m.decoder = await L.stack('feat_decoder.estimator.decoder', cfg.flow, kvh, b.rms_eps, cfg.flow.num_layers, doSdotRepack ? 'decoder' : 'none');
+			// The flow decoder always runs at M >= 8 (never the M = 1 GEMV), so its q4a layers can take the
+			// tile layout of the direct low-bit kernel.
+			m.decoder = await L.stack('feat_decoder.estimator.decoder', cfg.flow, kvh, b.rms_eps, cfg.flow.num_layers, doSdotRepack ? 'decoder' : 'none', ops.lowBit === 'direct');
 			// Small projections stay bf16 by default: they are a tiny share of the bytes.
 			const smallFmt = effectivePolicy.small ?? { fmt: 'bf16' as const };
 			const small = (names: string[], bias?: string) => L.linear(names, bias, smallFmt);
@@ -541,8 +591,7 @@ export class AcousticModel {
 		let finalM = a.normRows ?? M;
 		for (let li = 0; li < st.layers.length; li++) {
 			const ly = st.layers[li];
-			ops.rmsnorm(prog, x, ly.ln1, hn, M, st.hidden, st.eps);
-			ops.linear(prog, hn, ly.qkv, qkv, M, { label: 'qkv' });
+			ops.normLinear(prog, x, ly.ln1, hn, ly.qkv, qkv, M, st.hidden, st.eps, { label: 'qkv' });
 			if (a.rope) ops.rope(prog, qkv, M, a.L, H + st.kvh, a.rope, a.ropePos);
 			const prune = a.pruneLast && !a.kv && li === st.layers.length - 1 ? a.pruneLast : null;
 			if (prune) {
@@ -570,10 +619,8 @@ export class AcousticModel {
 					prune.count * st.hidden
 				);
 				ops.linear(prog, attn, ly.o, xp, Mp, { acc: true, label: 'o_proj' });
-				ops.rmsnorm(prog, xp, ly.ln2, hn, Mp, st.hidden, st.eps);
-				ops.linear(prog, hn, ly.gu, view(sc.gu, 2 * st.inter), Mp, { label: 'gate_up' });
-				ops.siluMul(prog, sc.gu, sc.act, Mp, st.inter);
-				ops.linear(prog, view(sc.act, st.inter), ly.down, xp, Mp, { acc: true, label: 'down' });
+				ops.normLinear(prog, xp, ly.ln2, hn, ly.gu, view(sc.gu, 2 * st.inter), Mp, st.hidden, st.eps, { label: 'gate_up' });
+				ops.siluMulLinear(prog, sc.gu, sc.act, ly.down, xp, Mp, st.inter, { acc: true, label: 'down' });
 				finalX = xp;
 				finalM = Mp;
 				break;
@@ -592,10 +639,8 @@ export class AcousticModel {
 				});
 			}
 			ops.linear(prog, attn, ly.o, x, M, { acc: true, label: 'o_proj' });
-			ops.rmsnorm(prog, x, ly.ln2, hn, M, st.hidden, st.eps);
-			ops.linear(prog, hn, ly.gu, view(sc.gu, 2 * st.inter), M, { label: 'gate_up' });
-			ops.siluMul(prog, sc.gu, sc.act, M, st.inter);
-			ops.linear(prog, view(sc.act, st.inter), ly.down, x, M, { acc: true, label: 'down' });
+			ops.normLinear(prog, x, ly.ln2, hn, ly.gu, view(sc.gu, 2 * st.inter), M, st.hidden, st.eps, { label: 'gate_up' });
+			ops.siluMulLinear(prog, sc.gu, sc.act, ly.down, x, M, st.inter, { acc: true, label: 'down' });
 		}
 		ops.rmsnorm(prog, finalX, st.norm, out, finalM, st.hidden, st.eps);
 	}

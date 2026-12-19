@@ -22,10 +22,16 @@ export interface Dispatch {
 
 export type VocMode = 'baseline' | 'f32_repack' | 'f16_repack';
 export type Q8Mode = 'baseline' | 'f16_sg' | 'sdot';
+/**
+ * Kernels for q4a / q3a weights (the Balanced / Compact presets). `direct` is barrier-free and
+ * bit-identical to `tiled` (see lowBitDirectWGSL); only the speed differs between GPUs.
+ */
+export type LowBitMode = 'tiled' | 'direct';
 
 export interface PerfOpts {
 	vocMode?: VocMode;
 	q8Mode?: Q8Mode;
+	lowBit?: LowBitMode;
 	l11Prune?: boolean;
 	pipelineSync?: boolean;
 }
@@ -47,9 +53,21 @@ export function defaultPerfOpts(gpu: Gpu): Required<PerfOpts> {
 				: gpu.f16 || gpu.subgroups
 					? 'f16_sg'
 					: 'baseline',
+		lowBit: defaultLowBit(vendor),
 		l11Prune: true,
 		pipelineSync: true
 	};
+}
+
+/**
+ * The direct q4a/q3a kernels need no optional feature and give the same bits as the tiled ones,
+ * so this only picks the faster of two equivalent kernels. Measured: ARM Mali-G78 (2-5x faster).
+ * Unmeasured vendors get the direct kernels too: they avoid the workgroup-memory staging and
+ * barriers that mobile GPUs handle worst.
+ */
+function defaultLowBit(vendor: string): LowBitMode {
+	void vendor;
+	return 'direct';
 }
 
 /**
@@ -65,6 +83,7 @@ export function resolvePerfOpts(gpu: Gpu, opts: PerfOpts = {}): Required<PerfOpt
 	return {
 		vocMode: vocMode === 'f16_repack' && !gpu.f16 ? 'f32_repack' : vocMode,
 		q8Mode: q8Mode === 'sdot' && !(gpu.sdot && gpu.subgroups) ? 'f16_sg' : q8Mode,
+		lowBit: opts.lowBit ?? d.lowBit,
 		l11Prune: opts.l11Prune ?? d.l11Prune,
 		pipelineSync: opts.pipelineSync ?? d.pipelineSync
 	};
