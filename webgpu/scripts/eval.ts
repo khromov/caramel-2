@@ -5,11 +5,12 @@
  *
  * Usage:
  *   tsx scripts/eval.ts [--fast] [--formats bf16,q8,q4,q4_k_m,q4_k_s] [--out webgpu/generations/eval] [--no-wav]
+ *                       [--perf '{"q8Direct":true}']   (PerfOpts for the evaluated formats, not the bf16 reference)
  */
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CaramelEngine, SAMPLE_RATE, type EngineSources, type SpeakStats } from '../src/lib/caramel/engine';
+import { CaramelEngine, SAMPLE_RATE, type EngineSources, type PerfOpts, type SpeakStats } from '../src/lib/caramel/engine';
 import { policyForFormat, uniformPolicy, type LinearFmt, type QuantPolicy } from '../src/lib/caramel/quant';
 import { promptIds, type Style, type Voice } from '../src/lib/caramel/text';
 import {
@@ -218,6 +219,8 @@ export interface EvaluatePolicyOpts {
 	outWavDir?: string;
 	includeAudio?: boolean;
 	onProgress?: (msg: string) => void;
+	/** PerfOpts overrides for the engine (e.g. to evaluate a kernel option off its default device). */
+	perf?: PerfOpts;
 }
 
 const log = (...a: unknown[]) => process.stderr.write(a.join(' ') + '\n');
@@ -456,7 +459,7 @@ export async function evaluatePolicy(
 	const vocoderOnly = opts.vocoderOnly ?? false;
 
 	const tLoad0 = performance.now();
-	const engine = await CaramelEngine.load(gpuApi, sources, { policy });
+	const engine = await CaramelEngine.load(gpuApi, sources, { ...opts.perf, policy });
 	const loadTimeSec = (performance.now() - tLoad0) / 1000;
 
 	const loadMem = engine.memoryStats();
@@ -692,10 +695,12 @@ function parseCliArgs(argv: string[]) {
 	let formatSpecs = ['bf16', 'q8', 'q4'];
 	let outDir = path.join(ROOT, 'webgpu', 'generations', 'eval');
 	let noWav = false;
+	let perf: PerfOpts | undefined;
 
 	for (let i = 0; i < argv.length; i++) {
 		const a = argv[i];
 		if (a === '--fast') fast = true;
+		else if (a === '--perf' && argv[i + 1]) perf = JSON.parse(argv[++i]) as PerfOpts;
 		else if (a === '--no-wav') noWav = true;
 		else if (a === '--formats' && argv[i + 1]) {
 			formatSpecs = argv[++i]
@@ -714,14 +719,14 @@ function parseCliArgs(argv: string[]) {
 			outDir = path.resolve(a.slice('--out='.length));
 		} else if (a === '--help' || a === '-h') {
 			console.log(
-				'Usage: tsx scripts/eval.ts [--fast] [--formats bf16,q8,q4,q4_k_m,q4_k_s] [--out <dir>] [--no-wav]'
+				'Usage: tsx scripts/eval.ts [--fast] [--formats bf16,q8,q4,q4_k_m,q4_k_s] [--out <dir>] [--no-wav] [--perf <PerfOpts JSON>]'
 			);
 			process.exit(0);
 		} else {
 			throw new Error(`Unknown CLI argument: ${a}`);
 		}
 	}
-	return { fast, formatSpecs, outDir, noWav };
+	return { fast, formatSpecs, outDir, noWav, perf };
 }
 
 function stripAudioTakes(r: PolicyEvalResult) {
@@ -736,7 +741,7 @@ function stripAudioTakes(r: PolicyEvalResult) {
 }
 
 async function main() {
-	const { fast, formatSpecs, outDir, noWav } = parseCliArgs(process.argv.slice(2));
+	const { fast, formatSpecs, outDir, noWav, perf } = parseCliArgs(process.argv.slice(2));
 	const cases = fast ? FIXTURE_CASES : EVAL_CASES;
 	const policies = formatSpecs.map(parsePolicyName);
 
@@ -784,6 +789,7 @@ async function main() {
 		const res = await evaluatePolicy(gpuApi, sources, policy, {
 			cases,
 			webgpuRef,
+			perf,
 			outWavDir: noWav ? undefined : outDir,
 			includeAudio: false,
 			onProgress: (msg) => log(msg)
