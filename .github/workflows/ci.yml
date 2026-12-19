@@ -1,0 +1,125 @@
+name: CI
+
+# Correctness checks that need no model weights (they are 2.2 GB and not in git): type check,
+# build, the CPU/unit Vitest suites, and the WebGPU kernel tests on a software Vulkan adapter.
+# Tests that need weights skip themselves (describe.skipIf(!haveWeights) in tests/harness.ts).
+
+on:
+  pull_request:
+  push:
+    branches: [webgpu-runtime]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Type check, build, unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: webgpu
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: webgpu/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Type check
+        run: npm run check
+      - name: Build static site
+        run: npm run build
+      - name: Unit tests (all specs except the WebGPU kernel suite)
+        run: npx vitest run --reporter=verbose $(git ls-files 'src/*.spec.ts' 'src/*.test.ts' | grep -vx 'src/lib/caramel/tests/linear.spec.ts')
+
+  # The built app in headless Chromium with ?mock (stand-in engine: no GPU, no model download).
+  # The full e2e test (page.svelte.e2e.ts) needs real Chrome, a GPU and 2.4 GB from Hugging Face.
+  app-smoke:
+    name: App smoke test (?mock, Chromium)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: webgpu
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: webgpu/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Install headless Chromium
+        run: npx playwright install --with-deps --only-shell chromium
+      - name: Build, serve and smoke test in mock mode
+        run: npx playwright test src/routes/mock.e2e.ts
+
+  # linear.spec.ts through Dawn's Vulkan backend on Mesa lavapipe (CPU). lavapipe's subgroup
+  # size is its vector width / 32, and Gpu.create only enables subgroups at 16 or 32 wide, so:
+  #  - 256-bit: subgroups 8 (disabled) -> baseline and f16 kernels; subgroup/sdot tests skip
+  #  - 512-bit: subgroups 16 (Mali-like) -> also the subgroup, f16_sg and sdot kernels
+  # 512-bit runs emulated on AVX2-only runners, so shader compiles are slow: hence the timeout.
+  webgpu-kernels:
+    name: WebGPU kernels (lavapipe, ${{ matrix.vector-bits }}-bit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        vector-bits: [256, 512]
+    env:
+      LP_NATIVE_VECTOR_WIDTH: ${{ matrix.vector-bits }}
+    defaults:
+      run:
+        working-directory: webgpu
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: webgpu/package-lock.json
+      - name: Install Mesa lavapipe (software Vulkan)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends mesa-vulkan-drivers libvulkan1
+      - name: Install dependencies
+        run: npm ci
+      # Fails unless lavapipe gives exactly the subgroup width this leg is for (vector bits / 32) and the
+      # features the kernel tests gate on: otherwise those tests would skip and the job stay green.
+      - name: Check the WebGPU adapter
+        run: |
+          lscpu | grep 'Model name'
+          node --input-type=module -e "
+          import { create, globals } from 'webgpu';
+          Object.assign(globalThis, globals);
+          const gpu = create([]);
+          const a = await gpu.requestAdapter({ powerPreference: 'high-performance' });
+          if (!a) { console.error('no WebGPU adapter'); process.exit(1); }
+          const i = a.info;
+          console.log({ vendor: i.vendor, architecture: i.architecture, device: i.device, description: i.description,
+            subgroupMinSize: i.subgroupMinSize, subgroupMaxSize: i.subgroupMaxSize, isFallbackAdapter: i.isFallbackAdapter });
+          console.log('features:', [...a.features].sort().join(' '));
+          console.log('wgsl:', [...gpu.wgslLanguageFeatures].sort().join(' '));
+          const sg = Number(process.env.LP_NATIVE_VECTOR_WIDTH) / 32;
+          const bad = [
+            i.vendor !== 'mesa' && 'vendor is not mesa (lavapipe)',
+            (i.subgroupMinSize !== sg || i.subgroupMaxSize !== sg) && 'subgroup size is not ' + sg,
+            !a.features.has('shader-f16') && 'no shader-f16',
+            !a.features.has('subgroups') && 'no subgroups',
+            !gpu.wgslLanguageFeatures.has('packed_4x8_integer_dot_product') && 'no packed_4x8_integer_dot_product'
+          ].filter(Boolean);
+          if (bad.length) { console.error('Unexpected adapter: ' + bad.join('; ')); process.exit(1); }
+          process.exit(0);
+          "
+      - name: Kernel tests vs CPU reference
+        run: npx vitest run --reporter=verbose --testTimeout=60000 src/lib/caramel/tests/linear.spec.ts
