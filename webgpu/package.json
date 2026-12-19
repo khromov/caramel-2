@@ -23,6 +23,7 @@
 		"test:gpu": "vitest run src/lib/caramel/tests/linear.spec.ts src/lib/caramel/tests/gpu.spec.ts --silent=false",
 		"profile": "tsx scripts/profile.ts",
 		"drift": "tsx scripts/drift.ts",
+		"promo": "tsx scripts/promo.ts",
 		"eval": "tsx scripts/eval.ts",
 		"export:quant": "tsx scripts/export-quant.ts",
 		"verify:quant": "tsx scripts/verify-quant.ts",
