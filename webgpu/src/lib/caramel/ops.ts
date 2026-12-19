@@ -348,6 +348,16 @@ export class Ops {
 		if (x.stride % align || x.off % align) throw new Error(`${label}: x view not ${align}-aligned`);
 		// Baseline linearWGSL uses LANES = 32, so only enable subgroups when hardware subgroupSize === 32.
 		const sg32 = this.gpu.subgroups && this.gpu.subgroupSize === 32;
+		if ((baseFmt === 'q4a' || baseFmt === 'q3a') && this.lowBit === 'direct' && this.gpu.subgroups && !sg32 && MT === 1 && RPT === 4) {
+			// Same bits as linearWGSL's workgroup-tree reduction below, without barriers (lowBitGemvWGSL).
+			const sgsPerWg = 8;
+			const code = KF.lowBitGemvWGSL({ fmt: baseFmt, G: lin.G!, rpt: RPT, sgsPerWg, bias: !!lin.bias, act, acc, fsqScale: o.fsqScale });
+			const u = this.arena.alloc([M, lin.N, lin.K, x.stride, x.off, y.stride, y.off, 0]);
+			const b: (GPUBuffer | GPUBufferBinding)[] = [u, x.buf, lin.w, y.buf, lin.scales!];
+			if (lin.bias) b.push(lin.bias);
+			this.d(prog, code, label, b, [ceil(lin.N, sgsPerWg * RPT), 1, 1]);
+			return;
+		}
 		const code = K.linearWGSL({ fmt: baseFmt, MT, RPT, bias: !!lin.bias, act, acc, sg: sg32, G: lin.G, fsqScale: o.fsqScale });
 		const u = this.arena.alloc([M, lin.N, lin.K, x.stride, x.off, y.stride, y.off, 0]);
 		const b: (GPUBuffer | GPUBufferBinding)[] = [u, x.buf, lin.w, y.buf];

@@ -3,7 +3,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { defaultPerfOpts, Gpu, Program, resolvePerfOpts, view } from '../gpu';
 import { Ops, type Linear } from '../ops';
 import { dequantize, quantize, unpack2x16float, weightBytesFor, type QuantFmt } from '../quant';
-import { lowBitRepackBytes, repackLowBitCpu } from '../kernels_fast';
+import { lowBitGemvWGSL, lowBitRepackBytes, repackLowBitCpu } from '../kernels_fast';
+import { GROUPS, linearWGSL } from '../kernels';
 import { webgpu } from './harness';
 
 let gpu: Gpu;
@@ -469,7 +470,9 @@ describe('direct q4a/q3a kernels are bit-identical to tiledWGSL', () => {
 		['M=32 split-K', 32, 128, 1024],
 		['M=22 partial N', 22, 100, 512],
 		['M=70 (tiled fallback)', 70, 192, 256],
-		['M=88 (tiled fallback)', 88, 96, 1024]
+		['M=88 (tiled fallback)', 88, 96, 1024],
+		['M=1 GEMV', 1, 320, 2048],
+		['M=1 GEMV partial', 1, 100, 512]
 	];
 	// [fmt, G, epilogues]: the presets' formats get every epilogue.
 	const fmts: [QuantFmt, number, string[]][] = [
@@ -518,8 +521,8 @@ describe('direct q4a/q3a kernels are bit-identical to tiledWGSL', () => {
 				const want = await run(tiledOps, lin, x, y0, M, ep);
 				const got = await run(directOps, lin, x, y0, M, ep);
 				expect(sameBits(got, want)).toBe(0);
-				if (fmt !== 'q4a') return;
-				// Tile-interleaved weights (the flow decoder's layout), from the GPU and the CPU repack.
+				// Tile-interleaved weights (the flow decoder's layout, never used at M = 1), from the GPU and the CPU repack.
+				if (fmt !== 'q4a' || M === 1) return;
 				for (const tn of [2, 4]) {
 					const rb = lowBitRepackBytes(N, K, G, tn);
 					const wr = gpu.buffer(rb.wBytes);
@@ -536,4 +539,41 @@ describe('direct q4a/q3a kernels are bit-identical to tiledWGSL', () => {
 			});
 		}
 	}
+});
+
+describe('M = 1 q4a/q3a GEMV is bit-identical to linearWGSL (workgroup-tree reduction)', () => {
+	const cases: ['q4a' | 'q3a', number, number, number, boolean][] = [
+		['q4a', 32, 320, 2048, true],
+		['q4a', 64, 100, 512, false],
+		['q3a', 64, 320, 2048, true],
+		['q3a', 32, 100, 512, false]
+	];
+	for (const [fmt, G, N, K, epi] of cases) it(`${fmt} G=${G} N=${N} K=${K} epilogue=${epi}`, async (ctx) => {
+		if (!gpu.subgroups) ctx.skip();
+		const q = quantize(toBf16(rand(N * K, N + K + G)), N, K, fmt, G);
+		const w = gpu.upload(q.words);
+		const sc = gpu.upload(q.scales);
+		const bias = gpu.upload(rand(N, 31));
+		const x = gpu.upload(rand(K + 8, 17));
+		const y0 = rand(N + 4, 23);
+		const RPT = 4;
+		const outs: Float32Array[] = [];
+		for (const which of ['tree', 'port']) {
+			const code =
+				which === 'tree'
+					? linearWGSL({ fmt, MT: 1, RPT, bias: epi, act: epi ? 'silu' : 'none', acc: epi, sg: false, G })
+					: lowBitGemvWGSL({ fmt, G, rpt: RPT, sgsPerWg: 8, bias: epi, act: epi ? 'silu' : 'none', acc: epi });
+			const pipe = gpu.pipeline(code, which);
+			const ybuf = gpu.upload(y0);
+			const u = ops.arena.alloc([1, N, K, K, 8, N, 4, 0]);
+			const b: (GPUBuffer | GPUBufferBinding)[] = [u, x, w, ybuf, sc];
+			if (epi) b.push(bias);
+			const prog = new Program();
+			const per = which === 'tree' ? GROUPS * RPT : 8 * RPT;
+			prog.push({ pipeline: pipe, bindGroup: gpu.bind(pipe, b), grid: [Math.ceil(N / per), 1, 1], label: which });
+			await prog.run(gpu);
+			outs.push(await gpu.readF32(ybuf, N + 4));
+		}
+		expect(sameBits(outs[1], outs[0])).toBe(0);
+	});
 });

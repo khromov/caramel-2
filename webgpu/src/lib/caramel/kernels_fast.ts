@@ -1092,3 +1092,100 @@ export function lowBitRepackBytes(N: number, K: number, G: number, tn: number): 
 	const nT = Math.ceil(N / tileN);
 	return { wBytes: nT * (K / 8) * tileN * 4, sBytes: nT * (K / G) * tileN * 4 };
 }
+
+/**
+ * `linearWGSL` for q4a / q3a at M = 1 (the AR LM steps at best-of-1) without workgroup memory or
+ * barriers, giving the same bits as linearWGSL's workgroup-tree reduction (the path it takes when
+ * subgroups are not 32 wide). A row group's 32 lanes become the 16 lanes of a subgroup, each running
+ * lanes l and l + 16 with linearWGSL's exact per-lane FMA chains (same dequant and FMA nesting); the
+ * two are added (the tree's first level, lower + upper) and the remaining levels 8, 4, 2, 1 use
+ * subgroupShuffleXor (lower + upper again). Lane 0 applies the same epilogue.
+ * Needs 16- or 32-wide subgroups (lanes are li & 15, as in the other subgroup kernels).
+ */
+export function lowBitGemvWGSL(o: { fmt: 'q4a' | 'q3a'; G: number; rpt: number; sgsPerWg: number; bias: boolean; act: Act; acc: boolean; fsqScale?: number }): string {
+	const { fmt, G, rpt, sgsPerWg } = o;
+	const q4 = fmt === 'q4a';
+	const lanes = ['A', 'B'];
+	const accDecl: string[] = [];
+	for (const L of lanes) for (let r = 0; r < rpt; r++) accDecl.push(`var a${L}${r} = 0.0;`);
+	const body = (L: string, laneExpr: string) => {
+		const f: string[] = [];
+		if (q4) {
+			f.push(`for (var k = ${laneExpr}; k < KW; k += 32u) {`);
+			f.push(`  let xb = p.xo / 4u + k * 2u; let xv = X[xb]; let xv2 = X[xb + 1u];`);
+			for (let r = 0; r < rpt; r++) {
+				f.push(`  {
+    let u = W[rows${r} + k];
+    let sm = unpack2x16float(S[srow${r} + (k * 8u) / G]);
+    let qa = vec4<f32>(vec4<u32>(u & 0xfu, (u >> 4u) & 0xfu, (u >> 8u) & 0xfu, (u >> 12u) & 0xfu));
+    let qb = vec4<f32>(vec4<u32>((u >> 16u) & 0xfu, (u >> 20u) & 0xfu, (u >> 24u) & 0xfu, (u >> 28u) & 0xfu));
+    let wa = fma(qa, vec4<f32>(sm.x), vec4<f32>(sm.y));
+    let wb = fma(qb, vec4<f32>(sm.x), vec4<f32>(sm.y));
+    a${L}${r} = fma(xv.x, wa.x, fma(xv.y, wa.y, fma(xv.z, wa.z, fma(xv.w, wa.w, a${L}${r}))));
+    a${L}${r} = fma(xv2.x, wb.x, fma(xv2.y, wb.y, fma(xv2.z, wb.z, fma(xv2.w, wb.w, a${L}${r}))));
+  }`);
+			}
+			f.push('}');
+		} else {
+			f.push(`for (var k = 0u; k < KW; k++) {`);
+			f.push(`  let xv = X[p.xo + k * 32u + ${laneExpr}];`);
+			for (let r = 0; r < rpt; r++) {
+				f.push(`  {
+    let wb = (rows${r} + k) * 3u;
+    let sm = unpack2x16float(S[srow${r} + (k * 32u) / G]);
+    let wa = f32(unpack3(W[wb], W[wb + 1u], W[wb + 2u], ${laneExpr})) * sm.x + sm.y;
+    a${L}${r} = fma(xv, wa, a${L}${r});
+  }`);
+			}
+			f.push('}');
+		}
+		return f.join('\n  ');
+	};
+	const rowDecl: string[] = [];
+	for (let r = 0; r < rpt; r++) {
+		rowDecl.push(`let rows${r} = min(n0 + ${r}u, p.N - 1u) * KW;`);
+		rowDecl.push(`let srow${r} = min(n0 + ${r}u, p.N - 1u) * (p.K / G);`);
+	}
+	const reduce: string[] = [];
+	for (let r = 0; r < rpt; r++) {
+		reduce.push(`{
+    var t = aA${r} + aB${r};
+    t = t + subgroupShuffleXor(t, 8u);
+    t = t + subgroupShuffleXor(t, 4u);
+    t = t + subgroupShuffleXor(t, 2u);
+    t = t + subgroupShuffleXor(t, 1u);
+    if (lane == 0u && n0 + ${r}u < p.N) {
+      let n = n0 + ${r}u;
+      var v = t${o.bias ? ' + B[n]' : ''};
+      ${actExpr(o.act, o.fsqScale)}
+      let yi = p.yo + n;
+      ${o.acc ? 'Y[yi] = Y[yi] + v;' : 'Y[yi] = v;'}
+    }
+  }`);
+	}
+	return /* wgsl */ `
+enable subgroups;
+struct P { M: u32, N: u32, K: u32, xs: u32, xo: u32, ys: u32, yo: u32, _pad: u32 }
+@group(0) @binding(0) var<uniform> p: P;
+@group(0) @binding(1) var<storage, read> X: array<${q4 ? 'vec4<f32>' : 'f32'}>;
+@group(0) @binding(2) var<storage, read> W: array<u32>;
+@group(0) @binding(3) var<storage, read_write> Y: array<f32>;
+@group(0) @binding(4) var<storage, read> S: array<u32>;
+${o.bias ? '@group(0) @binding(5) var<storage, read> B: array<f32>;' : ''}
+${TANH}
+${SILU}
+${q4 ? '' : UNPACK3}
+const G = ${G}u;
+
+@compute @workgroup_size(${16 * sgsPerWg})
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+  let lane = li & 15u;
+  let n0 = (wid.x * ${sgsPerWg}u + (li >> 4u)) * ${rpt}u;
+  let KW = p.K / ${q4 ? 8 : 32}u;
+  ${rowDecl.join('\n  ')}
+  ${accDecl.join('\n  ')}
+  ${body('A', 'lane')}
+  ${body('B', '(lane + 16u)')}
+  ${reduce.join('\n  ')}
+}`;
+}
