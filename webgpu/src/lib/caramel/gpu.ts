@@ -46,6 +46,11 @@ export interface PerfOpts {
 	 * 2-9x faster there; on Apple M3 it was 0.83-1.02x at M = 22 / 88).
 	 */
 	bf16Direct?: boolean;
+	/**
+	 * Run q8 linears that would take tiledWGSL (M = 2..32: the AR stacks at best-of-4 on GPUs without
+	 * subgroups, or q8Mode baseline) on `directF32WGSL`, bit-identical. Default: on for PowerVR only.
+	 */
+	q8Direct?: boolean;
 	l11Prune?: boolean;
 	pipelineSync?: boolean;
 }
@@ -73,6 +78,7 @@ export function defaultPerfOpts(gpu: Gpu): Required<PerfOpts> {
 		lowBit: defaultLowBit(vendor),
 		q8F16Emu: powervr && gpu.f16 && !gpu.subgroups,
 		bf16Direct: powervr,
+		q8Direct: powervr,
 		l11Prune: true,
 		pipelineSync: true
 	};
@@ -108,6 +114,7 @@ export function resolvePerfOpts(gpu: Gpu, opts: PerfOpts = {}): Required<PerfOpt
 		// without subgroups.
 		q8F16Emu: (opts.q8F16Emu ?? d.q8F16Emu) && gpu.f16 && !gpu.subgroups && q8Mode === 'f16_sg',
 		bf16Direct: opts.bf16Direct ?? d.bf16Direct,
+		q8Direct: opts.q8Direct ?? d.q8Direct,
 		l11Prune: opts.l11Prune ?? d.l11Prune,
 		pipelineSync: opts.pipelineSync ?? d.pipelineSync
 	};

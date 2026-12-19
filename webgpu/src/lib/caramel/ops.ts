@@ -54,6 +54,8 @@ export class Ops {
 	readonly q8F16Emu: boolean;
 	/** bf16 linears that would run tiledWGSL run directF32WGSL instead (bit-identical; see PerfOpts.bf16Direct). */
 	readonly bf16Direct: boolean;
+	/** q8 linears that would run tiledWGSL (M <= 32) run directF32WGSL instead (bit-identical; see PerfOpts.q8Direct). */
+	readonly q8Direct: boolean;
 	/** Fuse rmsnorm / siluMul with the SDOT activation quantiser (bit-identical; see normLinear). */
 	fuseQuantX = true;
 	/** Tuning knobs for the skinny linear kernel (rows per thread by M). */
@@ -82,6 +84,7 @@ export class Ops {
 		this.lowBit = perf.lowBit ?? 'tiled';
 		this.q8F16Emu = perf.q8F16Emu ?? false;
 		this.bf16Direct = perf.bf16Direct ?? false;
+		this.q8Direct = perf.q8Direct ?? false;
 	}
 
 	destroy(): void {
@@ -456,13 +459,15 @@ export class Ops {
 	}
 
 	/**
-	 * A linear that would take tiledWGSL, on `directF32WGSL` when its PerfOpts option is on (bf16Direct):
+	 * A linear that would take tiledWGSL, on `directF32WGSL` when its PerfOpts option is on (bf16Direct,
+	 * or q8Direct for M <= 32):
 	 * the same split-K (Ops.tileShape), partial sums, reduce and epilogue, so the output bits match
 	 * tiledWGSL's. Returns false when it does not apply (then tiledWGSL runs). Tile shapes measured on
 	 * the Pixel 10 Pro (PowerVR).
 	 */
 	private directF32(prog: Program, x: View, lin: Linear, y: View, M: number, act: K.Act, acc: boolean, label: string, fsqScale?: number): boolean {
-		if (lin.fmt !== 'bf16' || !this.bf16Direct) return false;
+		const want = lin.fmt === 'bf16' ? this.bf16Direct : lin.fmt === 'q8' ? this.q8Direct && M <= 32 && !!lin.G : false;
+		if (!want || (lin.fmt !== 'bf16' && lin.fmt !== 'q8')) return false;
 		if (x.stride % 4 || x.off % 4 || lin.K % 32) return false;
 		const maxWg = this.gpu.device.limits.maxComputeWorkgroupStorageSize;
 		const { splits, kPer } = Ops.tileShape(M, lin.N, lin.K, this.targetWgs, maxWg);
