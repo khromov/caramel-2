@@ -11,7 +11,7 @@ from urllib.parse import unquote
 
 import soundfile as sf
 
-from caramel import OUT_DIR, VOICES, CaramelEngine
+from caramel import OUT_DIR, QUANTS, VOICES, CaramelEngine
 
 MAX_REQUEST_BYTES = 1_000_000
 
@@ -487,6 +487,8 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser(description="Caramel-2 local web interface.")
     parser.add_argument("--port", type=int, default=7860)
+    parser.add_argument("--quant", choices=QUANTS, default="bf16",
+                        help="Weight quantization preset for the acoustic model (default: bf16).")
     args = parser.parse_args()
     try:
         server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
@@ -497,7 +499,7 @@ def main():
     t0 = time.perf_counter()
     # MLX arrays belong to the thread that made them, so one thread loads and runs the model.
     model = ThreadPoolExecutor(max_workers=1)
-    engine = model.submit(CaramelEngine).result()
+    engine = model.submit(CaramelEngine, quant=args.quant).result()
     print(f"Ready in {time.perf_counter() - t0:.2f}s. Open http://127.0.0.1:{args.port}", flush=True)
 
     server.engine = engine

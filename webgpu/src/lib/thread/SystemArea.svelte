@@ -6,7 +6,7 @@
 <script lang="ts">
 	import { asset } from '$app/paths';
 	import { EXAMPLES } from '../app/examples';
-	import { FORMATS, type Format } from '../app/studio.svelte';
+	import { FORMAT_ORDER, FORMATS } from '../app/studio.svelte';
 	import type { EnginePhase, ThreadApp } from './thread.svelte';
 	import Icon from './Icon.svelte';
 	import ToneGlyph from './ToneGlyph.svelte';
@@ -16,32 +16,47 @@
 	const s = $derived(app.s);
 	const p = $derived(s.progress);
 	const pct = $derived(p ? Math.floor((100 * p.loaded) / Math.max(1, p.total)) : 0);
-	const fmtLabel = $derived(s.loadedFormat ? `${FORMATS[s.loadedFormat].short} · ${s.loadedFormat === 'q8' ? 'int8' : 'bf16'}` : '');
+	const fmtLabel = $derived(`${FORMATS[s.loadedFormat ?? s.format].short} · ${FORMATS[s.loadedFormat ?? s.format].tag}`);
 	const kept = $derived(s.cached[s.format]);
 </script>
 
 {#snippet cards(compact: boolean)}
-	<!-- Fast (int8) is the default; the Reference weights are a secondary choice. -->
-	{@const f = 'q8' as Format}
+	<!-- The device default (studio.recommended: int8 unless memory is low) is preselected; every format is selectable below. -->
+	{@const f = s.format}
 	{@const left = s.downloadBytes(f)}
 	{@const total = s.totalBytes(f)}
 	<div class="cards" class:compact role="group" aria-label="Download the voice">
 		<button class="card rec" onclick={() => s.load(f)} disabled={phase === 'unsupported'}>
 			<span class="top">
 				<span class="name">Caramel-2 voice</span>
-				<span class="kind mono">int8</span>
+				<span class="kind mono">{FORMATS[f].short} · {FORMATS[f].tag}{f === s.recommended ? ' · Recommended' : ''}</span>
 			</span>
 			<span class="size mono">{formatBytes(left || total)}{#if left > 0 && left < total}<small> left of {formatBytes(total)}</small>{:else if left === 0}<small> · in this browser</small>{/if}</span>
-			{#if !compact}<span class="note">{FORMATS[f].note}</span>{/if}
-			<span class="go">{left === 0 ? 'Load' : 'Download'} <Icon name="chevR" size={14} /></span>
+			{#if !compact}<span class="note">{FORMATS[f].desc}</span>{/if}
+			<span class="go">{left === 0 ? 'Load' : 'Download'} · {FORMATS[f].gpu} GPU <Icon name="chevR" size={14} /></span>
 		</button>
 	</div>
 	{#if phase !== 'unsupported'}
-		{@const rl = s.downloadBytes('bf16')}
-		<p class="alt">
-			Or use the <button class="link" onclick={() => s.load('bf16')}>Reference weights</button>
-			({rl === 0 ? 'in this browser' : formatBytes(rl)}): bit-exact with the original model, about 2 GB of GPU memory.
-		</p>
+		<div class="fmt-pick" role="radiogroup" aria-label="Weight precision">
+			{#each FORMAT_ORDER as opt (opt)}
+				{@const info = FORMATS[opt]}
+				{@const cachedHere = s.downloadBytes(opt) === 0}
+				<button
+					type="button"
+					class="fmt-pill"
+					class:on={s.format === opt}
+					role="radio"
+					aria-checked={s.format === opt}
+					onclick={() => (s.format = opt)}
+				>
+					<span class="fp-name">{info.short} <span class="fp-tag mono">{info.tag}</span></span>
+					<span class="fp-desc">{info.desc}</span>
+					<span class="fp-meta mono" title="{formatBytes(s.totalBytes(opt))} download · about {info.gpu.replace('~', '')} of GPU memory once loaded"
+						><span>{cachedHere ? 'cached' : formatBytes(s.totalBytes(opt))}</span> · <span>GPU {info.gpu}</span></span
+					>
+				</button>
+			{/each}
+		</div>
 	{/if}
 {/snippet}
 
@@ -157,8 +172,8 @@
 		<div class="pill first" role="status">
 			<span class="txt"><Icon name="wave" size={15} /> The voice isn't downloaded yet.</span>
 			<span class="pbtns">
-				<button class="btn sm primary" onclick={() => s.load('q8')}>
-					Download · {formatBytes(s.downloadBytes('q8') || s.totalBytes('q8'))}
+				<button class="btn sm primary" onclick={() => s.load(s.format)}>
+					Download · {formatBytes(s.downloadBytes(s.format) || s.totalBytes(s.format))}
 				</button>
 			</span>
 		</div>
@@ -187,9 +202,10 @@
 					{:else}
 						<strong>The download stopped.</strong> {s.error}
 						<span class="sub">{formatBytes(kept)} of {formatBytes(s.totalBytes(s.format))} is saved in this browser, so a retry picks up from there.</span>
+						{@const alt = s.format === 'q8' ? 'q4_k_m' : 'q8'}
 						<span class="acts">
 							<button class="btn primary" onclick={() => s.load()}><Icon name="retake" size={15} /> Retry</button>
-							<button class="btn" onclick={() => s.load(s.format === 'q8' ? 'bf16' : 'q8')}>Try {FORMATS[s.format === 'q8' ? 'bf16' : 'q8'].short} instead</button>
+							<button class="btn" onclick={() => s.load(alt)}>Try {FORMATS[alt].short} instead</button>
 						</span>
 					{/if}
 				</div>
@@ -622,18 +638,55 @@
 		line-height: 17px;
 		color: var(--text-2);
 	}
-	.alt {
-		margin: 8px 2px 0;
-		font-size: 12.5px;
-		color: var(--text-3);
+	.fmt-pick {
+		display: grid;
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+		gap: 6px;
+		width: 100%;
 	}
-	.alt .link {
-		background: none;
-		border: 0;
-		padding: 0;
-		font: inherit;
-		color: var(--accent-ink);
-		text-decoration: underline;
+	.fmt-pill {
+		display: flex;
+		flex-direction: column;
+		align-items: flex-start;
+		gap: 2px;
+		padding: 7px 10px;
+		border-radius: 12px;
+		border: 1px solid var(--line);
+		background: var(--sidebar);
+		color: var(--text);
+		text-align: left;
 		cursor: pointer;
+		transition: border-color 0.15s, background 0.15s;
+	}
+	.fmt-pill:hover {
+		border-color: var(--text-3);
+		background: var(--hover);
+	}
+	.fmt-pill.on {
+		border-color: var(--accent);
+		background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+	}
+	.fp-name {
+		font-size: 12.5px;
+		font-weight: 600;
+		line-height: 1.2;
+	}
+	.fp-tag {
+		font-size: 10.5px;
+		font-weight: 500;
+		color: var(--text-2);
+	}
+	.fp-desc {
+		font-size: 11.5px;
+		color: var(--text-2);
+		line-height: 1.25;
+	}
+	.fp-meta {
+		font-size: 11px;
+		color: var(--text-2);
+		line-height: 1.2;
+	}
+	.fp-meta span {
+		white-space: nowrap;
 	}
 </style>

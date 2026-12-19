@@ -22,7 +22,11 @@
 		"test:cpu": "vitest run src/lib/caramel/tests/cpu.spec.ts",
 		"test:gpu": "vitest run src/lib/caramel/tests/linear.spec.ts src/lib/caramel/tests/gpu.spec.ts --silent=false",
 		"profile": "tsx scripts/profile.ts",
-		"drift": "tsx scripts/drift.ts"
+		"drift": "tsx scripts/drift.ts",
+		"eval": "tsx scripts/eval.ts",
+		"export:quant": "tsx scripts/export-quant.ts",
+		"verify:quant": "tsx scripts/verify-quant.ts",
+		"sensitivity": "tsx scripts/sensitivity.ts"
 	},
 	"devDependencies": {
 		"@playwright/test": "^1.65.1",

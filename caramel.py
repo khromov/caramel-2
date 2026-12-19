@@ -37,6 +37,7 @@ SCHEDULES = {
     "flat125": ("flat", 1.25, 1.25),
 }
 SAMPLE_RATE = 48000
+QUANTS = ("bf16", "q8", "q4_k_m", "q4_k_s")
 
 BOS_ID = 1
 AUDIO_START_ID = 101
@@ -327,6 +328,54 @@ class CaramelAcousticModel(nn.Module):
         mx.eval(self.parameters())
 
 
+_BRIDGE_PROJS = frozenset(("enc_to_lm_proj", "fusion_concat_proj", "stop_proj"))
+_BLOCK_PROJS = frozenset(("self_attn.qkv_proj", "self_attn.o_proj", "mlp.gate_up_proj", "mlp.down_proj"))
+_LAYER_RE = re.compile(r"^(base_lm|residual_lm|feat_encoder\.encoder|estimator\.decoder)\.layers\.(\d+)\.(.+)$")
+
+
+def _quant_spec(path: str, quant: str) -> Optional[Tuple[int, int]]:
+    is_bridge = path in _BRIDGE_PROJS
+    m = None if is_bridge else _LAYER_RE.match(path)
+    if not is_bridge and (m is None or m.group(3) not in _BLOCK_PROJS):
+        return None
+    if quant == "q8":
+        return (8, 64)
+    is_m = quant == "q4_k_m"
+    if is_bridge:
+        return (8, 64) if is_m else (4, 32)
+    stack, layer, proj = m.group(1), int(m.group(2)), m.group(3)
+    if stack in ("estimator.decoder", "residual_lm"):
+        return (8, 64) if is_m else (4, 32)
+    if stack == "feat_encoder.encoder":
+        return (4, 32) if (is_m and layer <= 1) else (3, 64)
+    if proj == "mlp.down_proj":
+        return (8, 64) if (is_m or layer >= 12) else (4, 32)
+    if is_m and layer >= 12:
+        return (8, 64)
+    if proj == "self_attn.o_proj":
+        return (4, 32) if is_m else (4, 64)
+    return (4, 64) if is_m else (3, 64)
+
+
+def quantize_model(model: CaramelAcousticModel, quant: str) -> None:
+    """Quantize CaramelAcousticModel linear projections in-place per preset."""
+    if quant not in QUANTS:
+        raise ValueError(f"Unknown quant {quant!r}. Choose from: {', '.join(QUANTS)}")
+    if quant == "bf16":
+        return
+
+    def predicate(path: str, m: nn.Module):
+        if not isinstance(m, nn.Linear):
+            return False
+        spec = _quant_spec(path, quant)
+        if spec is None or m.weight.shape[-1] % spec[1] != 0:
+            return False
+        return {"bits": spec[0], "group_size": spec[1], "mode": "affine"}
+
+    nn.quantize(model, class_predicate=predicate)
+    mx.eval(model.parameters())
+
+
 # ---------------------------------------------------------------------------
 # Caramel-2 Audio Vocoder
 # ---------------------------------------------------------------------------
@@ -562,7 +611,9 @@ def _score_candidates(candidates: list, ref_feat: np.ndarray, sr: int = SAMPLE_R
 
 
 class CaramelEngine:
-    def __init__(self, weights_dir: Path = WEIGHTS):
+    def __init__(self, weights_dir: Path = WEIGHTS, quant: str = "bf16"):
+        if quant not in QUANTS:
+            raise ValueError(f"Unknown quant {quant!r}. Choose from: {', '.join(QUANTS)}")
         # Keep macOS responsive on unified-memory Macs
         mx.set_memory_limit(6 * 1024**3)
         mx.set_cache_limit(256 * 1024**2)
@@ -587,6 +638,7 @@ class CaramelEngine:
         }
         self.model = CaramelAcousticModel(self.cfg)
         self.model.load_checkpoint(weights_dir / "model.safetensors")
+        quantize_model(self.model, quant)
         self.vocoder = CaramelVocoder(weights_dir / "vocoder.safetensors", self.cfg["vocoder_rates"])
 
         self._flow_steps: Dict[int, object] = {}
@@ -839,6 +891,8 @@ def main():
     parser.add_argument("--steps", type=int, default=16, help="Flow steps (default: 16; 10 is faster).")
     parser.add_argument("--best-of", type=int, default=4, choices=(1, 2, 3, 4),
                         help="Parallel candidates to generate and auto-select from (default: 4).")
+    parser.add_argument("--quant", choices=QUANTS, default="bf16",
+                        help="Weight quantization preset for the acoustic model (default: bf16).")
     args = parser.parse_args()
 
     if not args.text.strip():
@@ -848,7 +902,7 @@ def main():
     if not (WEIGHTS / "model.safetensors").exists():
         parser.error(f"the model isn't in {WEIGHTS}. README.md has the download command.")
 
-    engine = CaramelEngine()
+    engine = CaramelEngine(quant=args.quant)
     path, duration, elapsed = engine.generate(args.text, voice=args.voice, seed=args.seed, steps=args.steps,
                                               style=args.tone, schedule=args.schedule, output=args.output,
                                               best_of=args.best_of)

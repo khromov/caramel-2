@@ -69,7 +69,7 @@
 						{#if f === 'q8'}<span class="badge-rec">Recommended</span>{/if}
 					</span>
 					<span class="size">{size(f)}</span>
-					<span class="note">{FORMATS[f].note}</span>
+					<span class="note">{FORMATS[f].desc}</span>
 				</button>
 			{/each}
 		</div>

@@ -15,14 +15,16 @@ npm run build      # static site in build/
 
 Open it in a desktop browser with WebGPU (Chrome or Edge). Press **Load**: the first time it fetches 2.4 GB from Hugging Face (pinned revision `c9d3330b`) into the origin-private file system. After that it loads from disk in a few seconds.
 
-Two weight formats, chosen in the UI:
+Four weight formats, chosen in the UI. Int8 is the default. Where the browser reports little RAM (`navigator.deviceMemory`, Chromium: the nearest power of two in GiB) it is Balanced at 2 (roughly 2–3 GB devices) and Compact at 1 or less; 4 and up (e.g. a 6 GB Pixel 6a) keeps int8. The last format you loaded wins. The 4-bit/3-bit layers have no mobile fast path yet: on a Pixel 6a, Balanced takes ~1.5× and Compact ~4.5× as long as int8 per line, while on desktop all three run at about the same speed.
 
 | | download | GPU memory | what you get |
 | --- | ---: | ---: | --- |
-| **Fast (int8)** | 1.5 GB | ~1.1 GB | 8-bit weights from [skhromov/caramel-2-int8](https://huggingface.co/skhromov/caramel-2-int8); a little faster, very close takes |
-| **Reference (bf16)** | 2.4 GB | ~2.0 GB | the original weights, f32 math: the same take as `caramel.py` |
+| **Fast (`q8`)** | 1.5 GB | ~1.15 GB | 8-bit weights from [skhromov/caramel-2-int8](https://huggingface.co/skhromov/caramel-2-int8); near-original takes |
+| **Balanced (`q4_k_m`)** | 1.1 GB | ~0.85 GB | mixed precision from [skhromov/caramel-2-q4_k_m](https://huggingface.co/skhromov/caramel-2-q4_k_m): `q8` flow/residual/last LM layers, `q4a`/`q3a` elsewhere, `q8` vocoder; close to int8 |
+| **Compact (`q4_k_s`)** | 0.9 GB | ~0.6 GB | mixed precision from [skhromov/caramel-2-q4_k_s](https://huggingface.co/skhromov/caramel-2-q4_k_s): mostly `q4a`/`q3a`, `q8` vocoder; least memory, more drift |
+| **Reference (`bf16`)** | 2.4 GB | ~2.0 GB | the original weights with f32 math, matching the MLX float32 reference |
 
-The int8 repo holds only re-encoded weights (made by `scripts/export-int8.ts` with the same GPU kernel the runtime uses to quantise on load, so the takes are identical either way); the other files come from the original repo and are shared between both formats in the browser cache.
+GPU memory is what the loaded model holds on a desktop GPU with `shader-f16` (f16 vocoder for int8/bf16); generating adds ~70 MB. All quantised repos hold pre-quantised weights that load as stored (`scripts/export-int8.ts`, `npm run export:quant`). See the [quantization report](docs/quantization-report.md) for full benchmarks and recipes.
 
 ## How it maps to caramel.py
 
@@ -95,7 +97,13 @@ The free-running takes are the same audio as MLX in float32. MLX's own bf16 engi
 | int8, group 64 | ~9 × 10⁻³ | 0.9–1.7 dB | 227 |
 | int4, group 32 | ~0.2 | 5–10 dB | 209 |
 
-The flow transformer runs 22 rows per step (11 tokens × cond/uncond), so it is bound by f32 FMA throughput rather than memory, and smaller weights barely speed it up. f16 math is no faster on Apple GPUs either (3.2 vs 3.05 TFLOPS measured). int4 buys about 8% over int8 at 20 times the drift, so int8 is the second option.
+The flow transformer runs 22 rows per step (11 tokens × cond/uncond), so it is bound by f32 FMA throughput rather than memory, and smaller weights barely speed it up. f16 math is no faster on Apple GPUs either (3.2 vs 3.05 TFLOPS measured). Uniform `q4` buys little speed at 20× the drift, so mixed-precision `q4_k_m` and `q4_k_s` keep flow/stop-critical layers at higher precision and compress the rest with asymmetric `q4a`/`q3a`.
+
+Evaluation and tooling scripts (see [docs/quantization-report.md](docs/quantization-report.md) for full results):
+
+- `npm run eval` — 8-case WebGPU evaluation (VRAM, teacher-forced component drift, DTW mel/spectral metrics)
+- `npm run sensitivity` — per-component, projection-family, layer-band, and vocoder sensitivity sweeps
+- `npm run export:quant` — export pre-quantised `q4_k_m` / `q4_k_s` `.safetensors` + `vocoder-q8` (`npm run verify:quant` checks they load bit-for-bit like on-the-fly quantisation)
 
 ## Speed
 

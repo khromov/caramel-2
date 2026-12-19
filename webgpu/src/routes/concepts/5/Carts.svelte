@@ -154,7 +154,7 @@
 							<span class="cname">{f === 'q8' ? 'FAST · INT8' : 'REFERENCE · BF16'}</span>
 							<span class="cn">{sizeLabel(s.totalBytes(f))} · {fmtState(f)}</span>
 						</span>
-						<p class="fnote">{FORMATS[f].note}</p>
+						<p class="fnote">{FORMATS[f].desc}</p>
 						<button
 							type="button"
 							class="act"

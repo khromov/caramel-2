@@ -3,6 +3,7 @@ import { Helpers } from './helpers';
 import { bf16ToF32, type ScheduleName } from './math';
 import { AcousticModel, Generator, type CaramelConfig, type LoadProgress, type WeightFormat } from './model';
 import { Ops } from './ops';
+import { policyForFormat, type QuantPolicy } from './quant';
 import { openSafetensors, type ByteSource } from './safetensors';
 import { medianDuration, normalizeRefVec, scoreCandidate } from './score';
 import { promptIds, type Style } from './text';
@@ -21,6 +22,7 @@ export interface EngineSources {
 
 export interface LoadOptions extends GpuOptions {
 	format?: WeightFormat;
+	policy?: QuantPolicy;
 	progress?: LoadProgress;
 	signal?: AbortSignal;
 }
@@ -115,18 +117,21 @@ export class CaramelEngine {
 			const vocBytes = [...vocoder.tensors.values()].reduce((a, t) => a + t.end - t.begin, 0);
 			let modelTotal = 0;
 			const p = opts.progress;
+			const format = opts.format ?? 'bf16';
+			const policy = opts.policy ?? policyForFormat(format);
 			const am = await AcousticModel.load(
 				gpu,
 				ops,
 				src.config,
 				model,
 				voices,
-				opts.format ?? 'bf16',
+				format,
 				(l, t, label) => {
 					modelTotal = t;
 					p?.(l, t + vocBytes, label);
 				},
 				opts.signal,
+				policy,
 				perf.q8Mode
 			);
 			const voc = await Vocoder.load(
@@ -136,6 +141,7 @@ export class CaramelEngine {
 				src.config.vocoder_rates,
 				(l) => p?.(modelTotal + l, modelTotal + vocBytes, 'vocoder'),
 				opts.signal,
+				policy.vocoder ?? 'f32',
 				perf.vocMode
 			);
 			await gpu.device.queue.onSubmittedWorkDone();
@@ -148,6 +154,16 @@ export class CaramelEngine {
 
 	get voices(): string[] {
 		return [...this.model.voices.keys()];
+	}
+
+	memoryStats(): { liveBytes: number; peakBytes: number; acousticWeightBytes: number; vocoderWeightBytes: number } {
+		const { liveBytes, peakBytes } = this.gpu.memStats();
+		return {
+			liveBytes,
+			peakBytes,
+			acousticWeightBytes: this.model.weightBytes,
+			vocoderWeightBytes: this.vocoder.weightBytes
+		};
 	}
 
 	private static MAX_GENS = 2;

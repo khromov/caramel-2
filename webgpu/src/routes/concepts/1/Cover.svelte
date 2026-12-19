@@ -76,7 +76,7 @@
 						{e.spec} · {fmtBytes(total)}{cached >= total ? ', in this browser' : ' once'}
 						{#if cached > 0 && cached < total}· {fmtBytes(cached)} kept{/if}
 					</span>
-					<span class="e-note">{FORMATS[e.f].note}</span>
+					<span class="e-note">{FORMATS[e.f].desc}</span>
 				</label>
 			{/each}
 		</fieldset>

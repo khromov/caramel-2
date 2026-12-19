@@ -5,12 +5,12 @@
  *
  *   const studio = createStudio();        // ?mock in the URL gives a GPU-free stand-in
  *   onMount(() => studio.init());
- *   await studio.load();                   // 'q8' (Fast, 1.5 GB) by default, or 'bf16'
+ *   await studio.load();                   // studio.recommended by default (int8 unless memory is low)
  *   await studio.speak('Hey, um... hi.');  // random take unless studio.seedLocked
  */
 import { masterAudio } from '../caramel/master';
 import type { SpeakEvent, SpeakRequest, SpeakStats } from '../caramel/engine';
-import { loadEngine, cachedBytes, clearCache, totalBytes, type HubProgress } from '../caramel/hub';
+import { loadEngine, cachedBytes, clearCache, FILES, totalBytes, uniqueCachedBytes, type HubProgress } from '../caramel/hub';
 import { audioBlob, concat, envelope, level, saveBlob, SAMPLE_RATE, type AudioFormat } from './audio';
 import { MockEngine } from './mock';
 import { Player } from './player';
@@ -18,23 +18,47 @@ import { randomSeed } from './seed';
 import { toneLabel, toneRequest, type Tone } from './tones';
 import type { ScriptLine, Voice } from './script';
 
-export type Format = 'bf16' | 'q8';
+export type Format = 'bf16' | 'q8' | 'q4_k_m' | 'q4_k_s';
+/** Display order: int8 first, then smaller, then the original. */
+export const FORMAT_ORDER: readonly Format[] = ['q8', 'q4_k_m', 'q4_k_s', 'bf16'];
 export type Steps = 7 | 16;
 export type BestOf = 1 | 4;
 export type Status = 'idle' | 'loading' | 'ready' | 'busy' | 'error';
 
-export const FORMATS: Record<Format, { label: string; short: string; note: string }> = {
-	q8: {
-		label: 'Fast (int8)',
-		short: 'Fast',
-		note: 'Smaller download, about 1 GB of GPU memory, a little quicker. Takes are near-identical to the original.'
-	},
-	bf16: {
-		label: 'Reference (bf16)',
-		short: 'Reference',
-		note: 'The original weights: the same audio as caramel.py. About 2 GB of GPU memory.'
-	}
+export interface FormatInfo {
+	label: string;
+	short: string;
+	/** Precision as people know it: int8, Q4_K_M, ... */
+	tag: string;
+	/** GPU memory once loaded (WebGPU on desktop, f16 vocoder); generating adds ~70 MB. */
+	gpu: string;
+	/** A few words on what it trades. */
+	desc: string;
+}
+
+export const FORMATS: Record<Format, FormatInfo> = {
+	q8: { label: 'Fast (int8)', short: 'Fast', tag: 'int8', gpu: '~1.15 GB', desc: 'Near-original' },
+	q4_k_m: { label: 'Balanced (Q4_K_M)', short: 'Balanced', tag: 'Q4_K_M', gpu: '~0.85 GB', desc: 'Less memory, close to int8' },
+	q4_k_s: { label: 'Compact (Q4_K_S)', short: 'Compact', tag: 'Q4_K_S', gpu: '~0.6 GB', desc: 'Least memory, more drift' },
+	bf16: { label: 'Reference (bf16)', short: 'Reference', tag: 'bf16', gpu: '~2.0 GB', desc: 'Original weights' }
 };
+
+/**
+ * The format to offer first on this device. `navigator.deviceMemory` (Chromium only) reports RAM
+ * as the nearest power of two in GiB, capped at 8: a 6 GB phone (≈5.5 GiB usable) reports 4.
+ * 4 or more, or a browser that doesn't report it, gets int8; 2 → Q4_K_M; 1 or less → Q4_K_S.
+ * The 4-bit/3-bit layers have no mobile fast path yet (a Pixel 6a runs Q4_K_M ~1.5× and Q4_K_S
+ * ~4.5× slower than int8), so the smaller formats are only the default where int8 may not fit.
+ */
+export function recommendedFormat(deviceMemoryGB?: number): Format {
+	if (typeof deviceMemoryGB !== 'number' || !(deviceMemoryGB > 0)) return 'q8';
+	if (deviceMemoryGB <= 1) return 'q4_k_s';
+	if (deviceMemoryGB <= 2) return 'q4_k_m';
+	return 'q8';
+}
+
+const emptyCached = (): Record<Format, number> =>
+	Object.fromEntries(FORMAT_ORDER.map((f) => [f, 0])) as Record<Format, number>;
 
 /** Quality presets (flow steps under the hood: 7 like caramel.py streaming, 16 like its files). */
 export const STEPS: Record<Steps, { label: string; note: string }> = {
@@ -202,11 +226,15 @@ export class Studio {
 	error = $state('');
 	/** Weight format to load (and the one loaded, once ready). */
 	format = $state<Format>('q8');
+	/** Default for this device (see recommendedFormat); set by init(). */
+	recommended = $state<Format>('q8');
 	loadedFormat = $state<Format | null>(null);
 	progress = $state<HubProgress | null>(null);
 	gpuName = $state('');
 	/** Bytes of each format already cached in this browser. */
-	cached = $state<Record<Format, number>>({ bf16: 0, q8: 0 });
+	cached = $state<Record<Format, number>>(emptyCached());
+	/** Deduplicated total bytes cached across all formats (shared files counted once). */
+	cachedTotalBytes = $state(0);
 
 	voice = $state<Voice>('female');
 	tone = $state<Tone>({ id: 'normal' });
@@ -257,9 +285,36 @@ export class Studio {
 	/** Detect WebGPU and what is cached. Call once from onMount. */
 	async init(): Promise<void> {
 		this.hasWebGPU = this.mock || (typeof navigator !== 'undefined' && 'gpu' in navigator);
+		const mem = typeof navigator !== 'undefined' ? (navigator as Navigator & { deviceMemory?: number }).deviceMemory : undefined;
+		this.recommended = recommendedFormat(mem);
+		this.format = this.recommended;
 		if (this.mock) return;
-		const [bf16, q8] = await Promise.all([cachedBytes('bf16'), cachedBytes('q8')]);
-		this.cached = { bf16, q8 };
+		await this.refreshCached();
+	}
+
+	private async refreshCached(): Promise<void> {
+		if (this.mock) {
+			const seen = new Set<string>();
+			let total = 0;
+			for (const f of FORMAT_ORDER) {
+				if (this.cached[f] < totalBytes(f)) continue;
+				for (const file of Object.values(FILES[f])) {
+					const key = `${file.repo}@${file.revision}/${file.name}`;
+					if (!seen.has(key)) {
+						seen.add(key);
+						total += file.size;
+					}
+				}
+			}
+			this.cachedTotalBytes = total;
+			return;
+		}
+		const [entries, total] = await Promise.all([
+			Promise.all(FORMAT_ORDER.map(async (f) => [f, await cachedBytes(f)] as const)),
+			uniqueCachedBytes()
+		]);
+		this.cached = Object.fromEntries(entries) as Record<Format, number>;
+		this.cachedTotalBytes = total;
 	}
 
 	/**
@@ -315,7 +370,8 @@ export class Studio {
 			});
 			this.loadedFormat = format;
 			this.gpuName = engine.label;
-			this.cached = { ...this.cached, [format]: totalBytes(format) };
+			if (this.mock) this.cached = { ...this.cached, [format]: totalBytes(format) };
+			await this.refreshCached();
 			this.status = 'ready';
 		} catch (e) {
 			if (prev && !released) {
@@ -332,7 +388,7 @@ export class Studio {
 				this.error = e instanceof Error ? e.message : String(e);
 				this.status = 'error';
 			}
-			if (!this.mock) this.cached = { ...this.cached, [format]: await cachedBytes(format) };
+			if (!this.mock) await this.refreshCached();
 		} finally {
 			this.progress = null;
 			this.loadAbort = null;
@@ -816,7 +872,8 @@ export class Studio {
 		this.loadedFormat = null;
 		this.status = 'idle';
 		if (!this.mock) await clearCache();
-		this.cached = { bf16: 0, q8: 0 };
+		this.cached = emptyCached();
+		this.cachedTotalBytes = 0;
 	}
 
 	destroy(): void {

@@ -2,7 +2,24 @@ import { Gpu, Program, UniformArena, cols, rows, view, type Q8Mode, type View } 
 import { guidanceSchedule, ropeTables, sinEmb, bf16ToF32, type ScheduleName } from './math';
 import { Ops, type Linear, type Pos, type Rope } from './ops';
 import { info, rawBytes, readF32, type SafeTensors } from './safetensors';
-import { GROUP, type QuantFmt } from './quant';
+import type { WFmt } from './kernels';
+import {
+	GROUP,
+	parseQuantMeta,
+	policyForFormat,
+	prequantMetaFor,
+	resolvePrequantShape,
+	weightBytesFor,
+	type LinearFmt,
+	type LinearQuant,
+	type QuantCheckpointMeta,
+	type QuantFmt,
+	type QuantPolicy,
+	type TensorQuantMeta,
+	type WeightFormat
+} from './quant';
+
+export type { WeightFormat };
 
 export interface StackCfg {
 	hidden_size: number;
@@ -65,8 +82,6 @@ interface StackScratch {
 	act: GPUBuffer;
 }
 
-export type WeightFormat = 'bf16' | QuantFmt;
-
 export interface LoadProgress {
 	(loadedBytes: number, totalBytes: number, label: string): void;
 }
@@ -92,20 +107,27 @@ class Loader {
 	private staging: GPUBuffer[] = [];
 	private stagingBytes = 0;
 	private st: SafeTensors;
-	private fmt: WeightFormat;
+	private policy: QuantPolicy;
+	private quantMeta: QuantCheckpointMeta | null;
 	private progress?: LoadProgress;
 	private signal?: AbortSignal;
 	loaded = 0;
 	total = 0;
+	weightBytes = 0;
 
-	constructor(gpu: Gpu, ops: Ops, st: SafeTensors, fmt: WeightFormat, progress?: LoadProgress, signal?: AbortSignal) {
+	constructor(gpu: Gpu, ops: Ops, st: SafeTensors, policy: QuantPolicy, progress?: LoadProgress, signal?: AbortSignal) {
 		this.gpu = gpu;
 		this.ops = ops;
 		this.st = st;
-		this.fmt = fmt;
+		this.policy = policy;
+		this.quantMeta = parseQuantMeta(st.metadata?.quantization);
 		this.progress = progress;
 		this.signal = signal;
 		for (const [name, t] of st.tensors) if (!name.startsWith('base_lm.embed_tokens')) this.total += t.end - t.begin;
+	}
+
+	private prequantMeta(name: string, dtype: string): TensorQuantMeta | null {
+		return prequantMetaFor(this.quantMeta, name, dtype);
 	}
 
 	private checkAbort() {
@@ -121,117 +143,131 @@ class Loader {
 		this.checkAbort();
 		const data = await readF32(this.st, name);
 		this.tick(info(this.st, name).end - info(this.st, name).begin, name);
-		return this.gpu.upload(data, name);
+		const b = this.gpu.upload(data, name);
+		this.weightBytes += b.size;
+		return b;
 	}
 
-	/** Linear from one or more [Ni, K] bf16 tensors stacked along N, optional bias. */
+	/**
+	 * Linear from one or more [Ni, K] bf16 or pre-quantized tensors stacked along N, optional bias.
+	 * `repack` asks for the sdot tile layout: it applies only to q8 weights with the default group of
+	 * 64 on GPUs with packed dot + subgroups, and is ignored for every other format.
+	 */
 	async linear(
 		names: string[],
 		bias?: string,
-		fmt: WeightFormat = this.fmt,
+		fmtOverride?: LinearQuant | LinearFmt,
 		repack?: { tn: number; wgX: number }
 	): Promise<Linear> {
 		this.checkAbort();
 		const infos = names.map((n) => info(this.st, n));
-		const K = infos[0].shape[1];
-		const N = infos.reduce((a, t) => a + t.shape[0], 0);
-		const doRepack = fmt === 'q8' && !!repack && this.gpu.sdot && this.gpu.subgroups && K % 64 === 0;
+		const pq = this.prequantMeta(names[0], infos[0].dtype);
+		const wantRepack = (fmt: QuantFmt, G: number, K: number) =>
+			fmt === 'q8' && G === 64 && !!repack && this.gpu.sdot && this.gpu.subgroups && K % 64 === 0;
 		let lin: Linear;
-		if (infos[0].dtype === 'I8') {
-			// Pre-quantised checkpoint (skhromov/caramel-2-int8): bytes go to the GPU as they are.
-			if (fmt !== 'q8') throw new Error(`${names[0]} is int8 in this checkpoint; load it with format "q8"`);
-			const G = GROUP.q8;
-			const wBytes = N * K;
-			const sBytes = (N * K * 4) / G;
-			const wSrc = doRepack
-				? this.gpu.device.createBuffer({ size: Math.max(16, wBytes), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST, label: 'q8-rep-w' })
-				: this.gpu.buffer(wBytes, names[0] + '.q');
-			const scSrc = doRepack
-				? this.gpu.device.createBuffer({ size: Math.max(16, sBytes), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST, label: 'q8-rep-s' })
-				: this.gpu.buffer(sBytes, names[0] + '.s');
+		if (pq) {
+			const shapes = names.map((n, i) => {
+				const pqi = this.prequantMeta(n, infos[i].dtype);
+				if (!pqi || pqi.fmt !== pq.fmt || pqi.G !== pq.G) {
+					throw new Error(
+						`${n}: pre-quantized spec (${pqi ? `${pqi.fmt} G=${pqi.G}` : infos[i].dtype}) does not match ${names[0]} (${pq.fmt} G=${pq.G})`
+					);
+				}
+				return resolvePrequantShape(n, infos[i], info(this.st, `${n}_scale`), pq);
+			});
+			const K = shapes[0].K;
+			for (let i = 1; i < shapes.length; i++) {
+				if (shapes[i].K !== K) throw new Error(`${names[i]}: K=${shapes[i].K} does not match ${names[0]} K=${K}`);
+			}
+			const N = shapes.reduce((a, s) => a + s.N, 0);
+			const { wBytes, sBytes } = weightBytesFor(N, K, pq.fmt, pq.G);
+			// With the sdot repack these uploads are staging: the repacked copy is what stays resident.
+			const doRepack = wantRepack(pq.fmt, pq.G, K);
+			const w = this.gpu.buffer(wBytes, names[0] + (doRepack ? '.q-raw' : '.q'));
+			const sc = this.gpu.buffer(sBytes, names[0] + (doRepack ? '.s-raw' : '.s'));
+			if (!doRepack) this.weightBytes += w.size + sc.size;
 			let wo = 0;
 			let so = 0;
-			for (const n of names) {
-				const sInfo = info(this.st, `${n}_scale`);
-				if (sInfo.shape[1] * G !== K) throw new Error(`${n}_scale: group size is not ${G}`);
+			for (let i = 0; i < names.length; i++) {
+				const n = names[i];
 				const wb = await rawBytes(this.st, n);
 				const sb = await rawBytes(this.st, `${n}_scale`);
-				this.gpu.write(wSrc, wo, wb);
-				this.gpu.write(scSrc, so, sb);
+				if (wb.byteLength !== shapes[i].wBytes) {
+					throw new Error(`${n}: expected ${shapes[i].wBytes} weight bytes, got ${wb.byteLength}`);
+				}
+				if (sb.byteLength !== shapes[i].sBytes) {
+					throw new Error(`${n}_scale: expected ${shapes[i].sBytes} scale bytes, got ${sb.byteLength}`);
+				}
+				this.gpu.write(w, wo, wb);
+				this.gpu.write(sc, so, sb);
 				wo += wb.byteLength;
 				so += sb.byteLength;
 				this.tick(wb.byteLength + sb.byteLength, n);
 			}
-			if (doRepack && repack) {
-				const tileN = repack.tn * repack.wgX;
-				const nTiles = Math.ceil(N / tileN);
-				const wDst = this.gpu.buffer(nTiles * (K / 16) * tileN * 16, names[0] + '.qr');
-				const sDst = this.gpu.buffer(nTiles * (K / 64) * tileN * 4, names[0] + '.sr');
+			if (doRepack) {
 				const prog = new Program();
-				this.ops.repackQ8(prog, wSrc, scSrc, wDst, sDst, N, K, repack.tn, repack.wgX);
-				const enc = this.gpu.device.createCommandEncoder();
-				const pass = enc.beginComputePass();
-				prog.encode(pass);
-				pass.end();
-				this.gpu.device.queue.submit([enc.finish()]);
-				this.staging.push(wSrc, scSrc);
-				this.stagingBytes += wBytes + sBytes;
-				if (this.stagingBytes > 128 * MB) await this.drain();
-				lin = { fmt: 'q8', N, K, G, w: wDst, scales: sDst, repack };
+				lin = this.repackQ8(prog, names[0], w, sc, N, K, repack!);
+				this.submit(prog);
+				if (this.stagingBytes >= 32 * MB) await this.drain();
 			} else {
-				lin = { fmt: 'q8', N, K, G, w: wSrc, scales: scSrc };
+				lin = { fmt: pq.fmt, N, K, G: pq.G, w, scales: sc };
 			}
-		} else if (fmt === 'bf16') {
-			const w = this.gpu.buffer(N * K * 2, names[0]);
-			let off = 0;
-			for (let i = 0; i < names.length; i++) {
-				const bytes = await rawBytes(this.st, names[i]);
-				this.gpu.write(w, off, bytes);
-				off += bytes.byteLength;
-				this.tick(bytes.byteLength, names[i]);
-			}
-			lin = { fmt: 'bf16', N, K, w };
 		} else {
-			// Upload the bf16 bytes as-is, then quantise on the GPU.
-			const q = fmt as QuantFmt;
-			const G = GROUP[q];
-			const src = this.gpu.device.createBuffer({ size: N * K * 2, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST, label: 'q-staging' });
-			let off = 0;
-			for (const n of names) {
-				const bytes = await rawBytes(this.st, n);
-				this.gpu.write(src, off, bytes);
-				off += bytes.byteLength;
-				this.tick(bytes.byteLength, n);
+			const lq: LinearQuant = fmtOverride
+				? typeof fmtOverride === 'string'
+					? { fmt: fmtOverride }
+					: fmtOverride
+				: this.policy.linear(names);
+			let fmt: LinearFmt = lq.fmt;
+			const K = infos[0].shape[1];
+			const N = infos.reduce((a, t) => a + t.shape[0], 0);
+			if (fmt !== 'bf16') {
+				const q = fmt as QuantFmt;
+				const G = lq.G ?? GROUP[q];
+				const alignG = q === 'q8' ? 4 : q === 'q3a' ? 32 : 8;
+				if (G <= 0 || G % alignG !== 0) throw new Error(`${names[0]}: group size G=${G} must be a positive multiple of ${alignG}`);
+				if (K % G !== 0) fmt = 'bf16';
 			}
-			const per = q === 'q8' ? 4 : 8;
-			const wRaw = doRepack
-				? this.gpu.device.createBuffer({ size: Math.max(16, (N * K * 4) / per), usage: GPUBufferUsage.STORAGE, label: 'q-raw-w' })
-				: this.gpu.buffer((N * K * 4) / per, names[0] + '.q');
-			const sRaw = doRepack
-				? this.gpu.device.createBuffer({ size: Math.max(16, (N * K * 4) / G), usage: GPUBufferUsage.STORAGE, label: 'q-raw-s' })
-				: this.gpu.buffer((N * K * 4) / G, names[0] + '.s');
-			const prog = new Program();
-			this.ops.quantize(prog, src, wRaw, sRaw, N * K, q, G);
-			if (doRepack && repack) {
-				const tileN = repack.tn * repack.wgX;
-				const nTiles = Math.ceil(N / tileN);
-				const wDst = this.gpu.buffer(nTiles * (K / 16) * tileN * 16, names[0] + '.qr');
-				const sDst = this.gpu.buffer(nTiles * (K / 64) * tileN * 4, names[0] + '.sr');
-				this.ops.repackQ8(prog, wRaw, sRaw, wDst, sDst, N, K, repack.tn, repack.wgX);
-				lin = { fmt: q, N, K, G, w: wDst, scales: sDst, repack };
-				this.staging.push(src, wRaw, sRaw);
-				this.stagingBytes += N * K * 2 + N * K + (N * K * 4) / G;
+			if (fmt === 'bf16') {
+				const w = this.gpu.buffer(N * K * 2, names[0]);
+				this.weightBytes += w.size;
+				let off = 0;
+				for (let i = 0; i < names.length; i++) {
+					const bytes = await rawBytes(this.st, names[i]);
+					this.gpu.write(w, off, bytes);
+					off += bytes.byteLength;
+					this.tick(bytes.byteLength, names[i]);
+				}
+				lin = { fmt: 'bf16', N, K, w };
 			} else {
-				lin = { fmt: q, N, K, G, w: wRaw, scales: sRaw };
+				// Upload the bf16 bytes as-is, then quantise on the GPU.
+				const q = fmt as QuantFmt;
+				const G = lq.G ?? GROUP[q];
+				const src = this.gpu.buffer(N * K * 2, 'q-staging');
 				this.staging.push(src);
-				this.stagingBytes += N * K * 2;
+				this.stagingBytes += src.size;
+				let off = 0;
+				for (const n of names) {
+					const bytes = await rawBytes(this.st, n);
+					this.gpu.write(src, off, bytes);
+					off += bytes.byteLength;
+					this.tick(bytes.byteLength, n);
+				}
+				const { wBytes, sBytes } = weightBytesFor(N, K, q, G);
+				const doRepack = wantRepack(q, G, K);
+				const w = this.gpu.buffer(wBytes, names[0] + (doRepack ? '.q-raw' : '.q'));
+				const scales = this.gpu.buffer(sBytes, names[0] + (doRepack ? '.s-raw' : '.s'));
+				const prog = new Program();
+				this.ops.quantize(prog, src, w, scales, N * K, q, G);
+				if (doRepack) {
+					lin = this.repackQ8(prog, names[0], w, scales, N, K, repack!);
+				} else {
+					this.weightBytes += w.size + scales.size;
+					lin = { fmt: q, N, K, G, w, scales };
+				}
+				this.submit(prog);
+				if (this.stagingBytes >= 32 * MB) await this.drain();
 			}
-			const enc = this.gpu.device.createCommandEncoder();
-			const pass = enc.beginComputePass();
-			prog.encode(pass);
-			pass.end();
-			this.gpu.device.queue.submit([enc.finish()]);
-			if (this.stagingBytes > 128 * MB) await this.drain();
 		}
 		if (bias) lin.bias = await this.f32(bias);
 		return lin;
@@ -239,9 +275,47 @@ class Loader {
 
 	async drain(): Promise<void> {
 		await this.gpu.device.queue.onSubmittedWorkDone();
-		for (const b of this.staging) b.destroy();
+		for (const b of this.staging) this.gpu.release(b);
 		this.staging = [];
 		this.stagingBytes = 0;
+	}
+
+	releaseStaging(): void {
+		for (const b of this.staging) this.gpu.release(b);
+		this.staging = [];
+		this.stagingBytes = 0;
+	}
+
+	/**
+	 * Queue the sdot tile repack of raw q8 (G = 64) words + scales onto `prog`, after any quantize
+	 * pass already on it. The raw buffers become staging; the repacked pair is what stays resident.
+	 */
+	private repackQ8(
+		prog: Program,
+		name: string,
+		wRaw: GPUBuffer,
+		sRaw: GPUBuffer,
+		N: number,
+		K: number,
+		repack: { tn: number; wgX: number }
+	): Linear {
+		const tileN = repack.tn * repack.wgX;
+		const nTiles = Math.ceil(N / tileN);
+		const w = this.gpu.buffer(nTiles * (K / 16) * tileN * 16, name + '.qr');
+		const scales = this.gpu.buffer(nTiles * (K / 64) * tileN * 4, name + '.sr');
+		this.weightBytes += w.size + scales.size;
+		this.ops.repackQ8(prog, wRaw, sRaw, w, scales, N, K, repack.tn, repack.wgX);
+		this.staging.push(wRaw, sRaw);
+		this.stagingBytes += wRaw.size + sRaw.size;
+		return { fmt: 'q8', N, K, G: 64, w, scales, repack };
+	}
+
+	private submit(prog: Program): void {
+		const enc = this.gpu.device.createCommandEncoder();
+		const pass = enc.beginComputePass();
+		prog.encode(pass);
+		pass.end();
+		this.gpu.device.queue.submit([enc.finish()]);
 	}
 
 	async stack(
@@ -260,10 +334,10 @@ class Loader {
 			layers.push({
 				ln1: await this.f32(`${p}.input_layernorm.weight`),
 				ln2: await this.f32(`${p}.post_attention_layernorm.weight`),
-				qkv: await this.linear([`${p}.self_attn.q_proj.weight`, `${p}.self_attn.k_proj.weight`, `${p}.self_attn.v_proj.weight`], undefined, this.fmt, rep16),
-				o: await this.linear([`${p}.self_attn.o_proj.weight`], undefined, this.fmt, rep16),
-				gu: await this.linear([`${p}.mlp.gate_proj.weight`, `${p}.mlp.up_proj.weight`], undefined, this.fmt, repGu),
-				down: await this.linear([`${p}.mlp.down_proj.weight`], undefined, this.fmt, rep16)
+				qkv: await this.linear([`${p}.self_attn.q_proj.weight`, `${p}.self_attn.k_proj.weight`, `${p}.self_attn.v_proj.weight`], undefined, undefined, rep16),
+				o: await this.linear([`${p}.self_attn.o_proj.weight`], undefined, undefined, rep16),
+				gu: await this.linear([`${p}.mlp.gate_proj.weight`, `${p}.mlp.up_proj.weight`], undefined, undefined, repGu),
+				down: await this.linear([`${p}.mlp.down_proj.weight`], undefined, undefined, rep16)
 			});
 		}
 		return {
@@ -295,6 +369,11 @@ export class AcousticModel {
 	readonly gpu: Gpu;
 	readonly ops: Ops;
 	readonly format: WeightFormat;
+	readonly policy: QuantPolicy;
+	private _weightBytes = 0;
+	get weightBytes(): number {
+		return this._weightBytes;
+	}
 	base!: Stack;
 	residual!: Stack;
 	encoder!: Stack;
@@ -314,12 +393,13 @@ export class AcousticModel {
 	private st: SafeTensors;
 	voices = new Map<string, VoicePrefix>();
 
-	private constructor(gpu: Gpu, ops: Ops, cfg: CaramelConfig, st: SafeTensors, format: WeightFormat) {
+	private constructor(gpu: Gpu, ops: Ops, cfg: CaramelConfig, st: SafeTensors, format: WeightFormat, policy: QuantPolicy) {
 		this.gpu = gpu;
 		this.ops = ops;
 		this.cfg = cfg;
 		this.st = st;
 		this.format = format;
+		this.policy = policy;
 	}
 
 	static async load(
@@ -331,42 +411,53 @@ export class AcousticModel {
 		format: WeightFormat = 'bf16',
 		progress?: LoadProgress,
 		signal?: AbortSignal,
+		policy?: QuantPolicy,
 		q8Mode: Q8Mode = ops.q8Mode
 	): Promise<AcousticModel> {
-		const m = new AcousticModel(gpu, ops, cfg, model, format);
-		const L = new Loader(gpu, ops, model, format, progress, signal);
+		const effectivePolicy = policy ?? policyForFormat(format);
+		const m = new AcousticModel(gpu, ops, cfg, model, format, effectivePolicy);
+		const L = new Loader(gpu, ops, model, effectivePolicy, progress, signal);
 		const b = cfg.backbone;
 		const kvh = b.num_kv_heads;
-		const doSdotRepack = format === 'q8' && q8Mode === 'sdot' && gpu.sdot && gpu.subgroups;
-		m.base = await L.stack('base_lm', b, kvh, b.rms_eps);
-		m.residual = await L.stack('residual_lm', b, kvh, b.rms_eps, b.residual_layers);
-		m.encoder = await L.stack('feat_encoder.encoder', cfg.encoder, kvh, b.rms_eps, cfg.encoder.num_layers, doSdotRepack ? 'encoder' : 'none');
-		m.decoder = await L.stack('feat_decoder.estimator.decoder', cfg.flow, kvh, b.rms_eps, cfg.flow.num_layers, doSdotRepack ? 'decoder' : 'none');
-		// Small projections stay bf16 whatever the format: they are a tiny share of the bytes.
-		const small = (names: string[], bias?: string) => L.linear(names, bias, 'bf16');
-		m.enc = {
-			inProj: await small(['feat_encoder.in_proj.weight'], 'feat_encoder.in_proj.bias'),
-			special: await L.f32('feat_encoder.special_token')
-		};
-		const e = 'feat_decoder.estimator';
-		m.est = {
-			inProj: await small([`${e}.in_proj.weight`], `${e}.in_proj.bias`),
-			condProj: await small([`${e}.cond_proj.weight`], `${e}.cond_proj.bias`),
-			outProj: await small([`${e}.out_proj.weight`], `${e}.out_proj.bias`),
-			t1: await small([`${e}.time_mlp.linear_1.weight`], `${e}.time_mlp.linear_1.bias`),
-			t2: await small([`${e}.time_mlp.linear_2.weight`], `${e}.time_mlp.linear_2.bias`),
-			dt1: await small([`${e}.delta_time_mlp.linear_1.weight`], `${e}.delta_time_mlp.linear_1.bias`),
-			dt2: await small([`${e}.delta_time_mlp.linear_2.weight`], `${e}.delta_time_mlp.linear_2.bias`)
-		};
-		m.fsqIn = await small(['fsq_layer.in_proj.weight'], 'fsq_layer.in_proj.bias');
-		m.fsqOut = await small(['fsq_layer.out_proj.weight'], 'fsq_layer.out_proj.bias');
-		m.encToLm = await L.linear(['enc_to_lm_proj.weight'], 'enc_to_lm_proj.bias');
-		m.lmToDit = await small(['lm_to_dit_proj.weight'], 'lm_to_dit_proj.bias');
-		m.resToDit = await small(['res_to_dit_proj.weight'], 'res_to_dit_proj.bias');
-		m.fusion = await L.linear(['fusion_concat_proj.weight'], 'fusion_concat_proj.bias');
-		m.stopProj = await L.linear(['stop_proj.weight'], 'stop_proj.bias');
-		m.stopHead = await small(['stop_head.weight']);
-		await L.drain();
+		// sdot tile repack for the encoder/decoder stacks. Loader.linear applies it only to layers that
+		// end up q8 (G = 64), so it covers uniform q8 and the q8 layers of the mixed presets alike.
+		const doSdotRepack = q8Mode === 'sdot' && gpu.sdot && gpu.subgroups;
+		try {
+			m.base = await L.stack('base_lm', b, kvh, b.rms_eps);
+			m.residual = await L.stack('residual_lm', b, kvh, b.rms_eps, b.residual_layers);
+			m.encoder = await L.stack('feat_encoder.encoder', cfg.encoder, kvh, b.rms_eps, cfg.encoder.num_layers, doSdotRepack ? 'encoder' : 'none');
+			m.decoder = await L.stack('feat_decoder.estimator.decoder', cfg.flow, kvh, b.rms_eps, cfg.flow.num_layers, doSdotRepack ? 'decoder' : 'none');
+			// Small projections stay bf16 by default: they are a tiny share of the bytes.
+			const smallFmt = effectivePolicy.small ?? { fmt: 'bf16' as const };
+			const small = (names: string[], bias?: string) => L.linear(names, bias, smallFmt);
+			m.enc = {
+				inProj: await small(['feat_encoder.in_proj.weight'], 'feat_encoder.in_proj.bias'),
+				special: await L.f32('feat_encoder.special_token')
+			};
+			const e = 'feat_decoder.estimator';
+			m.est = {
+				inProj: await small([`${e}.in_proj.weight`], `${e}.in_proj.bias`),
+				condProj: await small([`${e}.cond_proj.weight`], `${e}.cond_proj.bias`),
+				outProj: await small([`${e}.out_proj.weight`], `${e}.out_proj.bias`),
+				t1: await small([`${e}.time_mlp.linear_1.weight`], `${e}.time_mlp.linear_1.bias`),
+				t2: await small([`${e}.time_mlp.linear_2.weight`], `${e}.time_mlp.linear_2.bias`),
+				dt1: await small([`${e}.delta_time_mlp.linear_1.weight`], `${e}.delta_time_mlp.linear_1.bias`),
+				dt2: await small([`${e}.delta_time_mlp.linear_2.weight`], `${e}.delta_time_mlp.linear_2.bias`)
+			};
+			m.fsqIn = await small(['fsq_layer.in_proj.weight'], 'fsq_layer.in_proj.bias');
+			m.fsqOut = await small(['fsq_layer.out_proj.weight'], 'fsq_layer.out_proj.bias');
+			m.encToLm = await L.linear(['enc_to_lm_proj.weight'], 'enc_to_lm_proj.bias');
+			m.lmToDit = await small(['lm_to_dit_proj.weight'], 'lm_to_dit_proj.bias');
+			m.resToDit = await small(['res_to_dit_proj.weight'], 'res_to_dit_proj.bias');
+			m.fusion = await L.linear(['fusion_concat_proj.weight'], 'fusion_concat_proj.bias');
+			m.stopProj = await L.linear(['stop_proj.weight'], 'stop_proj.bias');
+			m.stopHead = await small(['stop_head.weight']);
+			await L.drain();
+			m._weightBytes = L.weightBytes;
+		} catch (e) {
+			L.releaseStaging();
+			throw e;
+		}
 
 		const lm = ropeTables(b.head_dim, b.rope_theta, b.max_pos, b.rope_orig_max_pos, b.rope_short_factor, b.rope_long_factor, cfg.max_length);
 		m.lmRope = { cos: gpu.upload(lm.cos, 'lm_cos'), sin: gpu.upload(lm.sin, 'lm_sin') };

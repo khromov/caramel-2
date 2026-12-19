@@ -5,7 +5,7 @@
  * sub-blocks of larger buffers without copies.
  */
 
-export type WFmt = 'bf16' | 'f32' | 'q8' | 'q4';
+export type WFmt = 'bf16' | 'f32' | 'q8' | 'q4' | 'q4a' | 'q3a';
 export type Act = 'none' | 'silu' | 'fsq';
 
 const sgEnable = (sg: boolean) => (sg ? 'enable subgroups;\n' : '');
@@ -13,6 +13,16 @@ const sgEnable = (sg: boolean) => (sg ? 'enable subgroups;\n' : '');
 /** Clamped tanh: some backends evaluate tanh via exp and overflow for large |x|. */
 const TANH = /* wgsl */ `fn tanh_safe(x: f32) -> f32 { return tanh(clamp(x, -15.0, 15.0)); }`;
 const SILU = /* wgsl */ `fn silu(x: f32) -> f32 { return x * (1.0 / (1.0 + exp(-x))); }`;
+const UNPACK3 = /* wgsl */ `fn unpack3(w0: u32, w1: u32, w2: u32, i: u32) -> u32 {
+  let bit = i * 3u;
+  let wi = bit >> 5u;
+  let sh = bit & 31u;
+  let lo = select(select(w0, w1, wi == 1u), w2, wi == 2u);
+  let hi = select(w1, w2, wi == 1u);
+  var v = lo >> sh;
+  if (sh > 29u) { v |= hi << (32u - sh); }
+  return v & 7u;
+}`;
 
 function actExpr(act: Act, fsqScale = 9): string {
 	if (act === 'silu') return 'v = silu(v);';
@@ -55,16 +65,20 @@ export interface LinearSpec {
  *  - q8  : u32 words holding four int8 values, plus f32 scales [N, K / G]
  *  - q4  : u32 words holding eight int4 values (two's complement, k ascending from the low
  *          nibble), plus f32 scales [N, K / G]
+ *  - q4a : u32 words holding eight uint4 values [0..15], plus packed 2xf16 (scale, min) [N, K / G]
+ *  - q3a : 3 u32 words holding 32 uint3 values [0..7], plus packed 2xf16 (scale, min) [N, K / G]
  */
 export function linearWGSL(s: LinearSpec): string {
 	const { MT, RPT } = s;
-	const perWord = s.fmt === 'bf16' || s.fmt === 'f32' ? 2 : s.fmt === 'q8' ? 4 : 8;
-	const xType = perWord === 2 ? 'vec2<f32>' : 'vec4<f32>';
+	const asym = s.fmt === 'q4a' || s.fmt === 'q3a';
+	const quant = s.fmt === 'q8' || s.fmt === 'q4' || asym;
+	const isQ4 = s.fmt === 'q4' || s.fmt === 'q4a';
+	const perWord = s.fmt === 'bf16' || s.fmt === 'f32' ? 2 : s.fmt === 'q8' ? 4 : isQ4 ? 8 : 32;
+	const xType = s.fmt === 'q3a' ? 'f32' : perWord === 2 ? 'vec2<f32>' : 'vec4<f32>';
 	const wDecl = s.fmt === 'f32' ? 'array<vec2<f32>>' : 'array<u32>';
-	const quant = s.fmt === 'q8' || s.fmt === 'q4';
 	let bindings = 4;
 	const extra: string[] = [];
-	if (quant) extra.push(`@group(0) @binding(${bindings++}) var<storage, read> S: array<f32>;`);
+	if (quant) extra.push(`@group(0) @binding(${bindings++}) var<storage, read> S: array<${asym ? 'u32' : 'f32'}>;`);
 	if (s.bias) extra.push(`@group(0) @binding(${bindings++}) var<storage, read> B: array<f32>;`);
 
 	// Per lane step: load RPT weight words, then FMA them against MT rows of X.
@@ -82,19 +96,35 @@ export function linearWGSL(s: LinearSpec): string {
           let q = vec4<f32>(vec4<i32>(i32(u << 24u) >> 24u, i32(u << 16u) >> 24u, i32(u << 8u) >> 24u, i32(u) >> 24u));
           wa[r] = q * S[srow[r] + (k * 4u) / G];`;
 		fmaBody = `acc[i] = fma(xv.x, wa[r].x, fma(xv.y, wa[r].y, fma(xv.z, wa[r].z, fma(xv.w, wa[r].w, acc[i]))));`;
-	} else {
+	} else if (s.fmt === 'q4') {
 		loadW = `let u = W[rows[r] + k];
           let sc = S[srow[r] + (k * 8u) / G];
           wa[r] = vec4<f32>(vec4<i32>(i32(u << 28u) >> 28u, i32(u << 24u) >> 28u, i32(u << 20u) >> 28u, i32(u << 16u) >> 28u)) * sc;
           wb[r] = vec4<f32>(vec4<i32>(i32(u << 12u) >> 28u, i32(u << 8u) >> 28u, i32(u << 4u) >> 28u, i32(u) >> 28u)) * sc;`;
 		fmaBody = `acc[i] = fma(xv.x, wa[r].x, fma(xv.y, wa[r].y, fma(xv.z, wa[r].z, fma(xv.w, wa[r].w, acc[i]))));
             acc[i] = fma(xv2.x, wb[r].x, fma(xv2.y, wb[r].y, fma(xv2.z, wb[r].z, fma(xv2.w, wb[r].w, acc[i]))));`;
+	} else if (s.fmt === 'q4a') {
+		loadW = `let u = W[rows[r] + k];
+          let sm = unpack2x16float(S[srow[r] + (k * 8u) / G]);
+          let qa = vec4<f32>(vec4<u32>(u & 0xfu, (u >> 4u) & 0xfu, (u >> 8u) & 0xfu, (u >> 12u) & 0xfu));
+          let qb = vec4<f32>(vec4<u32>((u >> 16u) & 0xfu, (u >> 20u) & 0xfu, (u >> 24u) & 0xfu, (u >> 28u) & 0xfu));
+          wa[r] = fma(qa, vec4<f32>(sm.x), vec4<f32>(sm.y));
+          wb[r] = fma(qb, vec4<f32>(sm.x), vec4<f32>(sm.y));`;
+		fmaBody = `acc[i] = fma(xv.x, wa[r].x, fma(xv.y, wa[r].y, fma(xv.z, wa[r].z, fma(xv.w, wa[r].w, acc[i]))));
+            acc[i] = fma(xv2.x, wb[r].x, fma(xv2.y, wb[r].y, fma(xv2.z, wb[r].z, fma(xv2.w, wb[r].w, acc[i]))));`;
+	} else {
+		loadW = `let wb = (rows[r] + k) * 3u;
+          let sm = unpack2x16float(S[srow[r] + (k * 32u) / G]);
+          wa[r] = f32(unpack3(W[wb], W[wb + 1u], W[wb + 2u], lane)) * sm.x + sm.y;`;
+		fmaBody = `acc[i] = fma(xv, wa[r], acc[i]);`;
 	}
-	const waDecl = s.fmt === 'q4' || s.fmt === 'q8' ? 'vec4<f32>' : 'vec2<f32>';
-	const loadX =
-		s.fmt === 'q4'
-			? `let xb = ((m0 + m) * p.xs + p.xo) / 4u + k * 2u; let xv = X[xb]; let xv2 = X[xb + 1u];`
+	const waDecl = isQ4 || s.fmt === 'q8' ? 'vec4<f32>' : s.fmt === 'q3a' ? 'f32' : 'vec2<f32>';
+	const loadX = isQ4
+		? `let xb = ((m0 + m) * p.xs + p.xo) / 4u + k * 2u; let xv = X[xb]; let xv2 = X[xb + 1u];`
+		: s.fmt === 'q3a'
+			? `let xv = X[(m0 + m) * p.xs + p.xo + k * 32u + lane];`
 			: `let xv = X[((m0 + m) * p.xs + p.xo) / ${perWord}u + k];`;
+	const kLoop = s.fmt === 'q3a' ? `for (var k = 0u; k < KW; k++)` : `for (var k = lane; k < KW; k += ${LANES}u)`;
 
 	const reduce = s.sg
 		? `let tot = subgroupAdd(acc[i]);`
@@ -117,6 +147,7 @@ struct P { M: u32, N: u32, K: u32, xs: u32, xo: u32, ys: u32, yo: u32, _pad: u32
 ${extra.join('\n')}
 ${TANH}
 ${SILU}
+${s.fmt === 'q3a' ? UNPACK3 : ''}
 const MT = ${MT}u;
 const RPT = ${RPT}u;
 ${quant ? `const G = ${s.G}u;` : ''}
@@ -138,9 +169,9 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
     ${quant ? 'srow[r] = n * (p.K / G);' : ''}
   }
   var acc: array<f32, ${MT * RPT}>;
-  for (var k = lane; k < KW; k += ${LANES}u) {
+  ${kLoop} {
     var wa: array<${waDecl}, ${RPT}>;
-    ${s.fmt === 'q4' ? `var wb: array<vec4<f32>, ${RPT}>;` : ''}
+    ${isQ4 ? `var wb: array<vec4<f32>, ${RPT}>;` : ''}
     for (var r = 0u; r < RPT; r++) {
       ${loadW}
     }
@@ -630,9 +661,17 @@ export function tiledWGSL(s: TiledSpec): string {
 	const T = 16 * MQ;
 	const NQ = 16 * NO;
 	const PAD = NQ + 1;
-	const quant = s.fmt === 'q8' || s.fmt === 'q4';
-	const KC = s.fmt === 'q4' ? 8 : 4; // k values per W staging item
-	const wDecl = { bf16: 'array<vec2<u32>>', f32: 'array<vec4<f32>>', q8: 'array<u32>', q4: 'array<u32>' }[s.fmt];
+	const asym = s.fmt === 'q4a' || s.fmt === 'q3a';
+	const quant = s.fmt === 'q8' || s.fmt === 'q4' || asym;
+	const KC = s.fmt === 'q4' || s.fmt === 'q4a' || s.fmt === 'q3a' ? 8 : 4; // k values per W staging item
+	const wDecl = {
+		bf16: 'array<vec2<u32>>',
+		f32: 'array<vec4<f32>>',
+		q8: 'array<u32>',
+		q4: 'array<u32>',
+		q4a: 'array<u32>',
+		q3a: 'array<u32>'
+	}[s.fmt];
 	// Row n, elements [e, e + KC) -> r[i][0..KC)
 	const loadRow = {
 		bf16: `let u = W[e / 4u];
@@ -646,11 +685,21 @@ export function tiledWGSL(s: TiledSpec): string {
         r[i][0] = f32(i32(u << 28u) >> 28u) * sc; r[i][1] = f32(i32(u << 24u) >> 28u) * sc;
         r[i][2] = f32(i32(u << 20u) >> 28u) * sc; r[i][3] = f32(i32(u << 16u) >> 28u) * sc;
         r[i][4] = f32(i32(u << 12u) >> 28u) * sc; r[i][5] = f32(i32(u << 8u) >> 28u) * sc;
-        r[i][6] = f32(i32(u << 4u) >> 28u) * sc; r[i][7] = f32(i32(u) >> 28u) * sc;`
+        r[i][6] = f32(i32(u << 4u) >> 28u) * sc; r[i][7] = f32(i32(u) >> 28u) * sc;`,
+		q4a: `let u = W[e / 8u]; let sm = unpack2x16float(S[e / G]);
+        r[i][0] = f32(u & 0xfu) * sm.x + sm.y; r[i][1] = f32((u >> 4u) & 0xfu) * sm.x + sm.y;
+        r[i][2] = f32((u >> 8u) & 0xfu) * sm.x + sm.y; r[i][3] = f32((u >> 12u) & 0xfu) * sm.x + sm.y;
+        r[i][4] = f32((u >> 16u) & 0xfu) * sm.x + sm.y; r[i][5] = f32((u >> 20u) & 0xfu) * sm.x + sm.y;
+        r[i][6] = f32((u >> 24u) & 0xfu) * sm.x + sm.y; r[i][7] = f32((u >> 28u) & 0xfu) * sm.x + sm.y;`,
+		q3a: `let blk = e / 32u;
+        let w0 = W[blk * 3u]; let w1 = W[blk * 3u + 1u]; let w2 = W[blk * 3u + 2u];
+        let sm = unpack2x16float(S[e / G]);
+        let base3 = kq * 8u;
+        for (var j = 0u; j < 8u; j++) { r[i][j] = f32(unpack3(w0, w1, w2, base3 + j)) * sm.x + sm.y; }`
 	}[s.fmt];
 	let b = 4;
 	const extra: string[] = [];
-	if (quant) extra.push(`@group(0) @binding(${b++}) var<storage, read> S: array<f32>;`);
+	if (quant) extra.push(`@group(0) @binding(${b++}) var<storage, read> S: array<${asym ? 'u32' : 'f32'}>;`);
 	if (s.bias && !s.split) extra.push(`@group(0) @binding(${b++}) var<storage, read> B: array<f32>;`);
 	const fma: string[] = [];
 	for (let o = 0; o < NO; o++) {
@@ -672,6 +721,7 @@ struct P { M: u32, N: u32, K: u32, xs: u32, xo: u32, ys: u32, yo: u32, kPer: u32
 ${extra.join('\n')}
 ${TANH}
 ${SILU}
+${s.fmt === 'q3a' ? UNPACK3 : ''}
 ${quant ? `const G = ${s.G}u;` : ''}
 var<workgroup> As: array<vec4<f32>, ${32 * MQ}>;   // [k][m-quad]
 var<workgroup> Bs: array<vec4<f32>, ${32 * PAD}>;  // [k][n-quad], padded rows
@@ -757,29 +807,65 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 /**
- * Symmetric group quantisation of bf16 weights on the GPU (same format as quant.ts):
- * one thread per group of G values; scale = max|w| / qmax, q = round(w / scale).
+ * Group quantisation of bf16 weights on the GPU (same formats as quant.ts):
+ * one thread per group of G values.
  */
-export function quantizeWGSL(fmt: 'q8' | 'q4', G: number): string {
+export function quantizeWGSL(fmt: 'q8' | 'q4' | 'q4a' | 'q3a', G: number): string {
+	const asym = fmt === 'q4a' || fmt === 'q3a';
 	const per = fmt === 'q8' ? 4 : 8;
 	const bits = fmt === 'q8' ? 8 : 4;
-	const qmax = fmt === 'q8' ? 127 : 7;
-	return /* wgsl */ `
-struct P { groups: u32, _a: u32, _b: u32, _c: u32 }
-@group(0) @binding(0) var<uniform> p: P;
-@group(0) @binding(1) var<storage, read> SRC: array<u32>;
-@group(0) @binding(2) var<storage, read_write> WQ: array<u32>;
-@group(0) @binding(3) var<storage, read_write> SC: array<f32>;
-fn val(i: u32) -> f32 {
-  let u = SRC[i / 2u];
-  return select(bitcast<f32>(u & 0xffff0000u), bitcast<f32>(u << 16u), i % 2u == 0u);
-}
-@compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-  let g = gid.x + gid.y * nwg.x * 64u;
-  if (g >= p.groups) { return; }
-  let base = g * ${G}u;
-  var amax = 0.0;
+	const qmax = fmt === 'q8' ? 127 : fmt === 'q4a' ? 15 : 7;
+	const body = asym
+		? `var minVal = val(base);
+  var maxVal = minVal;
+  for (var j = 1u; j < ${G}u; j++) {
+    let v = val(base + j);
+    minVal = min(minVal, v);
+    maxVal = max(maxVal, v);
+  }
+  let scale = (maxVal - minVal) / ${qmax}.0;
+  let sm_packed = pack2x16float(vec2<f32>(scale, minVal));
+  SC[g] = sm_packed;
+  let sm = unpack2x16float(sm_packed);
+  var inv = 0.0;
+  if (sm.x > 0.0) { inv = 1.0 / sm.x; }
+  ${
+		fmt === 'q4a'
+			? `for (var j = 0u; j < ${G}u; j += 8u) {
+    var word = 0u;
+    for (var e = 0u; e < 8u; e++) {
+      let q = select(0.0, clamp(floor((val(base + j + e) - sm.y) * inv + 0.5), 0.0, 15.0), sm.x > 0.0);
+      word = word | ((u32(q) & 15u) << (e * 4u));
+    }
+    WQ[(base + j) / 8u] = word;
+  }`
+			: `for (var b = 0u; b < ${G / 32}u; b++) {
+    var w0 = 0u;
+    var w1 = 0u;
+    var w2 = 0u;
+    let bbase = base + b * 32u;
+    for (var i = 0u; i < 32u; i++) {
+      let q = u32(select(0.0, clamp(floor((val(bbase + i) - sm.y) * inv + 0.5), 0.0, 7.0), sm.x > 0.0));
+      let bit = i * 3u;
+      let wi = bit >> 5u;
+      let sh = bit & 31u;
+      if (wi == 0u) {
+        w0 |= q << sh;
+        if (sh > 29u) { w1 |= q >> (32u - sh); }
+      } else if (wi == 1u) {
+        w1 |= q << sh;
+        if (sh > 29u) { w2 |= q >> (32u - sh); }
+      } else {
+        w2 |= q << sh;
+      }
+    }
+    let wbase = (bbase / 32u) * 3u;
+    WQ[wbase] = w0;
+    WQ[wbase + 1u] = w1;
+    WQ[wbase + 2u] = w2;
+  }`
+	}`
+		: `var amax = 0.0;
   for (var j = 0u; j < ${G}u; j++) { amax = max(amax, abs(val(base + j))); }
   let scale = amax / ${qmax}.0;
   SC[g] = scale;
@@ -792,6 +878,22 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
       word = word | ((u32(i32(q)) & ${(1 << bits) - 1}u) << (e * ${bits}u));
     }
     WQ[(base + j) / ${per}u] = word;
-  }
+  }`;
+	return /* wgsl */ `
+struct P { groups: u32, _a: u32, _b: u32, _c: u32 }
+@group(0) @binding(0) var<uniform> p: P;
+@group(0) @binding(1) var<storage, read> SRC: array<u32>;
+@group(0) @binding(2) var<storage, read_write> WQ: array<u32>;
+@group(0) @binding(3) var<storage, read_write> SC: array<${asym ? 'u32' : 'f32'}>;
+fn val(i: u32) -> f32 {
+  let u = SRC[i / 2u];
+  return select(bitcast<f32>(u & 0xffff0000u), bitcast<f32>(u << 16u), i % 2u == 0u);
+}
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+  let g = gid.x + gid.y * nwg.x * 64u;
+  if (g >= p.groups) { return; }
+  let base = g * ${G}u;
+  ${body}
 }`;
 }

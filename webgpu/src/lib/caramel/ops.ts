@@ -1,5 +1,6 @@
 import { Gpu, Program, UniformArena, type Grid, type PerfOpts, type Q8Mode, type View, type VocMode } from './gpu';
 import * as K from './kernels';
+import type { QuantFmt } from './quant';
 import * as KF from './kernels_fast';
 
 export type LinearFmt = K.WFmt | 'f16';
@@ -10,7 +11,7 @@ export interface Linear {
 	N: number;
 	K: number;
 	w: GPUBuffer;
-	/** Per-group scales for q8/q4, [N, K / G] f32. */
+	/** Per-group scales for q8/q4 (f32) or packed 2xf16 (scale, min) for q4a/q3a, [N, K / G]. */
 	scales?: GPUBuffer;
 	G?: number;
 	/** f32 bias [N]. */
@@ -204,7 +205,9 @@ export class Ops {
 		}
 
 		// ---- Q8 fast paths (sdot / f16_sg) ----
-		if (lin.fmt === 'q8') {
+		// These kernels index scales as K / 64, so they only take the default q8 group of 64
+		// (every shipped format); other group sizes (eval-only specs) use the baseline kernels.
+		if (lin.fmt === 'q8' && (lin.G ?? 64) === 64) {
 			const aligned4 = x.stride % 4 === 0 && x.off % 4 === 0;
 			if (lin.repack) {
 				if (!this.gpu.sdot || !this.gpu.subgroups || lin.K % 64 !== 0 || !aligned4) {
@@ -335,7 +338,7 @@ export class Ops {
 		}
 		const MT = Ops.pickMT(M);
 		const RPT = this.rpt(M);
-		const align = baseFmt === 'q4' ? 8 : baseFmt === 'q8' ? 4 : 2;
+		const align = baseFmt === 'q4' || baseFmt === 'q4a' ? 8 : baseFmt === 'q8' ? 4 : baseFmt === 'q3a' ? 1 : 2;
 		if (x.stride % align || x.off % align) throw new Error(`${label}: x view not ${align}-aligned`);
 		// Baseline linearWGSL uses LANES = 32, so only enable subgroups when hardware subgroupSize === 32.
 		const sg32 = this.gpu.subgroups && this.gpu.subgroupSize === 32;
@@ -385,7 +388,7 @@ export class Ops {
 	}
 
 	/** Quantise a bf16 [N, K] buffer into words + scales (see quantizeWGSL). */
-	quantize(prog: Program, src: GPUBuffer, words: GPUBuffer, scales: GPUBuffer, nElems: number, fmt: 'q8' | 'q4', G: number) {
+	quantize(prog: Program, src: GPUBuffer, words: GPUBuffer, scales: GPUBuffer, nElems: number, fmt: QuantFmt, G: number) {
 		const groups = nElems / G;
 		const u = this.arena.alloc([groups, 0, 0, 0]);
 		this.d(prog, K.quantizeWGSL(fmt, G), 'quantize', [u, src, words, scales], grid1(groups, 64));

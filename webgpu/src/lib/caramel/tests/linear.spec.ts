@@ -1,8 +1,8 @@
-/** Every linear-kernel path (baseline + fast safe Z2/Z3 kernels) vs a CPU reference. */
+/** Every linear-kernel path (baseline GEMV / tiled / split-K x bf16 / f32 / q8 / q4 / q4a / q3a, plus the fast safe Z2/Z3 kernels) vs a CPU reference. */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { defaultPerfOpts, Gpu, Program, resolvePerfOpts, view } from '../gpu';
 import { Ops, type Linear } from '../ops';
-import { quantize, type QuantFmt } from '../quant';
+import { dequantize, quantize, unpack2x16float, weightBytesFor, type QuantFmt } from '../quant';
 import { webgpu } from './harness';
 
 let gpu: Gpu;
@@ -31,32 +31,30 @@ const toBf16 = (a: Float32Array) => {
 };
 const fromBf16 = (b: Uint16Array) => new Float32Array(Uint32Array.from(b, (v) => v << 16).buffer);
 
-/** Dequantised weights exactly as the kernels see them. */
-function dequant(words: Uint32Array, scales: Float32Array, N: number, K: number, fmt: QuantFmt, G: number) {
-	const out = new Float32Array(N * K);
-	const per = fmt === 'q8' ? 4 : 8;
-	const bits = fmt === 'q8' ? 8 : 4;
-	for (let i = 0; i < N * K; i++) {
-		const w = words[Math.floor(i / per)];
-		const sh = 32 - bits - (i % per) * bits;
-		const q = (w << sh) >> (32 - bits);
-		out[i] = q * scales[Math.floor(i / G)];
-	}
-	return out;
-}
-
 const cases: [string, number, number, number][] = [
 	// label, M, N, K
 	['gemv', 1, 320, 512],
 	['tiled small', 5, 256, 1024],
 	['tiled wide (flow)', 22, 4096, 256],
 	['tiled split-K', 22, 128, 2048],
+	['tiled split-K M=2', 2, 256, 2048],
 	['tiled multi m-tile', 70, 192, 256]
 ];
 
+const linearConfigs: { label: string; fmt: 'bf16' | 'f32' | QuantFmt; G?: number }[] = [
+	{ label: 'bf16', fmt: 'bf16' },
+	{ label: 'f32', fmt: 'f32' },
+	{ label: 'q8', fmt: 'q8' },
+	{ label: 'q4', fmt: 'q4' },
+	{ label: 'q4a-g32', fmt: 'q4a', G: 32 },
+	{ label: 'q4a-g64', fmt: 'q4a', G: 64 },
+	{ label: 'q3a-g32', fmt: 'q3a', G: 32 },
+	{ label: 'q3a-g64', fmt: 'q3a', G: 64 }
+];
+
 describe('linear kernels', () => {
-	for (const fmt of ['bf16', 'f32', 'q8', 'q4'] as const) {
-		it.each(cases)(`${fmt} %s`, async (_label, M, N, K) => {
+	for (const { label: fmtLabel, fmt, G } of linearConfigs) {
+		it.each(cases)(`${fmtLabel} %s`, async (_label, M, N, K) => {
 			const wf = rand(N * K, N * 7 + K);
 			const x = rand(M * K, M + 3);
 			const bias = rand(N, 99);
@@ -71,14 +69,15 @@ describe('linear kernels', () => {
 				lin = { fmt, N, K, w: gpu.upload(wf) };
 				ref = wf;
 			} else {
-				const q = quantize(toBf16(wf), N, K, fmt);
+				const q = quantize(toBf16(wf), N, K, fmt, G);
 				lin = { fmt, N, K, G: q.G, w: gpu.upload(q.words), scales: gpu.upload(q.scales) };
-				ref = dequant(q.words, q.scales, N, K, fmt, q.G);
+				ref = dequantize(q.words, q.scales, N, K, fmt, q.G);
 				// Quantisation error itself stays small relative to the weights.
 				let e = 0, n2 = 0;
 				const wb = fromBf16(toBf16(wf));
 				for (let i = 0; i < wb.length; i++) { e += (ref[i] - wb[i]) ** 2; n2 += wb[i] ** 2; }
-				expect(Math.sqrt(e / n2)).toBeLessThan(fmt === 'q8' ? 0.01 : 0.12);
+				const maxRel = fmt === 'q8' ? 0.01 : fmt === 'q3a' ? 0.2 : 0.12;
+				expect(Math.sqrt(e / n2)).toBeLessThan(maxRel);
 			}
 			lin.bias = gpu.upload(bias);
 			// Write into a strided, offset view with accumulate + silu to cover the epilogue.
@@ -105,21 +104,43 @@ describe('linear kernels', () => {
 });
 
 describe('GPU quantiser', () => {
-	it.each(['q8', 'q4'] as const)('%s matches the CPU reference', async (fmt) => {
+	const qCases: [QuantFmt, number | undefined][] = [
+		['q8', undefined],
+		['q4', undefined],
+		['q4a', 32],
+		['q4a', 64],
+		['q3a', 32],
+		['q3a', 64]
+	];
+
+	it.each(qCases)('%s (G=%s) matches the CPU reference', async (fmt, G) => {
 		const N = 96, K = 512;
 		const bf = toBf16(rand(N * K, 7));
-		const cpu = quantize(bf, N, K, fmt);
-		const per = fmt === 'q8' ? 4 : 8;
-		const words = gpu.buffer((N * K * 4) / per);
-		const scales = gpu.buffer((N * K * 4) / cpu.G);
+		const cpu = quantize(bf, N, K, fmt, G);
+		const { wBytes, sBytes } = weightBytesFor(N, K, fmt, cpu.G);
+		const words = gpu.buffer(wBytes);
+		const scales = gpu.buffer(sBytes);
 		const prog = new Program();
 		ops.quantize(prog, gpu.upload(bf), words, scales, N * K, fmt, cpu.G);
 		await prog.run(gpu);
-		const gs = new Float32Array(await gpu.read(scales, (N * K * 4) / cpu.G));
-		const gw = new Uint32Array(await gpu.read(words, (N * K * 4) / per));
-		gs.forEach((v, i) => expect(Math.abs(v - cpu.scales[i])).toBeLessThanOrEqual(Math.abs(cpu.scales[i]) * 1e-6));
-		const a = dequant(gw, gs, N, K, fmt, cpu.G);
-		const b = dequant(cpu.words, cpu.scales, N, K, fmt, cpu.G);
+		const rawScales = await gpu.read(scales, sBytes);
+		const gw = new Uint32Array(await gpu.read(words, wBytes));
+		const asym = fmt === 'q4a' || fmt === 'q3a';
+		const gs = asym ? new Uint32Array(rawScales) : new Float32Array(rawScales);
+		if (asym) {
+			for (let i = 0; i < gs.length; i++) {
+				const [gsx, gsy] = unpack2x16float(gs[i]);
+				const [csx, csy] = unpack2x16float(cpu.scales[i]);
+				expect(Math.abs(gsx - csx)).toBeLessThanOrEqual(Math.abs(csx) * 1e-3 + 1e-6);
+				expect(Math.abs(gsy - csy)).toBeLessThanOrEqual(Math.abs(csy) * 1e-3 + 1e-6);
+			}
+		} else {
+			for (let i = 0; i < gs.length; i++) {
+				expect(Math.abs(gs[i] - cpu.scales[i])).toBeLessThanOrEqual(Math.abs(cpu.scales[i]) * 1e-6);
+			}
+		}
+		const a = dequantize(gw, gs, N, K, fmt, cpu.G);
+		const b = dequantize(cpu.words, cpu.scales, N, K, fmt, cpu.G);
 		let diff = 0;
 		for (let i = 0; i < a.length; i++) if (Math.abs(a[i] - b[i]) > 1e-6 * (1 + Math.abs(b[i]))) diff++;
 		// f32 vs f64 rounding can flip an exact tie; anything more is a bug.
@@ -216,7 +237,7 @@ describe('fast safe Z2/Z3 kernels', () => {
 		const bias = rand(N, 73);
 		const y0 = rand(M * N, 19);
 		const q = quantize(toBf16(wf), N, K, 'q8');
-		const refW = dequant(q.words, q.scales, N, K, 'q8', q.G);
+		const refW = dequantize(q.words, q.scales, N, K, 'q8', q.G);
 		const lin: Linear = { fmt: 'q8', N, K, G: q.G, w: gpu.upload(q.words), scales: gpu.upload(q.scales), bias: gpu.upload(bias) };
 		const f16Ops = new Ops(gpu, { q8Mode: 'f16_sg' });
 		const ys = N + 8;
@@ -257,7 +278,7 @@ describe('fast safe Z2/Z3 kernels', () => {
 			{
 				const M = 3, N = 320, K = 512;
 				const q = quantize(toBf16(rand(N * K, 29)), N, K, 'q8');
-				const refW = dequant(q.words, q.scales, N, K, 'q8', q.G);
+				const refW = dequantize(q.words, q.scales, N, K, 'q8', q.G);
 				const x = rand(M * K, 37);
 				const bias = rand(N, 43);
 				const y0 = rand(M * N, 53);
@@ -275,7 +296,7 @@ describe('fast safe Z2/Z3 kernels', () => {
 			// Repacked direct path (M > 4, incl. M = 20 and M = 22)
 			for (const [M, N, K, tn, wgX] of [[5, 256, 1024, 4, 16], [20, 256, 1024, 4, 8], [22, 512, 512, 4, 8]] as const) {
 				const q = quantize(toBf16(rand(N * K, M * 31)), N, K, 'q8');
-				const refW = dequant(q.words, q.scales, N, K, 'q8', q.G);
+				const refW = dequantize(q.words, q.scales, N, K, 'q8', q.G);
 				const x = rand(M * K, M + 7);
 				const bias = rand(N, 61);
 				const y0 = rand(M * N, 67);

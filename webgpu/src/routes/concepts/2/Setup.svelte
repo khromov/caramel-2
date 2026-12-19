@@ -95,7 +95,7 @@
 					<i class="radio"></i>
 					<span class="ot">
 						<span class="on1"><b>{FORMATS[f].short}</b> · {f === 'q8' ? 'int8' : 'bf16'}{#if f === 'q8'}<span class="rec">Recommended</span>{/if}</span>
-						<span class="note">{FORMATS[f].note}</span>
+						<span class="note">{FORMATS[f].desc}</span>
 					</span>
 					<span class="size">{need === 0 ? 'cached' : bytes(need)}</span>
 				</label>
