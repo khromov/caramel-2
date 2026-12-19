@@ -131,7 +131,14 @@ export class Loader {
 		this.quantMeta = parseQuantMeta(st.metadata?.quantization);
 		this.progress = progress;
 		this.signal = signal;
-		for (const [name, t] of st.tensors) if (!name.startsWith('base_lm.embed_tokens')) this.total += t.end - t.begin;
+		this.total = Loader.totalBytes(st);
+	}
+
+	/** Checkpoint bytes the loader reads and reports progress for (the embedding table stays on the CPU side). */
+	static totalBytes(st: SafeTensors): number {
+		let n = 0;
+		for (const [name, t] of st.tensors) if (!name.startsWith('base_lm.embed_tokens')) n += t.end - t.begin;
+		return n;
 	}
 
 	private prequantMeta(name: string, dtype: string): TensorQuantMeta | null {
