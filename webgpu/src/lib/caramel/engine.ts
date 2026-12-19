@@ -2,7 +2,7 @@ import { Gpu, resolvePerfOpts, type GpuOptions, type PerfOpts, type Q8Mode, type
 import { Helpers } from './helpers';
 import { bf16ToF32, type ScheduleName } from './math';
 import { AcousticModel, Generator, type CaramelConfig, type LoadProgress, type WeightFormat } from './model';
-import { Ops, attnSmallSelfTest, type SelfTestResult } from './ops';
+import { Ops } from './ops';
 import { policyForFormat, type QuantPolicy } from './quant';
 import { openSafetensors, type ByteSource } from './safetensors';
 import { medianDuration, normalizeRefVec, scoreCandidate } from './score';
@@ -87,8 +87,6 @@ export class CaramelEngine {
 	readonly model: AcousticModel;
 	readonly vocoder: Vocoder;
 	readonly perf: Required<PerfOpts>;
-	/** The load-time check of PerfOpts.attnSmall (attnPvSmallWGSL vs attnPvWGSL); null when not requested. */
-	attnSmallCheck: SelfTestResult | null = null;
 	private vstream: VocoderStream;
 	private gens = new Map<string, Generator>();
 	private busy = false;
@@ -116,18 +114,8 @@ export class CaramelEngine {
 
 	static async load(gpuApi: GPU, src: EngineSources, opts: LoadOptions = {}): Promise<CaramelEngine> {
 		const gpu = await Gpu.create(gpuApi, opts);
-		let perf = resolvePerfOpts(gpu, opts);
+		const perf = resolvePerfOpts(gpu, opts);
 		try {
-			// attnPvSmallWGSL adds the same terms in the same tree as attnPvWGSL, which a compiler may
-			// still reassociate (Metal does): use it only where the bits match.
-			let attnCheck: SelfTestResult | null = null;
-			if (perf.attnSmall) {
-				attnCheck = await attnSmallSelfTest(gpu, perf);
-				if (!attnCheck.ok) {
-					console.warn(`attnSmall off: differs from attnPvWGSL on this GPU (${attnCheck.failed.join('; ')})`);
-					perf = { ...perf, attnSmall: false };
-				}
-			}
 			const ops = new Ops(gpu, perf);
 			const helpers = await Helpers.load(src.wasm);
 			helpers.loadTokenizer(src.tokenizer);
@@ -167,9 +155,7 @@ export class CaramelEngine {
 				perf.vocMode
 			);
 			await gpu.device.queue.onSubmittedWorkDone();
-			const engine = new CaramelEngine(gpu, ops, helpers, am, voc, perf, !!opts.lowMemory);
-			engine.attnSmallCheck = attnCheck;
-			return engine;
+			return new CaramelEngine(gpu, ops, helpers, am, voc, perf, !!opts.lowMemory);
 		} catch (e) {
 			gpu.destroy();
 			throw e;

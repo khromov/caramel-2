@@ -49,10 +49,10 @@ export interface PerfOpts {
 	q8Direct?: boolean;
 	/**
 	 * Attention over at most 32 keys without a KV cache (the flow decoder's and the feature encoder's
-	 * self-attention) on `attnPvSmallWGSL`, which adds the same terms in the same order as
-	 * attnPvWGSL without its barriers. A compiler may still reassociate the sum (Metal does), so the
-	 * engine checks the bits at load (`attnSmallSelfTest`) and keeps attnPvWGSL where they differ.
-	 * Default: on for PowerVR only.
+	 * self-attention) on `attnPvSmallWGSL`, which adds the same terms in the same tree as attnPvWGSL
+	 * without its barriers. Bit-identical on PowerVR (measured); a compiler may reassociate the
+	 * unrolled sum (Metal does: last-bit differences), so it is on only where measured. Default:
+	 * PowerVR only.
 	 */
 	attnSmall?: boolean;
 	l11Prune?: boolean;

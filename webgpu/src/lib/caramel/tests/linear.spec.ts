@@ -3,7 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { defaultPerfOpts, Gpu, Program, refBuffer, refOffset, resolvePerfOpts, SlabPool, view, type BufRef } from '../gpu';
 import { Loader } from '../model';
 import { memorySource, openSafetensors } from '../safetensors';
-import { Ops, attnSmallSelfTest, type Linear } from '../ops';
+import { Ops, type Linear } from '../ops';
 import { dequantize, quantize, unpack2x16float, weightBytesFor, type QuantFmt } from '../quant';
 import { lowBitGemvWGSL, lowBitRepackBytes, repackLowBitCpu } from '../kernels_fast';
 import { GROUPS, linearWGSL } from '../kernels';
@@ -923,9 +923,8 @@ describe('directLinearWGSL (bf16Direct, q8Direct) is bit-identical to tiledWGSL'
 
 /**
  * attnPvSmallWGSL adds attnPvWGSL's exp terms in the same tree, but compilers may reassociate an
- * unrolled sum: on Apple's Metal the last bits differ, on PowerVR they match. The
- * engine checks the bits at load (attnSmallSelfTest); here the outputs must be bit-identical on
- * PowerVR and within f32 rounding elsewhere, and the self-test's verdict must agree with them.
+ * unrolled sum: on Apple's Metal the last bits differ, on PowerVR (where it is enabled) they match.
+ * So the outputs must be bit-identical on PowerVR and within f32 rounding elsewhere.
  */
 describe('attnPvSmallWGSL (attnSmall) vs attnPvWGSL', () => {
 	// label, B, L (queries), S (keys), H, kvh, causal, query rows offset (pruned last flow layer)
@@ -983,14 +982,6 @@ describe('attnPvSmallWGSL (attnSmall) vs attnPvWGSL', () => {
 			maxRef = Math.max(maxRef, Math.abs(outs[0][i]));
 		}
 		expect(maxDiff).toBeLessThanOrEqual(1e-5 * maxRef);
-	});
-
-	it('the load-time self-test agrees with the kernels (passes on PowerVR)', async () => {
-		const check = await attnSmallSelfTest(gpu, {});
-		expect(check.cases).toBe(6);
-		expect(check.ok).toBe(check.failed.length === 0);
-		if (/img-tec|imagination/i.test(gpu.info.vendor ?? '')) expect(check.failed).toEqual([]);
-		console.log(`attnSmallSelfTest on ${gpu.info.vendor}/${gpu.info.architecture}: ok=${check.ok} in ${check.ms.toFixed(0)} ms${check.ok ? '' : `, differs in: ${check.failed.join('; ')}`}`);
 	});
 });
 
