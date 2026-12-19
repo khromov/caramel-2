@@ -1095,8 +1095,17 @@ export function repackLowBitCpu(words: Uint32Array, scales: Uint32Array, N: numb
 		const t = Math.floor(n / tileN);
 		const r = n % tileN;
 		const lane = (Math.floor(r / 16) % tn) * 16 + (r % 16);
-		if (ew === 1) for (let k8 = 0; k8 < KW; k8++) w[(t * KW + k8) * tileN + lane] = words[n * KW + k8];
-		else for (let k8 = 0; k8 < KW; k8++) for (let i = 0; i < ew; i++) w[((t * KW + k8) * tileN + lane) * ew + i] = words[(n * KW + k8) * ew + i];
+		// Element (n, k8) -> ((t * KW + k8) * tileN + lane) * ew: a fixed stride of tileN * ew words per k8.
+		const stride = tileN * ew;
+		let d = (t * KW * tileN + lane) * ew;
+		let src = n * KW * ew;
+		if (ew === 1) for (let k8 = 0; k8 < KW; k8++, d += stride) w[d] = words[src++];
+		else if (ew === 2)
+			for (let k8 = 0; k8 < KW; k8++, d += stride, src += 2) {
+				w[d] = words[src];
+				w[d + 1] = words[src + 1];
+			}
+		else for (let k8 = 0; k8 < KW; k8++, d += stride) for (let i = 0; i < ew; i++) w[d + i] = words[src++];
 		for (let g = 0; g < nG; g++) s[(t * nG + g) * tileN + lane] = scales[n * nG + g];
 	}
 	return { w, s };
