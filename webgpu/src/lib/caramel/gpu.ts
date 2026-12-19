@@ -39,9 +39,12 @@ export interface PerfOpts {
 	 */
 	bf16Direct?: boolean;
 	/**
-	 * Run q8 linears that would take tiledWGSL (M = 2..4 on GPUs without subgroups, every M >= 2 with
-	 * q8Mode baseline) on the shared direct kernel (`directLinearWGSL`), bit-identical. Default: on
-	 * for PowerVR only.
+	 * Run q8 linears (M >= 2) that would take tiledWGSL or q1TiledF16WGSL on the shared direct kernel,
+	 * in f32. Instead of tiledWGSL (M = 2..4 on GPUs without subgroups, every M with q8Mode baseline)
+	 * the bits are the same. Instead of q1TiledF16WGSL (M > 4: flow, feature encoder, the mixed
+	 * presets' q8 vocoder) it accumulates in f32 where that kernel used f16: more precise, so the
+	 * output differs slightly from main's (a validated divergence). SDOT and subgroup kernels are kept.
+	 * Default: on for PowerVR only.
 	 */
 	q8Direct?: boolean;
 	/**

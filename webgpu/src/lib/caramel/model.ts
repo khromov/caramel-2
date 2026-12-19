@@ -160,6 +160,9 @@ export class Loader {
 	 * Linear from one or more [Ni, K] bf16 or pre-quantized tensors stacked along N, optional bias.
 	 * `repack` asks for the sdot tile layout: it applies only to q8 weights with the default group of
 	 * 64 on GPUs with packed dot + subgroups, and is ignored for every other format.
+	 * With `repack.direct` it asks for directLinearWGSL's tile layout instead: q8 (G = 64) weights that
+	 * arrive pre-quantised, when Ops.q8Direct is on; ignored otherwise (row-major, which the direct
+	 * kernel also reads).
 	 * `lowBitTn` asks for the tile layout of the direct q4a kernel (tn columns per thread): it applies
 	 * only to q4a weights when the direct low-bit kernels are on (Ops.lowBit), and is ignored otherwise.
 	 */
@@ -167,14 +170,15 @@ export class Loader {
 		names: string[],
 		bias?: string,
 		fmtOverride?: LinearQuant | LinearFmt,
-		repack?: { tn: number; wgX: number },
+		repack?: { tn: number; wgX: number; direct?: boolean },
 		lowBitTn?: number
 	): Promise<Linear> {
 		this.checkAbort();
 		const infos = names.map((n) => info(this.st, n));
 		const pq = this.prequantMeta(names[0], infos[0].dtype);
 		const wantRepack = (fmt: QuantFmt, G: number, K: number) =>
-			fmt === 'q8' && G === 64 && !!repack && this.gpu.sdot && this.gpu.subgroups && K % 64 === 0;
+			fmt === 'q8' && G === 64 && !!repack && !repack.direct && this.gpu.sdot && this.gpu.subgroups && K % 64 === 0;
+		const wantDirectQ8 = (fmt: QuantFmt, G: number, K: number) => fmt === 'q8' && G === 64 && !!repack?.direct && this.ops.q8Direct && K % 32 === 0;
 		const wantLowBit = (fmt: QuantFmt, G: number, K: number) =>
 			fmt === 'q4a' && !!lowBitTn && this.ops.lowBit === 'direct' && K % 32 === 0 && K % G === 0;
 		let lin: Linear;
@@ -194,8 +198,9 @@ export class Loader {
 			}
 			const N = shapes.reduce((a, s) => a + s.N, 0);
 			const { wBytes, sBytes } = weightBytesFor(N, K, pq.fmt, pq.G);
-			if (wantLowBit(pq.fmt, pq.G, K)) {
-				// Tile-interleave on the CPU and upload once: no GPU staging copy.
+			const directQ8 = wantDirectQ8(pq.fmt, pq.G, K);
+			if (wantLowBit(pq.fmt, pq.G, K) || directQ8) {
+				// Tile-interleave on the CPU and upload once: no GPU staging copy, the same bytes as row-major.
 				const words = new Uint32Array(wBytes / 4);
 				const scales = new Uint32Array(sBytes / 4);
 				let wo = 0;
@@ -211,13 +216,16 @@ export class Loader {
 					so += sb.byteLength;
 					this.tick(wb.byteLength + sb.byteLength, names[i]);
 				}
-				const rp = repackLowBitCpu(words, scales, N, K, pq.G, lowBitTn!);
+				const tn = directQ8 ? repack!.tn : lowBitTn!;
+				const rp = repackLowBitCpu(words, scales, N, K, pq.G, tn, directQ8 ? 2 : 1);
 				const w = this.pool.alloc(rp.w.byteLength, names[0] + '.qr');
 				const sc = this.pool.alloc(rp.s.byteLength, names[0] + '.sr');
 				this.gpu.write(w, 0, rp.w);
 				this.gpu.write(sc, 0, rp.s);
 				this.weightBytes += refSize(w) + refSize(sc);
-				const lin: Linear = { fmt: 'q4a', N, K, G: pq.G, w, scales: sc, repack: { tn: lowBitTn!, wgX: 16 } };
+				const lin: Linear = directQ8
+					? { fmt: 'q8', N, K, G: 64, w, scales: sc, repack: { tn, wgX: 16, direct: true } }
+					: { fmt: 'q4a', N, K, G: pq.G, w, scales: sc, repack: { tn, wgX: 16 } };
 				if (bias) lin.bias = await this.f32(bias);
 				return lin;
 			}
@@ -403,11 +411,12 @@ export class Loader {
 		kvh: number,
 		eps: number,
 		nLayers = cfg.num_layers,
-		repackMode: 'none' | 'encoder' | 'decoder' = 'none',
+		repackMode: 'none' | 'encoder' | 'decoder' | 'direct' = 'none',
 		lowBitRepack = false
 	): Promise<Stack> {
 		const layers: Layer[] = [];
-		const rep16 = repackMode !== 'none' ? { tn: 4, wgX: 16 } : undefined;
+		// 'direct': q8 layers in directLinearWGSL's tile layout (4 columns per thread, measured on PowerVR).
+		const rep16 = repackMode === 'direct' ? { tn: 4, wgX: 16, direct: true } : repackMode !== 'none' ? { tn: 4, wgX: 16 } : undefined;
 		const repGu = repackMode === 'decoder' ? { tn: 4, wgX: 8 } : rep16;
 		// Columns per thread of the direct q4a kernel's tile layout (measured on Mali-G78 at M = 88).
 		const lb = (tn: number) => (lowBitRepack ? tn : undefined);
@@ -509,7 +518,16 @@ export class AcousticModel {
 			m.encoder = await L.stack('feat_encoder.encoder', cfg.encoder, kvh, b.rms_eps, cfg.encoder.num_layers, doSdotRepack ? 'encoder' : 'none');
 			// The flow decoder always runs at M >= 8 (never the M = 1 GEMV), so its q4a layers can take the
 			// tile layout of the direct low-bit kernel.
-			m.decoder = await L.stack('feat_decoder.estimator.decoder', cfg.flow, kvh, b.rms_eps, cfg.flow.num_layers, doSdotRepack ? 'decoder' : 'none', ops.lowBit === 'direct');
+			// With q8Direct its q8 layers take the shared direct kernel's tile layout instead.
+			m.decoder = await L.stack(
+				'feat_decoder.estimator.decoder',
+				cfg.flow,
+				kvh,
+				b.rms_eps,
+				cfg.flow.num_layers,
+				doSdotRepack ? 'decoder' : ops.q8Direct ? 'direct' : 'none',
+				ops.lowBit === 'direct'
+			);
 			// Small projections stay bf16 by default: they are a tiny share of the bytes.
 			const smallFmt = effectivePolicy.small ?? { fmt: 'bf16' as const };
 			const small = (names: string[], bias?: string) => L.linear(names, bias, smallFmt);

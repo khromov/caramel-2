@@ -17,8 +17,11 @@ export interface Linear {
 	G?: number;
 	/** f32 bias [N]. */
 	bias?: BufRef;
-	/** Set when W (and scales) were repacked into coalesced [ceil(N, tn*wgX), ..., tn, wgX] layout. */
-	repack?: { tn: number; wgX: number };
+	/**
+	 * Set when W (and scales) were repacked into coalesced [ceil(N, tn*wgX), ..., tn, wgX] layout.
+	 * For q8, `direct` marks directLinearWGSL's tile layout rather than the SDOT kernels' one.
+	 */
+	repack?: { tn: number; wgX: number; direct?: boolean };
 }
 
 export interface Rope {
@@ -49,7 +52,7 @@ export class Ops {
 	readonly lowBit: LowBitMode;
 	/** bf16 linears that would run tiledWGSL run directLinearWGSL instead (bit-identical; see PerfOpts.bf16Direct). */
 	readonly bf16Direct: boolean;
-	/** q8 linears that would run tiledWGSL run directLinearWGSL instead (bit-identical; see PerfOpts.q8Direct). */
+	/** q8 linears that would run tiledWGSL or q1TiledF16WGSL run directLinearWGSL instead (see PerfOpts.q8Direct). */
 	readonly q8Direct: boolean;
 	/** Attention over <= 32 keys without a KV cache uses attnPvSmallWGSL (bit-identical; see PerfOpts.attnSmall). */
 	readonly attnSmall: boolean;
@@ -241,6 +244,11 @@ export class Ops {
 		// (every shipped format); other group sizes (eval-only specs) use the baseline kernels.
 		if (lin.fmt === 'q8' && (lin.G ?? 64) === 64) {
 			const aligned4 = x.stride % 4 === 0 && x.off % 4 === 0;
+			if (lin.repack?.direct) {
+				// q8 weights in directLinearWGSL's tile layout (the flow decoder's, which never runs at M = 1).
+				if (o.preQuantized || !this.direct(prog, x, lin, y, M, act, acc, label, o.fsqScale)) throw new Error(`${label}: q8 weights in the direct tile layout need M >= 2`);
+				return;
+			}
 			if (lin.repack) {
 				if (!this.gpu.sdot || !this.gpu.subgroups || lin.K % 64 !== 0 || !aligned4) {
 					throw new Error(`${label}: repacked q8 requires sdot, subgroups, K%64, 4-aligned x`);
@@ -333,6 +341,9 @@ export class Ops {
 					return;
 				}
 				if (M > 4 && lin.K % 32 === 0) {
+					// q8Direct: the shared f32 kernel instead of q1TiledF16WGSL's f16 arithmetic (more precise:
+					// a small, validated divergence; see PerfOpts.q8Direct).
+					if (this.q8Direct && !o.preQuantized && this.direct(prog, x, lin, y, M, act, acc, label, o.fsqScale)) return;
 					const MQ = M % 44 === 0 ? 11 : M <= 20 ? Math.ceil(M / 4) : M <= 24 ? 6 : 8;
 					const nT = ceil(lin.N, 64);
 					const mT = ceil(M, 4 * MQ);
@@ -406,7 +417,7 @@ export class Ops {
 	/**
 	 * The shared direct kernel (`directLinearWGSL`) for a linear at M >= 2, when its option is on for
 	 * the weight format: q4a / q3a with `lowBit: 'direct'` (M <= 32 on row-major weights; repacked
-	 * weights always), bf16 with `bf16Direct`, q8 with `q8Direct`. It uses
+	 * weights always), bf16 with `bf16Direct`, q8 with `q8Direct` (repacked q8 weights always). It uses
 	 * tiledWGSL's split-K (Ops.tileShape), partial sums, reduce and epilogue, so where it replaces
 	 * tiledWGSL the output bits match. Returns false when it does not apply.
 	 */
@@ -414,8 +425,8 @@ export class Ops {
 		const fmt = lin.fmt;
 		if (fmt !== 'q4a' && fmt !== 'q3a' && fmt !== 'bf16' && fmt !== 'q8') return false;
 		const want =
-			fmt === 'bf16' ? this.bf16Direct : fmt === 'q8' ? this.q8Direct : !!lin.repack || (this.lowBit === 'direct' && M <= 32);
-		if (!want || M < 2 || (fmt === 'q8' && lin.repack)) return false;
+			fmt === 'bf16' ? this.bf16Direct : fmt === 'q8' ? this.q8Direct || !!lin.repack?.direct : !!lin.repack || (this.lowBit === 'direct' && M <= 32);
+		if (!want || M < 2 || (fmt === 'q8' && lin.repack && !lin.repack.direct)) return false;
 		const aligned = x.stride % 4 === 0 && x.off % 4 === 0 && lin.K % 32 === 0;
 		if (!aligned) {
 			if (lin.repack) throw new Error(`${label}: repacked ${fmt} needs 4-aligned x and K % 32 == 0`);
@@ -449,7 +460,8 @@ export class Ops {
 			return { tm, tn, wgX: 16, wgY: Math.min(tn >= 4 ? 8 : 4, ceil(M, tm)) };
 		}
 		if (fmt === 'q4a' || fmt === 'q3a') return M <= 4 ? { tm: M, tn: 1, wgX: 64, wgY: 1 } : { tm: 4, tn: 2, wgX: 32, wgY: ceil(M, 4) };
-		return M <= 4 ? { tm: M, tn: 2, wgX: 16, wgY: 1 } : { tm: 8, tn: 2, wgX: 16, wgY: 2 };
+		if (M <= 4) return { tm: M, tn: 2, wgX: 16, wgY: 1 };
+		return M < 8 ? { tm: 4, tn: 2, wgX: 16, wgY: 4 } : { tm: 8, tn: 2, wgX: 16, wgY: 2 };
 	}
 
 	/** Tile-interleave row-major q4a words + scales for the repacked direct kernel (see repackLowBitWGSL). */
@@ -635,7 +647,7 @@ export class Ops {
 	private sdotQuantizesX(lin: Linear, M: number, x: View): boolean {
 		if (lin.fmt !== 'q8' || (lin.G ?? 64) !== 64 || !this.gpu.sdot || !this.gpu.subgroups) return false;
 		if (x.stride % 4 !== 0 || x.off % 4 !== 0 || lin.K % 64 !== 0) return false;
-		if (lin.repack) return true;
+		if (lin.repack) return !lin.repack.direct;
 		return this.q8Mode === 'sdot' && M <= 4 && lin.K % 256 === 0;
 	}
 

@@ -993,3 +993,132 @@ describe('attnPvSmallWGSL (attnSmall) vs attnPvWGSL', () => {
 		console.log(`attnSmallSelfTest on ${gpu.info.vendor}/${gpu.info.architecture}: ok=${check.ok} in ${check.ms.toFixed(0)} ms${check.ok ? '' : `, differs in: ${check.failed.join('; ')}`}`);
 	});
 });
+
+/** A safetensors file in memory holding tensors of any dtype (raw little-endian bytes). */
+function rawSafetensors(tensors: Record<string, { dtype: string; shape: number[]; data: ArrayBufferView }>): Uint8Array {
+	const header: Record<string, unknown> = {};
+	let off = 0;
+	for (const [name, t] of Object.entries(tensors)) {
+		header[name] = { dtype: t.dtype, shape: t.shape, data_offsets: [off, off + t.data.byteLength] };
+		off += t.data.byteLength;
+	}
+	let json = JSON.stringify(header);
+	while ((8 + json.length) % 8) json += ' ';
+	const out = new Uint8Array(8 + json.length + off);
+	new DataView(out.buffer).setBigUint64(0, BigInt(json.length), true);
+	out.set(new TextEncoder().encode(json), 8);
+	let o = 8 + json.length;
+	for (const t of Object.values(tensors)) {
+		out.set(new Uint8Array(t.data.buffer, t.data.byteOffset, t.data.byteLength), o);
+		o += t.data.byteLength;
+	}
+	return out;
+}
+
+/**
+ * q8Direct at M > 4 replaces q1TiledF16WGSL (f16 activations, weights and 32-wide partial sums) with
+ * the shared direct kernel in f32: a deliberate, validated divergence (more precise). Checked on any
+ * GPU: the output stays within f16 rounding of q1TiledF16WGSL and is closer to an exact (f64)
+ * product; the tile layout gives the same bits as row-major; the Loader lays it out at row-major size.
+ */
+describe('q8Direct at M > 4: f32 instead of q1TiledF16WGSL', () => {
+	let f16Ops: Ops;
+	let directOps: Ops;
+	beforeAll(() => {
+		f16Ops = new Ops(gpu, { q8Mode: 'f16_sg' });
+		directOps = new Ops(gpu, { q8Mode: 'f16_sg', q8Direct: true });
+	});
+	afterAll(() => {
+		f16Ops?.destroy();
+		directOps?.destroy();
+	});
+	// label, M, N, K, bias, act, acc: flow decoder (M = 88 / 32 / 22 / 8), encoder (20 / 5), vocoder (64).
+	const shapes: [string, number, number, number, boolean, 'none' | 'silu', boolean][] = [
+		['M=88', 88, 512, 1024, false, 'none', false],
+		['M=32 acc', 32, 256, 2048, false, 'none', true],
+		['M=22 split-K acc', 22, 128, 1024, false, 'none', true],
+		['M=20 bias silu', 20, 192, 512, true, 'silu', false],
+		['M=8', 8, 256, 1024, false, 'none', false],
+		['M=5 bias acc', 5, 100, 256, true, 'none', true],
+		['M=64 bias', 64, 512, 256, true, 'none', false]
+	];
+	it.each(shapes)('%s', async (_l, M, N, K, bias, act, acc) => {
+		const q = quantize(toBf16(rand(N * K, M + N + K)), N, K, 'q8', 64);
+		const lin: Linear = { fmt: 'q8', N, K, G: 64, w: gpu.upload(q.words), scales: gpu.upload(q.scales) };
+		const biasData = rand(N, 77);
+		if (bias) lin.bias = gpu.upload(biasData);
+		const x = rand(M * K, M * 5 + 1);
+		const y0 = rand(M * N, 3);
+		const run = async (o: Ops, l: Linear) => {
+			const y = gpu.upload(y0);
+			const prog = new Program();
+			o.linear(prog, view(gpu.upload(x), K), l, view(y, N), M, { act, acc });
+			await prog.run(gpu);
+			return gpu.readF32(y, M * N);
+		};
+		const f16 = await run(f16Ops, lin);
+		const f32 = await run(directOps, lin);
+		// Exact reference from the same dequantised weights.
+		const sc = q.scales as Float32Array;
+		const wq = new Int8Array(q.words.buffer);
+		let errF16 = 0;
+		let errF32 = 0;
+		let ref2 = 0;
+		for (let m = 0; m < M; m++)
+			for (let n = 0; n < N; n++) {
+				let t = 0;
+				for (let k = 0; k < K; k++) t += x[m * K + k] * wq[n * K + k] * sc[n * (K / 64) + (k >> 6)];
+				if (bias) t += biasData[n];
+				if (act === 'silu') t = t / (1 + Math.exp(-t));
+				if (acc) t += y0[m * N + n];
+				const i = m * N + n;
+				errF16 += (f16[i] - t) ** 2;
+				errF32 += (f32[i] - t) ** 2;
+				ref2 += t * t;
+			}
+		const relF16 = Math.sqrt(errF16 / ref2);
+		const relF32 = Math.sqrt(errF32 / ref2);
+		expect(relF32).toBeLessThan(1e-5); // f32 rounding
+		// q1TiledF16WGSL rounds to f16 where it can (IEEE f16 GPUs); some GPUs keep more precision.
+		expect(relF16).toBeLessThan(5e-3);
+		expect(relF32).toBeLessThanOrEqual(relF16);
+		// Tile layout: the same bits as row-major.
+		const rp = repackLowBitCpu(q.words, new Uint32Array((q.scales as Float32Array).buffer), N, K, 64, 4, 2);
+		const tiled: Linear = { ...lin, w: gpu.upload(rp.w), scales: gpu.upload(rp.s), repack: { tn: 4, wgX: 16, direct: true } };
+		expect(sameBits(await run(directOps, tiled), f32)).toBe(0);
+	});
+
+	it.each([true, false])('Loader lays pre-quantised q8 out for the direct kernel at row-major size (q8Direct %s)', async (on) => {
+		const K = 256;
+		const N = 192;
+		const q = quantize(toBf16(rand(N * K, 41)), N, K, 'q8', 64);
+		const bytes = new Uint8Array(q.words.buffer);
+		const sc = q.scales as Float32Array;
+		const st = await openSafetensors(
+			memorySource(
+				rawSafetensors({
+					w0: { dtype: 'I8', shape: [128, K], data: bytes.subarray(0, 128 * K) },
+					w0_scale: { dtype: 'F32', shape: [128, K / 64], data: sc.subarray(0, 128 * (K / 64)) },
+					w1: { dtype: 'I8', shape: [64, K], data: bytes.subarray(128 * K) },
+					w1_scale: { dtype: 'F32', shape: [64, K / 64], data: sc.subarray(128 * (K / 64)) }
+				})
+			)
+		);
+		const ops = on ? directOps : f16Ops;
+		gpu.device.pushErrorScope('validation');
+		const L = new Loader(gpu, ops, st, { name: 'test', linear: () => ({ fmt: 'q8', G: 64 }) });
+		const lin = await L.linear(['w0', 'w1'], undefined, { fmt: 'q8', G: 64 }, { tn: 4, wgX: 16, direct: true });
+		await L.finish();
+		expect((await gpu.device.popErrorScope())?.message ?? null).toBeNull();
+		expect(L.weightBytes).toBe(N * K + N * (K / 64) * 4);
+		if (on) {
+			const want = repackLowBitCpu(q.words, new Uint32Array(sc.buffer), N, K, 64, 4, 2);
+			expect(lin.repack).toEqual({ tn: 4, wgX: 16, direct: true });
+			expect(await readRef(lin.w, want.w.byteLength)).toEqual(new Uint8Array(want.w.buffer));
+			expect(await readRef(lin.scales!, want.s.byteLength)).toEqual(new Uint8Array(want.s.buffer));
+		} else {
+			expect(lin.repack).toBeUndefined();
+			expect(await readRef(lin.w, N * K)).toEqual(bytes);
+		}
+	});
+});
