@@ -1,7 +1,7 @@
-import { Gpu, resolvePerfOpts, type GpuOptions, type PerfOpts, type Q8Mode, type VocMode } from './gpu';
+import { encodeSplit, Gpu, resolvePerfOpts, WorkBudget, type GpuOptions, type PerfOpts, type Program, type Q8Mode, type VocMode } from './gpu';
 import { Helpers } from './helpers';
 import { bf16ToF32, type ScheduleName } from './math';
-import { AcousticModel, Generator, type CaramelConfig, type LoadProgress, type WeightFormat } from './model';
+import { AcousticModel, Generator, Loader, type CaramelConfig, type LoadProgress, type WeightFormat } from './model';
 import { Ops } from './ops';
 import { policyForFormat, type QuantPolicy } from './quant';
 import { openSafetensors, type ByteSource } from './safetensors';
@@ -31,6 +31,12 @@ export interface LoadOptions extends GpuOptions {
 	 * only caching changes (a generator is rebuilt when needed), never the output.
 	 */
 	lowMemory?: boolean;
+	/**
+	 * Most GPU time (ms, by measurement) to keep queued at once; longer units of work are split
+	 * over several command buffers (see WorkBudget). Only scheduling changes, never the output.
+	 * Default WorkBudget.DEFAULT_MS.
+	 */
+	queueBudgetMs?: number;
 }
 
 /**
@@ -88,6 +94,8 @@ export class CaramelEngine {
 	readonly vocoder: Vocoder;
 	readonly perf: Required<PerfOpts>;
 	private vstream: VocoderStream;
+	/** Paces generation submits (see LoadOptions.queueBudgetMs). */
+	private budget: WorkBudget;
 	private gens = new Map<string, Generator>();
 	private busy = false;
 	/** Generators kept cached (see LoadOptions.lowMemory). */
@@ -100,7 +108,8 @@ export class CaramelEngine {
 		model: AcousticModel,
 		vocoder: Vocoder,
 		perf: Required<PerfOpts>,
-		lowMemory = false
+		lowMemory = false,
+		queueBudgetMs = WorkBudget.DEFAULT_MS
 	) {
 		this.gpu = gpu;
 		this.ops = ops;
@@ -108,7 +117,9 @@ export class CaramelEngine {
 		this.model = model;
 		this.vocoder = vocoder;
 		this.perf = perf;
+		this.budget = new WorkBudget(gpu.device, queueBudgetMs);
 		this.vstream = vocoder.stream(8);
+		this.vstream.budget = this.budget;
 		this.maxGens = lowMemory ? 1 : CaramelEngine.MAX_GENS;
 	}
 
@@ -125,10 +136,23 @@ export class CaramelEngine {
 				openSafetensors(src.voices)
 			]);
 			const vocBytes = [...vocoder.tensors.values()].reduce((a, t) => a + t.end - t.begin, 0);
-			let modelTotal = 0;
+			const modelBytes = Loader.totalBytes(model);
 			const p = opts.progress;
 			const format = opts.format ?? 'bf16';
 			const policy = opts.policy ?? policyForFormat(format);
+			// The vocoder loads first: its f32 checkpoint passes through the largest transient
+			// buffers of the whole load (b0.up_w alone is 134 MB), and before the acoustic model
+			// they do not add to its weights in the load-time peak. Same bytes on the GPU either way.
+			const voc = await Vocoder.load(
+				gpu,
+				ops,
+				vocoder,
+				src.config.vocoder_rates,
+				(l) => p?.(l, vocBytes + modelBytes, 'vocoder'),
+				opts.signal,
+				policy.vocoder ?? 'f32',
+				perf.vocMode
+			);
 			const am = await AcousticModel.load(
 				gpu,
 				ops,
@@ -136,26 +160,13 @@ export class CaramelEngine {
 				model,
 				voices,
 				format,
-				(l, t, label) => {
-					modelTotal = t;
-					p?.(l, t + vocBytes, label);
-				},
+				(l, t, label) => p?.(vocBytes + l, vocBytes + t, label),
 				opts.signal,
 				policy,
 				perf.q8Mode
 			);
-			const voc = await Vocoder.load(
-				gpu,
-				ops,
-				vocoder,
-				src.config.vocoder_rates,
-				(l) => p?.(modelTotal + l, modelTotal + vocBytes, 'vocoder'),
-				opts.signal,
-				policy.vocoder ?? 'f32',
-				perf.vocMode
-			);
 			await gpu.device.queue.onSubmittedWorkDone();
-			return new CaramelEngine(gpu, ops, helpers, am, voc, perf, !!opts.lowMemory);
+			return new CaramelEngine(gpu, ops, helpers, am, voc, perf, !!opts.lowMemory, opts.queueBudgetMs);
 		} catch (e) {
 			gpu.destroy();
 			throw e;
@@ -261,6 +272,25 @@ export class CaramelEngine {
 	}
 
 	/**
+	 * One patch's commands: an optional copy first, the flow program, an optional copy (the stop
+	 * flags) and the AR program, split into as many command buffers as the work budget asks for
+	 * `kind` (one unless a patch takes more than half the budget).
+	 */
+	private patchCommands(gen: Generator, kind: string, pre?: (e: GPUCommandEncoder) => void, mid?: (e: GPUCommandEncoder) => void): GPUCommandBuffer[] {
+		const steps: ({ copy: (e: GPUCommandEncoder) => void } | { prog: Program })[] = [];
+		if (pre) steps.push({ copy: pre });
+		steps.push({ prog: gen.flowProgram });
+		if (mid) steps.push({ copy: mid });
+		steps.push({ prog: gen.arProgram });
+		return encodeSplit(this.gpu.device, steps, this.budget.parts(kind));
+	}
+
+	/** Submit one patch's command buffers through the work budget (each part counts as its share of a patch). */
+	private async submitPatch(cmds: GPUCommandBuffer[], kind: string): Promise<void> {
+		for (const c of cmds) await this.budget.submit([c], kind, 1 / cmds.length);
+	}
+
+	/**
 	 * Speak one line, yielding raw (unmastered) 48 kHz audio as it is made. Equivalent to
 	 * CaramelEngine._patches + streaming vocoder decode in caramel.py (or _patches_batch +
 	 * _score_candidates when bestOf > 1).
@@ -344,35 +374,34 @@ export class CaramelEngine {
 			? [0, 1].map(() => dev.createBuffer({ size: 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }))
 			: null;
 
+		const kind = `patch:1:${steps}`;
 		// Encode patch i's commands while the GPU is still busy with patch i - 1.
 		const encodePatch = (i: number, readStop: boolean) => {
-			const enc = dev.createCommandEncoder();
-			if (posTable) enc.copyBufferToBuffer(posTable, i * 16, this.ops.pos, 0, 16);
-			let pass = enc.beginComputePass();
-			gen.flowProgram.encode(pass);
-			pass.end();
-			let stopRead: GPUBuffer | null = null;
-			if (readStop) {
-				stopRead = stopReads ? stopReads[i & 1] : dev.createBuffer({ size: 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
-				enc.copyBufferToBuffer(gen.stopFlags, i * 4, stopRead, 0, 4);
-			}
-			pass = enc.beginComputePass();
-			gen.arProgram.encode(pass);
-			pass.end();
-			return { cmd: enc.finish(), stopRead };
+			const stopRead: GPUBuffer | null = readStop
+				? stopReads
+					? stopReads[i & 1]
+					: dev.createBuffer({ size: 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST })
+				: null;
+			const cmds = this.patchCommands(
+				gen,
+				kind,
+				posTable ? (enc) => enc.copyBufferToBuffer(posTable, i * 16, this.ops.pos, 0, 16) : undefined,
+				stopRead ? (enc) => enc.copyBufferToBuffer(gen.stopFlags, i * 4, stopRead, 0, 4) : undefined
+			);
+			return { cmds, stopRead };
 		};
 
-		let next: { cmd: GPUCommandBuffer; stopRead: GPUBuffer | null } | null = encodePatch(0, !pipelineSync);
+		let next: { cmds: GPUCommandBuffer[]; stopRead: GPUBuffer | null } | null = encodePatch(0, !pipelineSync);
 		let curStopRead: GPUBuffer | null = null;
 		let curAudioRead: GPUBuffer | null = null;
 		try {
 			for (let i = 0; i < cap; i++) {
 				if (req.signal?.aborted) break;
 				if (!posTable) this.ops.setPos(prefixLen + i, i);
-				const { cmd, stopRead } = next!;
+				const { cmds, stopRead } = next!;
 				next = null;
 				curStopRead = stopRead;
-				dev.queue.submit([cmd]);
+				await this.submitPatch(cmds, kind);
 				if (i + 1 < cap) next = encodePatch(i + 1, !pipelineSync || i + 1 > 2);
 				let stop = 0;
 				if (stopRead) {
@@ -406,7 +435,7 @@ export class CaramelEngine {
 						: dev.createBuffer({ size: bytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
 					if (!pipelineSync) curAudioRead = audioRead;
 					venc.copyBufferToBuffer(this.vstream.audio, 0, audioRead, 0, bytes);
-					dev.queue.submit([venc.finish()]);
+					await this.budget.submit([venc.finish()], 'voc', frames / this.vstream.maxFrames);
 					let samples: Float32Array;
 					let aMapped = false;
 					try {
@@ -508,6 +537,7 @@ export class CaramelEngine {
 		const done = new Array<boolean>(B).fill(false);
 		const lengths = new Array<number>(B).fill(0);
 		const finishLens: number[] = [];
+		const kind = `patch:${B}:${steps}`;
 		let runawayCap = cap;
 		let n = 0;
 
@@ -521,25 +551,20 @@ export class CaramelEngine {
 			const stopReads = [0, 1].map(() =>
 				dev.createBuffer({ size: B * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST })
 			);
-			const encodePatch = (i: number, readStop: boolean) => {
-				const enc = dev.createCommandEncoder();
-				enc.copyBufferToBuffer(posTable, i * 16, this.ops.pos, 0, 16);
-				let pass = enc.beginComputePass();
-				gen.flowProgram.encode(pass);
-				pass.end();
-				if (readStop) enc.copyBufferToBuffer(gen.stopFlags, i * B * 4, stopReads[i & 1], 0, B * 4);
-				pass = enc.beginComputePass();
-				gen.arProgram.encode(pass);
-				pass.end();
-				return enc.finish();
-			};
+			const encodePatch = (i: number, readStop: boolean) =>
+				this.patchCommands(
+					gen,
+					kind,
+					(enc) => enc.copyBufferToBuffer(posTable, i * 16, this.ops.pos, 0, 16),
+					readStop ? (enc) => enc.copyBufferToBuffer(gen.stopFlags, i * B * 4, stopReads[i & 1], 0, B * 4) : undefined
+				);
 			let submitted = -1;
 			try {
 				for (let i = 0; i < cap; i++) {
 					if (req.signal?.aborted) break;
 					if (i <= 2) {
 						if (submitted < i) {
-							dev.queue.submit([encodePatch(i, false)]);
+							await this.submitPatch(encodePatch(i, false), kind);
 							submitted = i;
 						}
 						n = i + 1;
@@ -553,11 +578,11 @@ export class CaramelEngine {
 						continue;
 					}
 					if (submitted < i) {
-						dev.queue.submit([encodePatch(i, true)]);
+						await this.submitPatch(encodePatch(i, true), kind);
 						submitted = i;
 					}
 					if (i + 1 < cap && submitted < i + 1) {
-						dev.queue.submit([encodePatch(i + 1, true)]);
+						await this.submitPatch(encodePatch(i + 1, true), kind);
 						submitted = i + 1;
 					}
 					const sr = stopReads[i & 1];
@@ -602,27 +627,20 @@ export class CaramelEngine {
 			}
 		} else {
 			const encodePatch = (i: number) => {
-				const enc = dev.createCommandEncoder();
-				let pass = enc.beginComputePass();
-				gen.flowProgram.encode(pass);
-				pass.end();
 				const stopRead = dev.createBuffer({ size: B * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
-				enc.copyBufferToBuffer(gen.stopFlags, i * B * 4, stopRead, 0, B * 4);
-				pass = enc.beginComputePass();
-				gen.arProgram.encode(pass);
-				pass.end();
-				return { cmd: enc.finish(), stopRead };
+				const cmds = this.patchCommands(gen, kind, undefined, (enc) => enc.copyBufferToBuffer(gen.stopFlags, i * B * 4, stopRead, 0, B * 4));
+				return { cmds, stopRead };
 			};
-			let next: { cmd: GPUCommandBuffer; stopRead: GPUBuffer } | null = encodePatch(0);
+			let next: { cmds: GPUCommandBuffer[]; stopRead: GPUBuffer } | null = encodePatch(0);
 			let curStopRead: GPUBuffer | null = null;
 			try {
 				for (let i = 0; i < cap; i++) {
 					if (req.signal?.aborted) break;
 					this.ops.setPos(prefixLen + i, i);
-					const { cmd, stopRead } = next!;
+					const { cmds, stopRead } = next!;
 					next = null;
 					curStopRead = stopRead;
-					dev.queue.submit([cmd]);
+					await this.submitPatch(cmds, kind);
 					if (i + 1 < cap) next = encodePatch(i + 1);
 					let stops: Uint32Array;
 					let mapped = false;

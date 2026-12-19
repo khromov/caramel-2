@@ -1,4 +1,4 @@
-import { Gpu, Program, SlabPool, StagingRing, UniformArena, refSize, view, type BufRef, type VocMode } from './gpu';
+import { Gpu, Program, SlabPool, StagingRing, UniformArena, refBuffer, refOffset, refSize, view, type BufRef, type VocMode, type WorkBudget } from './gpu';
 import { Ops, type Linear } from './ops';
 import {
 	f32ToBf16,
@@ -120,6 +120,18 @@ export class Vocoder {
 			progress?.(loaded, total);
 			return d;
 		};
+		/**
+		 * An F32 weight as a view of the bytes read for it, without readF32's copy. The loader reads
+		 * nothing else while a weight is in use, and nothing writes to it.
+		 */
+		const fView = async (name: string): Promise<Float32Array> => {
+			if (info(st, name).dtype !== 'F32') return f(name);
+			if (signal?.aborted) throw new DOMException('Loading cancelled', 'AbortError');
+			const b = await rawBytes(st, name);
+			loaded += b.byteLength;
+			progress?.(loaded, total);
+			return new Float32Array(b.buffer, b.byteOffset, b.byteLength / 4);
+		};
 		const upload = (data: ArrayBufferView, label: string) => {
 			const b = gpu.upload(data, label);
 			weightBytes += b.size;
@@ -169,42 +181,67 @@ export class Vocoder {
 		/**
 		 * f32 weights in the layout `mode` asks for: plain f32, or the f16 / f32 tile repack the fast
 		 * vocoder kernels read. `repackTile` is false for in1 (f16_direct) and block 0's up_w.
+		 *
+		 * The rows go to the GPU in blocks (`rows(r0, n)` returns rows [r0, r0 + n) as n * K floats),
+		 * each staged in the staging ring and repacked into its own part of the destination, so a
+		 * large weight (b0.up_w: 134 MB) needs neither a full-size staging buffer nor a full-size
+		 * copy in JS. Every element is converted exactly as in one pass over the whole matrix, and
+		 * the destination bytes are the same: a block covers whole tiles (its first row is a
+		 * multiple of the tile height), and the last one pads its last tile with zeros as before.
 		 */
 		const repackF32 = async (
 			N: number,
 			K: number,
-			raw: Float32Array,
+			rows: (r0: number, n: number) => Float32Array,
 			label: string,
 			repackTile: boolean,
 			bias?: GPUBuffer
 		): Promise<Linear> => {
-			if (mode === 'baseline' || (!repackTile && mode === 'f32_repack')) {
-				return { fmt: 'f32', N, K, w: uploadW(raw, label), bias };
-			}
 			const tn = 4;
 			const wgX = 8;
 			const tileN = tn * wgX;
+			// Rows per block: whole tiles, below the size the ring hands to a buffer of its own.
+			const fitRows = Math.floor((SlabPool.DEDICATED - 16) / (K * 4) / tileN) * tileN;
+			const blockRows = fitRows > 0 ? fitRows : N;
+			if (mode === 'baseline' || (!repackTile && mode === 'f32_repack')) {
+				const w = pool.alloc(N * K * 4, label);
+				weightBytes += refSize(w);
+				for (let r0 = 0; r0 < N; r0 += blockRows) gpu.write(w, r0 * K * 4, rows(r0, Math.min(blockRows, N - r0)));
+				return { fmt: 'f32', N, K, w, bias };
+			}
 			const nTiles = Math.ceil(N / tileN);
 			const isF16 = mode === 'f16_repack';
 			const kind = !repackTile ? 'f16_direct' : isF16 ? 'f16_repack' : 'f32_repack';
+			const eltBytes = isF16 ? 2 : 4;
 			const dstBytes = isF16
 				? !repackTile
 					? N * K * 2
 					: nTiles * (K / 4) * tileN * 8
 				: nTiles * (K / 4) * tileN * 16;
-			if (!ring.fits([raw.byteLength])) await drain();
-			const src = stage(raw, 'voc_tmp');
 			const dst = pool.alloc(dstBytes, label);
 			weightBytes += refSize(dst);
 			const arena = new UniformArena(gpu);
-			const prog = new Program();
+			let prog = new Program();
 			try {
-				ops.withArena(arena, () => ops.repackVocoder(prog, src, dst, N, K, kind, tn, wgX));
+				for (let r0 = 0; r0 < N; r0 += blockRows) {
+					const n = Math.min(blockRows, N - r0);
+					const block = rows(r0, n);
+					if (!ring.fits([block.byteLength])) {
+						// The ring is full: run what reads it, then reuse it.
+						await prog.run(gpu);
+						prog = new Program();
+						await drain();
+					}
+					const src = stage(block, 'voc_tmp');
+					const bytes = kind === 'f16_direct' ? n * K * 2 : Math.ceil(n / tileN) * (K / 4) * tileN * 4 * eltBytes;
+					const part = { buffer: refBuffer(dst), offset: refOffset(dst) + r0 * K * eltBytes, size: bytes };
+					ops.withArena(arena, () => ops.repackVocoder(prog, src, part, n, K, kind, tn, wgX));
+				}
 				await prog.run(gpu);
 			} finally {
 				arena.destroy();
 			}
-			// prog.run waited for the queue, so the upload can go now.
+			// prog.run waited for the queue, so the uploads can go now.
 			await drain();
 			return {
 				fmt: isF16 ? 'f16' : 'f32',
@@ -215,6 +252,8 @@ export class Vocoder {
 				repack: repackTile ? { tn, wgX } : undefined
 			};
 		};
+		/** Rows [r0, r0 + n) of a row-major [N, K] matrix (a view, no copy). */
+		const rowsOf = (data: Float32Array, K: number) => (r0: number, n: number) => data.subarray(r0 * K, (r0 + n) * K);
 		/**
 		 * One vocoder linear in `fmt`. f32 goes through `repackF32`; q8 is quantised on the GPU and
 		 * falls back to bf16 when K is not a multiple of the group (b5.r*.w3, K = 32).
@@ -223,11 +262,12 @@ export class Vocoder {
 			name: string,
 			N: number,
 			K: number,
-			data: Float32Array,
+			rows: (r0: number, n: number) => Float32Array,
 			bias: GPUBuffer | undefined,
 			repackTile: boolean
 		): Promise<Linear> => {
-			if (fmt === 'f32') return repackF32(N, K, data, name, repackTile, bias);
+			if (fmt === 'f32') return repackF32(N, K, rows, name, repackTile, bias);
+			const data = rows(0, N);
 			let target: LinearFmt = fmt;
 			let G = 0;
 			if (target !== 'bf16') {
@@ -266,7 +306,7 @@ export class Vocoder {
 				v.in1 = in1Direct;
 			} else {
 				const in1 = info(st, 'in1.w');
-				v.in1 = await linear('in1.w', in1.shape[0], in1.shape[2], await f('in1.w'), in1b, false);
+				v.in1 = await linear('in1.w', in1.shape[0], in1.shape[2], rowsOf(await fView('in1.w'), in1.shape[2]), in1b, false);
 			}
 			for (let bi = 0; bi < rates.length; bi++) {
 				const p = `b${bi}`;
@@ -286,12 +326,18 @@ export class Vocoder {
 				} else {
 					let kk: number;
 					[cout, kk, cin] = upInfo.shape;
-					const raw = await f(`${p}.up_w`);
-					const perm = new Float32Array(raw.length);
-					for (let co = 0; co < cout; co++)
-						for (let k = 0; k < kk; k++)
-							perm.set(raw.subarray((co * kk + k) * cin, (co * kk + k + 1) * cin), (k * cout + co) * cin);
-					upLin = await linear(`${p}.up_w`, kk * cout, cin, perm, undefined, bi > 0);
+					const raw = await fView(`${p}.up_w`);
+					// Row (k, co) of the permuted [(k, co), ci] matrix is row (co, k) of the checkpoint's [co, k, ci].
+					const permRows = (r0: number, n: number) => {
+						const out = new Float32Array(n * cin);
+						for (let r = 0; r < n; r++) {
+							const k = Math.floor((r0 + r) / cout);
+							const co = r0 + r - k * cout;
+							out.set(raw.subarray((co * kk + k) * cin, (co * kk + k + 1) * cin), r * cin);
+						}
+						return out;
+					};
+					upLin = await linear(`${p}.up_w`, kk * cout, cin, permRows, undefined, bi > 0);
 				}
 				const res: ResUnit[] = [];
 				for (let ri = 0; ri < 3; ri++) {
@@ -307,7 +353,7 @@ export class Vocoder {
 						w3 = w3Direct;
 					} else {
 						const c = info(st, `${r}.w3`).shape[0];
-						w3 = await linear(`${r}.w3`, c, c, await f(`${r}.w3`), b3, true);
+						w3 = await linear(`${r}.w3`, c, c, rowsOf(await fView(`${r}.w3`), c), b3, true);
 					}
 					res.push({ a0, w1, b1, dil: [1, 3, 9][ri], a2, w3 });
 				}
@@ -361,6 +407,11 @@ export class VocoderStream {
 	readonly staging: GPUBuffer;
 	/** [unused, frameOffset / 4] read by the copy that pulls latents out of a patch buffer. */
 	readonly vpos: GPUBuffer;
+	/**
+	 * When set, `begin` sizes its command buffers to half this budget (by measured chunk time) and
+	 * reports them to it; see WorkBudget. Chunks, programs and data stay the same.
+	 */
+	budget?: WorkBudget;
 
 	constructor(voc: Vocoder, maxFrames: number) {
 		const g = voc.gpu;
@@ -437,14 +488,16 @@ export class VocoderStream {
 		if (frames === 0) return async () => out;
 		const chunkFrames = this.maxFrames;
 		const nChunks = Math.ceil(frames / chunkFrames);
-		const groupFrames = Math.min(frames, VocoderStream.GROUP_CHUNKS * chunkFrames);
+		const groupChunks = this.budget ? this.budget.fit('voc', VocoderStream.GROUP_CHUNKS) : VocoderStream.GROUP_CHUNKS;
+		const groupFrames = Math.min(frames, groupChunks * chunkFrames);
 		const latAll = dev.createBuffer({ size: Math.ceil(latents.byteLength / 4) * 4, usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST, label: 'voc_lat_all' });
 		const staging = dev.createBuffer({ size: groupFrames * hop * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST, label: 'voc_group_staging' });
 		const submitGroup = (c0: number): number => {
 			const enc = dev.createCommandEncoder();
 			if (c0 === 0) for (const b of this.state) enc.clearBuffer(b);
 			let bytes = 0;
-			for (let c = c0; c < Math.min(nChunks, c0 + VocoderStream.GROUP_CHUNKS); c++) {
+			const c1 = Math.min(nChunks, c0 + groupChunks);
+			for (let c = c0; c < c1; c++) {
 				const f0 = c * chunkFrames;
 				const n = Math.min(chunkFrames, frames - f0);
 				enc.copyBufferToBuffer(latAll, f0 * C * 4, this.lat, 0, n * C * 4);
@@ -454,7 +507,8 @@ export class VocoderStream {
 				enc.copyBufferToBuffer(this.audio, 0, staging, (f0 - c0 * chunkFrames) * hop * 4, n * hop * 4);
 				bytes = (f0 + n - c0 * chunkFrames) * hop * 4;
 			}
-			dev.queue.submit([enc.finish()]);
+			if (this.budget) this.budget.submitNow([enc.finish()], 'voc', c1 - c0);
+			else dev.queue.submit([enc.finish()]);
 			return bytes;
 		};
 		let pendingBytes: number;
@@ -468,7 +522,7 @@ export class VocoderStream {
 		}
 		return async () => {
 			try {
-				for (let c0 = 0; c0 < nChunks; c0 += VocoderStream.GROUP_CHUNKS) {
+				for (let c0 = 0; c0 < nChunks; c0 += groupChunks) {
 					let mapped = false;
 					try {
 						await staging.mapAsync(GPUMapMode.READ, 0, pendingBytes);
@@ -478,7 +532,7 @@ export class VocoderStream {
 						if (mapped) staging.unmap();
 					}
 					if (signal?.aborted) return new Float32Array(0);
-					if (c0 + VocoderStream.GROUP_CHUNKS < nChunks) pendingBytes = submitGroup(c0 + VocoderStream.GROUP_CHUNKS);
+					if (c0 + groupChunks < nChunks) pendingBytes = submitGroup(c0 + groupChunks);
 				}
 				return out;
 			} finally {
