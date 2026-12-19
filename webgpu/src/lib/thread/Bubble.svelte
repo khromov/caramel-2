@@ -7,6 +7,7 @@
 	import type { Tone } from '../app/tones';
 	import { FORMATS, STEPS, type Steps } from '../app/studio.svelte';
 	import type { Bubble, Chat, ThreadApp } from './thread.svelte';
+	import FormatGlyph from './FormatGlyph.svelte';
 	import Icon from './Icon.svelte';
 	import ToneGlyph from './ToneGlyph.svelte';
 	import PauseText from './PauseText.svelte';
@@ -304,7 +305,7 @@
 				<dl class="info">
 					<div><dt>Seed</dt><dd class="mono">{t.seed}</dd></div>
 					<div><dt>Quality</dt><dd>{STEPS[t.steps].label}{(t.bestOf ?? 1) > 1 ? ` · Best of ${t.bestOf}` : ''}</dd></div>
-					<div><dt>Format</dt><dd>{FORMATS[t.format]?.short ?? t.format}</dd></div>
+					<div><dt>Format</dt><dd>{#if FORMATS[t.format]}<FormatGlyph id={t.format} size={13} /> {/if}{FORMATS[t.format]?.short ?? t.format}</dd></div>
 					<div><dt>Length</dt><dd class="mono">{t.duration.toFixed(2)} s</dd></div>
 					<div><dt>First sound</dt><dd class="mono">{firstSound(t.stats)}</dd></div>
 					<div><dt>Speed</dt><dd class="mono" class:warn={speedX(t.stats) < 1 && (t.bestOf ?? 1) === 1}>{speedX(t.stats).toFixed(1)}× real time</dd></div>

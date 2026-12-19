@@ -8,6 +8,7 @@
 	import { EXAMPLES } from '../app/examples';
 	import { FORMAT_ORDER, FORMATS } from '../app/studio.svelte';
 	import type { EnginePhase, ThreadApp } from './thread.svelte';
+	import FormatGlyph from './FormatGlyph.svelte';
 	import Icon from './Icon.svelte';
 	import ToneGlyph from './ToneGlyph.svelte';
 	import { eta, formatBytes, toneName, VOICE_LABEL } from './util';
@@ -29,7 +30,7 @@
 		<button class="card rec" onclick={() => s.load(f)} disabled={phase === 'unsupported'}>
 			<span class="top">
 				<span class="name">Caramel-2 voice</span>
-				<span class="kind mono">{FORMATS[f].short} · {FORMATS[f].tag}{f === s.recommended ? ' · Recommended' : ''}</span>
+				<span class="kind mono"><FormatGlyph id={f} size={13} /> {FORMATS[f].short} · {FORMATS[f].tag}{f === s.recommended ? ' · Recommended' : ''}</span>
 			</span>
 			<span class="size mono">{formatBytes(left || total)}{#if left > 0 && left < total}<small> left of {formatBytes(total)}</small>{:else if left === 0}<small> · in this browser</small>{/if}</span>
 			{#if !compact}<span class="note">{FORMATS[f].desc}</span>{/if}
@@ -49,7 +50,7 @@
 					aria-checked={s.format === opt}
 					onclick={() => (s.format = opt)}
 				>
-					<span class="fp-name">{info.short} <span class="fp-tag mono">{info.tag}</span></span>
+					<span class="fp-name"><FormatGlyph id={opt} size={15} /> {info.short} <span class="fp-tag mono">{info.tag}</span></span>
 					<span class="fp-desc">{info.desc}</span>
 					<span class="fp-meta mono" title="{formatBytes(s.totalBytes(opt))} download · about {info.gpu.replace('~', '')} of GPU memory once loaded"
 						><span>{cachedHere ? 'cached' : formatBytes(s.totalBytes(opt))}</span> · <span>GPU {info.gpu}</span></span

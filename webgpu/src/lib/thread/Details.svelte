@@ -6,6 +6,7 @@
 <script lang="ts">
 	import { FORMAT_ORDER, FORMATS, STEPS, type Steps } from '../app/studio.svelte';
 	import type { Chat, EnginePhase, ThreadApp } from './thread.svelte';
+	import FormatGlyph from './FormatGlyph.svelte';
 	import Icon from './Icon.svelte';
 	import ToneGlyph from './ToneGlyph.svelte';
 	import Credit from './Credit.svelte';
@@ -87,7 +88,7 @@
 						onclick={() => s.load(f)}
 					>
 						<span class="fr-top">
-							<span class="fr-name">{info.short} <span class="mono fr-tag">{info.tag}</span></span>
+							<span class="fr-name"><FormatGlyph id={f} size={15} /> {info.short} <span class="mono fr-tag">{info.tag}</span></span>
 							{#if active}
 								<span class="fr-badge"><Icon name="check" size={12} stroke={2.4} /> Active</span>
 							{:else}
