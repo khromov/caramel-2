@@ -172,6 +172,8 @@ describe('fast safe Z2/Z3 kernels', () => {
 			vocMode: 'f16_repack',
 			q8Mode: 'f16_sg',
 			lowBit: 'direct',
+			bf16Direct: false,
+			q8Direct: false,
 			l11Prune: true,
 			pipelineSync: true
 		});
@@ -179,6 +181,8 @@ describe('fast safe Z2/Z3 kernels', () => {
 			vocMode: 'f16_repack',
 			q8Mode: 'sdot',
 			lowBit: 'direct',
+			bf16Direct: false,
+			q8Direct: false,
 			l11Prune: true,
 			pipelineSync: true
 		});
@@ -189,9 +193,19 @@ describe('fast safe Z2/Z3 kernels', () => {
 			vocMode: 'f32_repack',
 			q8Mode: 'baseline',
 			lowBit: 'direct',
+			bf16Direct: false,
+			q8Direct: false,
 			l11Prune: true,
 			pipelineSync: true
 		});
+		// PowerVR (Pixel 10 Pro: 32..128-wide subgroups, so none enabled) takes the direct kernels.
+		const dev = (overrides: Partial<Gpu>) => ({ f16: false, subgroups: false, subgroupSize: 0, sdot: false, info: { vendor: '' }, ...overrides }) as Gpu;
+		const pvr = dev({ f16: true, subgroups: false, sdot: true, info: { vendor: 'img-tec' } as GPUAdapterInfo });
+		expect(defaultPerfOpts(pvr)).toMatchObject({ q8Mode: 'f16_sg', bf16Direct: true, q8Direct: true });
+		// Other vendors only when asked for.
+		const apple = dev({ f16: true, info: { vendor: 'apple' } as GPUAdapterInfo });
+		expect(resolvePerfOpts(apple)).toMatchObject({ bf16Direct: false, q8Direct: false });
+		expect(resolvePerfOpts(apple, { bf16Direct: true, q8Direct: true }).bf16Direct).toBe(true);
 	});
 
 	it('resolvePerfOpts reports the modes that actually run', () => {
@@ -202,6 +216,8 @@ describe('fast safe Z2/Z3 kernels', () => {
 			vocMode: 'f16_repack',
 			q8Mode: 'baseline',
 			lowBit: 'direct',
+			bf16Direct: false,
+			q8Direct: false,
 			l11Prune: false,
 			pipelineSync: true
 		});
@@ -924,4 +940,75 @@ describe('programs split over several command buffers', () => {
 		expect(budget.parts('x')).toBe(Math.max(1, Math.min(8, Math.ceil(e / 50))));
 		expect(budget.fit('x', 16)).toBe(Math.max(1, Math.min(16, Math.floor(50 / e))));
 	});
+});
+
+describe('directLinearWGSL (bf16Direct, q8Direct) is bit-identical to tiledWGSL', () => {
+	// label, M, N, K, x stride pad, x offset: AR (M = 2..4), encoder / pruned flow (M = 5..32), flow
+	// (M = 88), vocoder (M = 15360, K = 32), split-K, partial tiles, strided and unaligned views.
+	const shapes: [string, number, number, number, number, number][] = [
+		['M=2 split-K', 2, 256, 2048, 0, 0],
+		['M=4', 4, 320, 512, 0, 0],
+		['M=4 split-K', 4, 192, 1536, 0, 0],
+		['M=5', 5, 256, 1024, 0, 0],
+		['M=20 wide', 20, 4096, 256, 0, 0],
+		['M=22 split-K', 22, 128, 2048, 0, 0],
+		['M=22 partial N', 22, 100, 512, 0, 0],
+		['M=88', 88, 1024, 512, 0, 0],
+		['M=88 partial N', 88, 96, 1024, 0, 0],
+		['M=1500 K=32', 1500, 32, 32, 0, 0],
+		['M=4 strided x', 4, 256, 512, 64, 32],
+		['M=20 strided x split-K', 20, 128, 1024, 32, 4],
+		['M=4 unaligned x (tiledWGSL)', 4, 128, 256, 1, 3]
+	];
+	const epilogues = [
+		{ label: 'bias+silu+acc', bias: true, act: 'silu' as const, acc: true },
+		{ label: 'plain', bias: false, act: 'none' as const, acc: false },
+		{ label: 'bias+fsq', bias: true, act: 'fsq' as const, acc: false }
+	];
+	// q8Mode baseline sends q8 at every M >= 2 to tiledWGSL, which q8Direct replaces bit for bit (on
+	// PowerVR that is M = 2..4), so the comparison runs on any GPU.
+	let tiledOps: Ops;
+	let directOps: Ops;
+	beforeAll(() => {
+		tiledOps = new Ops(gpu, { q8Mode: 'baseline' });
+		directOps = new Ops(gpu, { q8Mode: 'baseline', bf16Direct: true, q8Direct: true });
+	});
+	afterAll(() => {
+		tiledOps?.destroy();
+		directOps?.destroy();
+	});
+	const q8Shapes: [string, number, number, number, number, number][] = [...shapes.filter(([, M]) => M <= 88), ['M=33', 33, 128, 256, 0, 0]];
+	const cases: { fmt: 'bf16' | 'q8'; G?: number; ep: (typeof epilogues)[number] }[] = [];
+	for (const ep of epilogues) cases.push({ fmt: 'bf16', ep }, { fmt: 'q8', G: 64, ep });
+	cases.push({ fmt: 'q8', G: 32, ep: epilogues[0] });
+	for (const { fmt, G, ep } of cases) {
+		const all = fmt === 'bf16' ? shapes : q8Shapes;
+		const sh = ep.label === 'bias+silu+acc' && G !== 32 ? all : all.filter(([l]) => ['M=4', 'M=22 split-K', 'M=88', 'M=4 strided x'].includes(l));
+		it.each(sh)(`${fmt}${G ? '-g' + G : ''} ${ep.label} %s`, async (_l, M, N, K, pad, xo) => {
+			let lin: Linear;
+			if (fmt === 'bf16') lin = { fmt: 'bf16', N, K, w: gpu.upload(toBf16(rand(N * K, N + K))) };
+			else {
+				const q = quantize(toBf16(rand(N * K, N + K)), N, K, 'q8', G);
+				lin = { fmt: 'q8', N, K, G, w: gpu.upload(q.words), scales: gpu.upload(q.scales) };
+			}
+			if (ep.bias) lin.bias = gpu.upload(rand(N, 77));
+			const xs = K + pad;
+			const x = gpu.upload(rand(M * xs + xo, M * 5 + 1));
+			const y0 = rand(M * N, 3);
+			const outs: Float32Array[] = [];
+			const kernels: GPUComputePipeline[][] = [];
+			for (const o of [tiledOps, directOps]) {
+				const y = gpu.upload(y0);
+				const prog = new Program();
+				o.linear(prog, { buf: x, stride: xs, off: xo }, lin, view(y, N), M, { act: ep.act, acc: ep.acc, fsqScale: 9 });
+				await prog.run(gpu);
+				outs.push(await gpu.readF32(y, M * N));
+				kernels.push(prog.ops.map((d) => d.pipeline));
+			}
+			expect(sameBits(outs[1], outs[0])).toBe(0);
+			// The direct kernel really ran (except for the unaligned view, which keeps tiledWGSL).
+			const samePipelines = kernels[1].length === kernels[0].length && kernels[1].every((p, i) => p === kernels[0][i]);
+			expect(samePipelines).toBe(pad % 4 !== 0 || xo % 4 !== 0);
+		});
+	}
 });

@@ -1,4 +1,4 @@
-import { Gpu, Program, UniformArena, type BufRef, type Grid, type LowBitMode, type PerfOpts, type Q8Mode, type View, type VocMode } from './gpu';
+import { Gpu, Program, UniformArena, view, type BufRef, type Grid, type LowBitMode, type PerfOpts, type Q8Mode, type View, type VocMode } from './gpu';
 import * as K from './kernels';
 import type { QuantFmt } from './quant';
 import * as KF from './kernels_fast';
@@ -47,6 +47,10 @@ export class Ops {
 	readonly vocMode: VocMode;
 	readonly q8Mode: Q8Mode;
 	readonly lowBit: LowBitMode;
+	/** bf16 linears that would run tiledWGSL run directLinearWGSL instead (bit-identical; see PerfOpts.bf16Direct). */
+	readonly bf16Direct: boolean;
+	/** q8 linears that would run tiledWGSL run directLinearWGSL instead (bit-identical; see PerfOpts.q8Direct). */
+	readonly q8Direct: boolean;
 	/** Fuse rmsnorm / siluMul with the SDOT activation quantiser (bit-identical; see normLinear). */
 	fuseQuantX = true;
 	/** Tuning knobs for the skinny linear kernel (rows per thread by M). */
@@ -73,6 +77,8 @@ export class Ops {
 		this.vocMode = perf.vocMode ?? 'baseline';
 		this.q8Mode = perf.q8Mode ?? 'baseline';
 		this.lowBit = perf.lowBit ?? 'tiled';
+		this.bf16Direct = perf.bf16Direct ?? false;
+		this.q8Direct = perf.q8Direct ?? false;
 	}
 
 	destroy(): void {
@@ -360,11 +366,12 @@ export class Ops {
 		if (o.preQuantized) throw new Error(`${label}: preQuantized input needs an SDOT linear`);
 
 		// ---- q4a / q3a direct kernels (bit-identical to tiledWGSL) ----
-		if ((lin.fmt === 'q4a' || lin.fmt === 'q3a') && M >= 2 && this.lowBitDirect(prog, x, lin, y, M, act, acc, label, o.fsqScale)) return;
+		if ((lin.fmt === 'q4a' || lin.fmt === 'q3a') && this.direct(prog, x, lin, y, M, act, acc, label, o.fsqScale)) return;
 		if (lin.repack) throw new Error(`${label}: repacked ${lin.fmt} weights need the direct low-bit kernel at M >= 2`);
 
 		// ---- Baseline path (bf16 / q4 / f32<=32 / q8 baseline) ----
 		const baseFmt = lin.fmt as K.WFmt;
+		if ((lin.fmt === 'bf16' || lin.fmt === 'q8') && this.direct(prog, x, lin, y, M, act, acc, label, o.fsqScale)) return;
 		if (M >= 2) {
 			this.tiled(prog, x, lin, baseFmt, y, M, act, acc, label, o.fsqScale);
 			return;
@@ -394,39 +401,32 @@ export class Ops {
 	}
 
 	/**
-	 * q4a / q3a at M >= 2 with `lowBitDirectWGSL`: the same split-K (Ops.tileShape), partial sums,
-	 * reduce and epilogue as `tiled`, so the output bits match it. Returns false when the direct
-	 * kernel does not apply (then `tiled` runs); repacked weights always take it.
+	 * The shared direct kernel (`directLinearWGSL`) for a linear at M >= 2, when its option is on for
+	 * the weight format: q4a / q3a with `lowBit: 'direct'` (M <= 32 on row-major weights; repacked
+	 * weights always), bf16 with `bf16Direct`, q8 with `q8Direct`. It uses
+	 * tiledWGSL's split-K (Ops.tileShape), partial sums, reduce and epilogue, so where it replaces
+	 * tiledWGSL the output bits match. Returns false when it does not apply.
 	 */
-	private lowBitDirect(prog: Program, x: View, lin: Linear, y: View, M: number, act: K.Act, acc: boolean, label: string, fsqScale?: number): boolean {
-		const fmt = lin.fmt as 'q4a' | 'q3a';
+	private direct(prog: Program, x: View, lin: Linear, y: View, M: number, act: K.Act, acc: boolean, label: string, fsqScale?: number): boolean {
+		const fmt = lin.fmt;
+		if (fmt !== 'q4a' && fmt !== 'q3a' && fmt !== 'bf16' && fmt !== 'q8') return false;
+		const want =
+			fmt === 'bf16' ? this.bf16Direct : fmt === 'q8' ? this.q8Direct : !!lin.repack || (this.lowBit === 'direct' && M <= 32);
+		if (!want || M < 2 || (fmt === 'q8' && lin.repack)) return false;
 		const aligned = x.stride % 4 === 0 && x.off % 4 === 0 && lin.K % 32 === 0;
-		if (!lin.repack && (this.lowBit !== 'direct' || M > 32 || !aligned)) return false;
-		if (!aligned) throw new Error(`${label}: repacked ${fmt} needs 4-aligned x and K % 32 == 0`);
+		if (!aligned) {
+			if (lin.repack) throw new Error(`${label}: repacked ${fmt} needs 4-aligned x and K % 32 == 0`);
+			return false;
+		}
 		const maxWg = this.gpu.device.limits.maxComputeWorkgroupStorageSize;
 		const { splits, kPer } = Ops.tileShape(M, lin.N, lin.K, this.targetWgs, maxWg);
 		const split = splits > 1;
 		const part = split ? this.ensurePart(splits * M * lin.N, label) : null;
-		let tm: number, tn: number, wgX: number, wgY: number;
-		if (lin.repack) {
-			tn = lin.repack.tn;
-			wgX = 16;
-			tm = tn >= 4 ? 4 : 8;
-			wgY = Math.min(tn >= 4 ? 8 : 4, ceil(M, tm));
-		} else if (M <= 4) {
-			tm = M;
-			tn = 1;
-			wgX = 64;
-			wgY = 1;
-		} else {
-			tm = 4;
-			tn = 2;
-			wgX = 32;
-			wgY = ceil(M, tm);
-		}
-		const code = KF.lowBitDirectWGSL({ fmt, G: lin.G!, tm, tn, wgX, wgY, repack: !!lin.repack, split, bias: !!lin.bias, act, acc, fsqScale });
+		const { tm, tn, wgX, wgY } = Ops.directShape(fmt, M, lin.repack);
+		const code = KF.directLinearWGSL({ fmt, G: lin.G ?? 64, tm, tn, wgX, wgY, repack: !!lin.repack, split, bias: !!lin.bias, act, acc, fsqScale });
 		const u = this.arena.alloc([M, lin.N, lin.K, x.stride, x.off, y.stride, y.off, kPer]);
-		const b: (GPUBuffer | GPUBufferBinding)[] = [u, x.buf, lin.w, part ?? y.buf, lin.scales!];
+		const b: (GPUBuffer | GPUBufferBinding)[] = [u, x.buf, lin.w, part ?? y.buf];
+		if (lin.scales) b.push(lin.scales);
 		if (lin.bias && !split) b.push(lin.bias);
 		this.d(prog, code, label, b, [ceil(lin.N, tn * wgX), ceil(M, tm * wgY), splits]);
 		if (part) {
@@ -436,6 +436,17 @@ export class Ops {
 			this.d(prog, K.splitReduceWGSL({ bias: !!lin.bias, act, acc, fsqScale }), `${label} reduce`, rb, [ceil(lin.N, 256), M, 1]);
 		}
 		return true;
+	}
+
+	/** Thread tile of `direct` (tm rows x tn columns, wgX x wgY threads): measured on Mali-G78 (q4a / q3a) and PowerVR (bf16, q8). */
+	static directShape(fmt: KF.DirectFmt, M: number, repack?: { tn: number }): { tm: number; tn: number; wgX: number; wgY: number } {
+		if (repack) {
+			const tn = repack.tn;
+			const tm = tn >= 4 ? 4 : 8;
+			return { tm, tn, wgX: 16, wgY: Math.min(tn >= 4 ? 8 : 4, ceil(M, tm)) };
+		}
+		if (fmt === 'q4a' || fmt === 'q3a') return M <= 4 ? { tm: M, tn: 1, wgX: 64, wgY: 1 } : { tm: 4, tn: 2, wgX: 32, wgY: ceil(M, 4) };
+		return M <= 4 ? { tm: M, tn: 2, wgX: 16, wgY: 1 } : { tm: 8, tn: 2, wgX: 16, wgY: 2 };
 	}
 
 	/** Tile-interleave row-major q4a words + scales for the repacked direct kernel (see repackLowBitWGSL). */

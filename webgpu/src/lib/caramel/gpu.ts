@@ -24,7 +24,7 @@ export type VocMode = 'baseline' | 'f32_repack' | 'f16_repack';
 export type Q8Mode = 'baseline' | 'f16_sg' | 'sdot';
 /**
  * Kernels for q4a / q3a weights (the Balanced / Compact presets). `direct` is barrier-free and
- * bit-identical to `tiled` (see lowBitDirectWGSL); only the speed differs between GPUs.
+ * bit-identical to `tiled` (see directLinearWGSL); only the speed differs between GPUs.
  */
 export type LowBitMode = 'tiled' | 'direct';
 
@@ -32,6 +32,18 @@ export interface PerfOpts {
 	vocMode?: VocMode;
 	q8Mode?: Q8Mode;
 	lowBit?: LowBitMode;
+	/**
+	 * Run bf16 linears that would take tiledWGSL (M >= 2) on the shared direct kernel
+	 * (`directLinearWGSL`): the same arithmetic in the same order (bit-identical), without workgroup
+	 * memory. Default: on for PowerVR only (2-9x faster there; on Apple M3 0.83-1.02x at M = 22 / 88).
+	 */
+	bf16Direct?: boolean;
+	/**
+	 * Run q8 linears that would take tiledWGSL (M = 2..4 on GPUs without subgroups, every M >= 2 with
+	 * q8Mode baseline) on the shared direct kernel (`directLinearWGSL`), bit-identical. Default: on
+	 * for PowerVR only.
+	 */
+	q8Direct?: boolean;
 	l11Prune?: boolean;
 	pipelineSync?: boolean;
 }
@@ -45,6 +57,9 @@ export interface GpuOptions extends PerfOpts {
 
 export function defaultPerfOpts(gpu: Gpu): Required<PerfOpts> {
 	const vendor = (gpu.info.vendor ?? '').toLowerCase();
+	// Imagination PowerVR (Pixel 10 Pro, D-Series: vendor 'img-tec'). The kernels gated on it were
+	// measured only there; every other GPU keeps the kernels it ran before.
+	const powervr = vendor.includes('img-tec') || vendor.includes('imagination');
 	return {
 		vocMode: gpu.f16 ? 'f16_repack' : 'f32_repack',
 		q8Mode:
@@ -54,6 +69,8 @@ export function defaultPerfOpts(gpu: Gpu): Required<PerfOpts> {
 					? 'f16_sg'
 					: 'baseline',
 		lowBit: defaultLowBit(vendor),
+		bf16Direct: powervr,
+		q8Direct: powervr,
 		l11Prune: true,
 		pipelineSync: true
 	};
@@ -84,6 +101,8 @@ export function resolvePerfOpts(gpu: Gpu, opts: PerfOpts = {}): Required<PerfOpt
 		vocMode: vocMode === 'f16_repack' && !gpu.f16 ? 'f32_repack' : vocMode,
 		q8Mode: q8Mode === 'sdot' && !(gpu.sdot && gpu.subgroups) ? 'f16_sg' : q8Mode,
 		lowBit: opts.lowBit ?? d.lowBit,
+		bf16Direct: opts.bf16Direct ?? d.bf16Direct,
+		q8Direct: opts.q8Direct ?? d.q8Direct,
 		l11Prune: opts.l11Prune ?? d.l11Prune,
 		pipelineSync: opts.pipelineSync ?? d.pipelineSync
 	};
