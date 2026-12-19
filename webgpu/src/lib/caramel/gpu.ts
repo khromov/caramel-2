@@ -487,8 +487,14 @@ export class Program {
 	}
 
 	encode(pass: GPUComputePassEncoder): void {
+		this.encodeRange(pass, 0, this.ops.length);
+	}
+
+	/** Encode dispatches [start, end) only (a program split over several passes runs the same dispatches in the same order). */
+	encodeRange(pass: GPUComputePassEncoder, start: number, end: number): void {
 		let last: GPUComputePipeline | null = null;
-		for (const d of this.ops) {
+		for (let i = start; i < end; i++) {
+			const d = this.ops[i];
 			if (d.pipeline !== last) {
 				pass.setPipeline(d.pipeline);
 				last = d.pipeline;
@@ -507,6 +513,161 @@ export class Program {
 		gpu.device.queue.submit([enc.finish()]);
 		await gpu.device.queue.onSubmittedWorkDone();
 	}
+}
+
+/**
+ * Paces submissions so that no command buffer waits behind much queued GPU work, and splits long
+ * units of work over several command buffers.
+ *
+ * WebKit's WebGPU (Safari on iOS 27.3, for one) starts a 3 s watchdog when a command buffer is
+ * committed, not when it starts to run, and kills the GPU process if the buffer has not completed
+ * by then: the page loses its device and its adapter (WebKit bug 333642, "device and adapter
+ * forever lost after ~3s of queued GPU work", fixed in WebKit main in December 2026). A buffer that
+ * itself runs longer than 3 s stays fatal after the fix. Patches submitted back to back trip it on
+ * slow GPUs: on an iPhone SE (A13) a best-of-4 patch takes about 1 s and runBatch queued five.
+ *
+ * Every submission is timed from its completion callback (busy = done - max(submitted, previous
+ * done)) and an estimate is kept per kind of work. `submit` waits for earlier submissions while the
+ * queued estimates plus the new one exceed the budget; `parts` says into how many command buffers
+ * one unit should be split so that each takes at most half the budget. Only when the CPU waits and
+ * how dispatches are grouped into command buffers change: the same dispatches run in the same
+ * order, so results are bit-identical. On fast GPUs (estimates far below the budget) nothing waits
+ * and nothing is split.
+ */
+export class WorkBudget {
+	static readonly DEFAULT_MS = 1500;
+	readonly budgetMs: number;
+	private device: GPUDevice;
+	private est = new Map<string, number>();
+	private inflight: { ms: number; done: Promise<void> }[] = [];
+	private lastDone = 0;
+	/** Resolves if the device is lost, so nothing waits forever on work that will never complete. */
+	private lost: Promise<void>;
+
+	constructor(device: GPUDevice, budgetMs = WorkBudget.DEFAULT_MS) {
+		this.device = device;
+		this.budgetMs = budgetMs;
+		this.lost = device.lost.then(() => {
+			this.inflight = [];
+		});
+	}
+
+	/** Wait for the oldest submission in flight (or for device loss). */
+	private async waitOldest(): Promise<void> {
+		await Promise.race([this.inflight[0].done, this.lost]);
+	}
+
+	/** Measured GPU time (ms) of one unit of `kind`, or undefined before one has completed. */
+	estimate(kind: string): number | undefined {
+		return this.est.get(kind);
+	}
+
+	/** Command buffers to split one unit of `kind` into (1..max) so that each takes at most half the budget. */
+	parts(kind: string, max = 8): number {
+		const e = this.est.get(kind);
+		if (e === undefined) return 1;
+		return Math.max(1, Math.min(max, Math.ceil(e / (this.budgetMs / 2))));
+	}
+
+	/** Units of `kind` that fit in half the budget, between 1 and `max` (`max` before any has been timed). */
+	fit(kind: string, max: number): number {
+		const e = this.est.get(kind);
+		if (e === undefined || e <= 0) return max;
+		return Math.max(1, Math.min(max, Math.floor(this.budgetMs / 2 / e)));
+	}
+
+	/** GPU time still queued, by estimate. */
+	queuedMs(): number {
+		let s = 0;
+		for (const r of this.inflight) s += r.ms;
+		return s;
+	}
+
+	/**
+	 * Submit `cmds` as `units` units of `kind` (a fraction for one part of a split unit), once the
+	 * queued estimate plus this one fits the budget or nothing else is in flight. Work of a kind
+	 * that has not been timed yet counts as the whole budget, so it runs alone until measured.
+	 */
+	async submit(cmds: GPUCommandBuffer[], kind: string, units = 1): Promise<void> {
+		const e = this.est.get(kind);
+		const ms = e === undefined ? this.budgetMs : e * units;
+		while (this.inflight.length > 0 && this.queuedMs() + ms > this.budgetMs) await this.waitOldest();
+		this.submitNow(cmds, kind, units);
+	}
+
+	/** Submit at once (for callers that already bound what they queue), and time it like `submit`. */
+	submitNow(cmds: GPUCommandBuffer[], kind: string, units = 1): void {
+		const e = this.est.get(kind);
+		const t0 = performance.now();
+		this.device.queue.submit(cmds);
+		const rec = { ms: e === undefined ? this.budgetMs : e * units, done: Promise.resolve() };
+		rec.done = this.device.queue.onSubmittedWorkDone().then(
+			() => {
+				const t = performance.now();
+				const busy = Math.max(0, t - Math.max(t0, this.lastDone));
+				this.lastDone = t;
+				const perUnit = busy / Math.max(units, 1e-6);
+				const prev = this.est.get(kind);
+				this.est.set(kind, prev === undefined ? perUnit : 0.5 * prev + 0.5 * perUnit);
+				const i = this.inflight.indexOf(rec);
+				if (i >= 0) this.inflight.splice(i, 1);
+			},
+			() => {
+				const i = this.inflight.indexOf(rec);
+				if (i >= 0) this.inflight.splice(i, 1);
+			}
+		);
+		this.inflight.push(rec);
+	}
+
+	/** Wait until everything submitted through the budget has completed. */
+	async drain(): Promise<void> {
+		while (this.inflight.length > 0) await this.waitOldest();
+	}
+}
+
+/**
+ * Encode `steps` (copies and programs, in order) into `parts` command buffers, splitting at
+ * dispatch boundaries so each buffer holds about the same number of dispatches. Copies stay where
+ * they are relative to the dispatches around them: a copy after a program's last dispatch goes in
+ * the same buffer as that dispatch. The GPU runs the same commands in the same order.
+ */
+export function encodeSplit(
+	device: GPUDevice,
+	steps: ({ copy: (enc: GPUCommandEncoder) => void } | { prog: Program })[],
+	parts: number
+): GPUCommandBuffer[] {
+	let total = 0;
+	for (const s of steps) if ('prog' in s) total += s.prog.ops.length;
+	const n = Math.max(1, Math.min(parts, total || 1));
+	const bounds = Array.from({ length: n + 1 }, (_, j) => Math.round((total * j) / n));
+	const out: GPUCommandBuffer[] = [];
+	let enc = device.createCommandEncoder();
+	let part = 0;
+	let at = 0; // dispatches encoded so far
+	for (const s of steps) {
+		if ('copy' in s) {
+			s.copy(enc);
+			continue;
+		}
+		const ops = s.prog.ops.length;
+		let i = 0;
+		while (i < ops) {
+			if (at === bounds[part + 1] && part + 1 < n) {
+				out.push(enc.finish());
+				enc = device.createCommandEncoder();
+				part++;
+			}
+			const end = Math.min(ops, i + (bounds[part + 1] - at));
+			const pass = enc.beginComputePass();
+			s.prog.encodeRange(pass, i, end);
+			pass.end();
+			at += end - i;
+			i = end;
+		}
+	}
+	out.push(enc.finish());
+	return out;
 }
 
 /** Where a 2-D f32 matrix lives: buffer, element offset of row 0, and row stride (elements). */

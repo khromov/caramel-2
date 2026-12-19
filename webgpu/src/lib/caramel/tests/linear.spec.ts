@@ -1,6 +1,6 @@
 /** Every linear-kernel path (baseline GEMV / tiled / split-K x bf16 / f32 / q8 / q4 / q4a / q3a, plus the fast safe Z2/Z3 kernels) vs a CPU reference. */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { defaultPerfOpts, Gpu, Program, refBuffer, refOffset, resolvePerfOpts, SlabPool, view, type BufRef } from '../gpu';
+import { defaultPerfOpts, encodeSplit, Gpu, Program, refBuffer, refOffset, resolvePerfOpts, SlabPool, view, WorkBudget, type BufRef } from '../gpu';
 import { Loader } from '../model';
 import { memorySource, openSafetensors } from '../safetensors';
 import { Ops, type Linear } from '../ops';
@@ -1111,5 +1111,101 @@ describe('q8Direct at M > 4: f32 instead of q1TiledF16WGSL', () => {
 			expect(lin.repack).toBeUndefined();
 			expect(await readRef(lin.w, N * K)).toEqual(bytes);
 		}
+	});
+});
+
+describe('vocoder f32 weights repacked in row blocks', () => {
+	// Vocoder.load stages large f32 weights in row blocks (whole tiles each) and repacks each block
+	// into its own part of the destination. That must give the bytes of one pass over the matrix.
+	for (const [N, K, kind] of [
+		[100, 64, 'f16_direct'],
+		[100, 64, 'f16_repack'],
+		[100, 64, 'f32_repack'],
+		[200, 128, 'f16_repack']
+	] as const) {
+		it(`${kind} N=${N} K=${K}: blocks of 32 and 64 rows equal one pass`, async (ctx) => {
+			if (kind !== 'f32_repack' && !gpu.f16) ctx.skip();
+			const tn = 4, wgX = 8, tileN = tn * wgX, nTiles = Math.ceil(N / tileN);
+			const elt = kind === 'f32_repack' ? 4 : 2;
+			const bytes = kind === 'f16_direct' ? N * K * 2 : nTiles * (K / 4) * tileN * 4 * elt;
+			const wf = rand(N * K, N + K);
+			const outs: Uint8Array[] = [];
+			const one = gpu.buffer(bytes);
+			const prog = new Program();
+			ops.repackVocoder(prog, gpu.upload(wf), one, N, K, kind, tn, wgX);
+			await prog.run(gpu);
+			outs.push(new Uint8Array(await gpu.read(one, bytes)));
+			for (const blockRows of [32, 64]) {
+				const dst = gpu.buffer(bytes + 512);
+				const at = 256; // a non-zero base offset, as for a slab item
+				const p = new Program();
+				for (let r0 = 0; r0 < N; r0 += blockRows) {
+					const n = Math.min(blockRows, N - r0);
+					const part = kind === 'f16_direct' ? n * K * 2 : Math.ceil(n / tileN) * (K / 4) * tileN * 4 * elt;
+					ops.repackVocoder(p, gpu.upload(wf.subarray(r0 * K, (r0 + n) * K)), { buffer: dst, offset: at + r0 * K * elt, size: part }, n, K, kind, tn, wgX);
+				}
+				await p.run(gpu);
+				outs.push(new Uint8Array(await gpu.read(dst, bytes, at)));
+			}
+			expect(outs[1]).toEqual(outs[0]);
+			expect(outs[2]).toEqual(outs[0]);
+		});
+	}
+});
+
+describe('programs split over several command buffers', () => {
+	it('encodeSplit runs the same dispatches in the same order (bitwise, with copies in place)', async () => {
+		// Two dependent linear chains: y1 = W1 x, y2 = W2 y1 (acc), a copy of y1 between them.
+		const K = 256, N = 256, M = 4;
+		const lin = (seed: number): Linear => ({ fmt: 'f32', N, K, w: gpu.upload(rand(N * K, seed)) });
+		const x = gpu.upload(rand(M * K, 3));
+		const run = async (parts: number) => {
+			const y1 = gpu.f32(M * N);
+			const y2 = gpu.upload(rand(M * N, 9));
+			const copy = gpu.f32(M * N);
+			const a = new Program();
+			const b = new Program();
+			const l1 = lin(1), l2 = lin(2), l3 = lin(3);
+			for (let i = 0; i < 5; i++) ops.linear(a, view(x, K), l1, view(y1, N), M, { acc: i > 0 });
+			ops.linear(b, view(y1, N), l2, view(y2, N), M, { acc: true });
+			ops.linear(b, view(y2, N), l3, view(y1, N), M, { acc: true });
+			const cmds = encodeSplit(
+				gpu.device,
+				[{ prog: a }, { copy: (e) => e.copyBufferToBuffer(y1, 0, copy, 0, M * N * 4) }, { prog: b }],
+				parts
+			);
+			expect(cmds.length).toBe(Math.min(parts, a.ops.length + b.ops.length));
+			for (const c of cmds) gpu.device.queue.submit([c]);
+			await gpu.device.queue.onSubmittedWorkDone();
+			return [await gpu.read(y1, M * N * 4), await gpu.read(y2, M * N * 4), await gpu.read(copy, M * N * 4)].map((r) => new Uint8Array(r));
+		};
+		const ref = await run(1);
+		for (const parts of [2, 3, 5, 7, 100]) expect(await run(parts)).toEqual(ref);
+	});
+
+	it('WorkBudget splits and paces by measured time', async () => {
+		const budget = new WorkBudget(gpu.device, 100);
+		expect(budget.parts('x')).toBe(1);
+		expect(budget.fit('x', 16)).toBe(16);
+		const p = new Program();
+		const l: Linear = { fmt: 'f32', N: 512, K: 512, w: gpu.upload(rand(512 * 512, 5)) };
+		const xb = gpu.upload(rand(32 * 512, 6));
+		const yb = gpu.f32(32 * 512);
+		for (let i = 0; i < 4; i++) ops.linear(p, view(xb, 512), l, view(yb, 512), 32, { acc: true });
+		// Not timed yet: counts as the whole budget, so a second submission waits for the first.
+		for (let i = 0; i < 3; i++) {
+			const enc = gpu.device.createCommandEncoder();
+			const pass = enc.beginComputePass();
+			p.encode(pass);
+			pass.end();
+			await budget.submit([enc.finish()], 'x');
+			expect(budget.queuedMs()).toBeLessThanOrEqual(budget.budgetMs);
+		}
+		await budget.drain();
+		expect(budget.queuedMs()).toBe(0);
+		const e = budget.estimate('x')!;
+		expect(e).toBeGreaterThan(0);
+		expect(budget.parts('x')).toBe(Math.max(1, Math.min(8, Math.ceil(e / 50))));
+		expect(budget.fit('x', 16)).toBe(Math.max(1, Math.min(16, Math.floor(50 / e))));
 	});
 });

@@ -4,7 +4,7 @@
   appearance, and the credit.
 -->
 <script lang="ts">
-	import { FORMAT_ORDER, FORMATS, STEPS, type Steps } from '../app/studio.svelte';
+	import { FORMAT_ORDER, FORMATS, LOW_MEMORY_NOTE, STEPS, type Steps } from '../app/studio.svelte';
 	import type { Chat, EnginePhase, ThreadApp } from './thread.svelte';
 	import FormatGlyph from './FormatGlyph.svelte';
 	import Icon from './Icon.svelte';
@@ -123,6 +123,9 @@
 				? 'Makes 4 takes in parallel and picks the cleanest. Plays once ready.'
 				: 'Off: single take. Streams live when your GPU keeps up.'}
 		</p>
+		{#if s.lowMemory}
+			<p class="muted">{LOW_MEMORY_NOTE} Best of 4 is much slower here and may run out of memory.</p>
+		{/if}
 		<label class="row">
 			<span>Pause between lines</span>
 			<select bind:value={s.gapMs}>
