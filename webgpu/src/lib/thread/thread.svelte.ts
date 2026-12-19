@@ -760,7 +760,11 @@ export class ThreadApp {
 		}
 	}
 
-	/** Restore a take's text, voice, tone, steps and seed (lock on, single take so it reproduces verbatim). */
+	/**
+	 * Restore a take's text, voice, tone, steps and seed (lock on, single take). A single-take original
+	 * comes back as it was; a best-of-N winner comes back close but not identical, because the fast q8
+	 * kernels round differently when they generate N candidates at once than one at a time.
+	 */
 	recreate(chat: Chat, t: LineTake) {
 		const s = this.s;
 		if (chat.kind !== 'library') chat.draft = t.text;
@@ -769,7 +773,8 @@ export class ThreadApp {
 		s.steps = t.steps;
 		s.bestOf = 1;
 		s.lockSeed(t.seed);
-		this.say(`Recreate: text, voice, tone, ${STEPS[t.steps].label} quality (single take) and seed ${t.seed} restored. Press Speak.`);
+		const close = (t.bestOf ?? 1) > 1 ? ` A best-of-${t.bestOf} take comes back close to the original, not identical.` : '';
+		this.say(`Recreate: text, voice, tone, ${STEPS[t.steps].label} quality (single take) and seed ${t.seed} restored. Press Speak.${close}`);
 	}
 
 	rememberCustom(text: string) {

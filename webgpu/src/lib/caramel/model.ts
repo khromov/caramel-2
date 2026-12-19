@@ -1,4 +1,4 @@
-import { Gpu, Program, UniformArena, cols, rows, view, type View } from './gpu';
+import { Gpu, Program, UniformArena, cols, rows, view, type Q8Mode, type View } from './gpu';
 import { guidanceSchedule, ropeTables, sinEmb, bf16ToF32, type ScheduleName } from './math';
 import { Ops, type Linear, type Pos, type Rope } from './ops';
 import { info, rawBytes, readF32, type SafeTensors } from './safetensors';
@@ -148,11 +148,22 @@ class Loader {
 		return b;
 	}
 
-	/** Linear from one or more [Ni, K] bf16 or pre-quantized tensors stacked along N, optional bias. */
-	async linear(names: string[], bias?: string, fmtOverride?: LinearQuant | LinearFmt): Promise<Linear> {
+	/**
+	 * Linear from one or more [Ni, K] bf16 or pre-quantized tensors stacked along N, optional bias.
+	 * `repack` asks for the sdot tile layout: it applies only to q8 weights with the default group of
+	 * 64 on GPUs with packed dot + subgroups, and is ignored for every other format.
+	 */
+	async linear(
+		names: string[],
+		bias?: string,
+		fmtOverride?: LinearQuant | LinearFmt,
+		repack?: { tn: number; wgX: number }
+	): Promise<Linear> {
 		this.checkAbort();
 		const infos = names.map((n) => info(this.st, n));
 		const pq = this.prequantMeta(names[0], infos[0].dtype);
+		const wantRepack = (fmt: QuantFmt, G: number, K: number) =>
+			fmt === 'q8' && G === 64 && !!repack && this.gpu.sdot && this.gpu.subgroups && K % 64 === 0;
 		let lin: Linear;
 		if (pq) {
 			const shapes = names.map((n, i) => {
@@ -170,9 +181,11 @@ class Loader {
 			}
 			const N = shapes.reduce((a, s) => a + s.N, 0);
 			const { wBytes, sBytes } = weightBytesFor(N, K, pq.fmt, pq.G);
-			const w = this.gpu.buffer(wBytes, names[0] + '.q');
-			const sc = this.gpu.buffer(sBytes, names[0] + '.s');
-			this.weightBytes += w.size + sc.size;
+			// With the sdot repack these uploads are staging: the repacked copy is what stays resident.
+			const doRepack = wantRepack(pq.fmt, pq.G, K);
+			const w = this.gpu.buffer(wBytes, names[0] + (doRepack ? '.q-raw' : '.q'));
+			const sc = this.gpu.buffer(sBytes, names[0] + (doRepack ? '.s-raw' : '.s'));
+			if (!doRepack) this.weightBytes += w.size + sc.size;
 			let wo = 0;
 			let so = 0;
 			for (let i = 0; i < names.length; i++) {
@@ -191,7 +204,14 @@ class Loader {
 				so += sb.byteLength;
 				this.tick(wb.byteLength + sb.byteLength, n);
 			}
-			lin = { fmt: pq.fmt, N, K, G: pq.G, w, scales: sc };
+			if (doRepack) {
+				const prog = new Program();
+				lin = this.repackQ8(prog, names[0], w, sc, N, K, repack!);
+				this.submit(prog);
+				if (this.stagingBytes >= 32 * MB) await this.drain();
+			} else {
+				lin = { fmt: pq.fmt, N, K, G: pq.G, w, scales: sc };
+			}
 		} else {
 			const lq: LinearQuant = fmtOverride
 				? typeof fmtOverride === 'string'
@@ -234,17 +254,18 @@ class Loader {
 					this.tick(bytes.byteLength, n);
 				}
 				const { wBytes, sBytes } = weightBytesFor(N, K, q, G);
-				const w = this.gpu.buffer(wBytes, names[0] + '.q');
-				const scales = this.gpu.buffer(sBytes, names[0] + '.s');
-				this.weightBytes += w.size + scales.size;
-				lin = { fmt: q, N, K, G, w, scales };
+				const doRepack = wantRepack(q, G, K);
+				const w = this.gpu.buffer(wBytes, names[0] + (doRepack ? '.q-raw' : '.q'));
+				const scales = this.gpu.buffer(sBytes, names[0] + (doRepack ? '.s-raw' : '.s'));
 				const prog = new Program();
-				this.ops.quantize(prog, src, lin.w, lin.scales!, N * K, q, G);
-				const enc = this.gpu.device.createCommandEncoder();
-				const pass = enc.beginComputePass();
-				prog.encode(pass);
-				pass.end();
-				this.gpu.device.queue.submit([enc.finish()]);
+				this.ops.quantize(prog, src, w, scales, N * K, q, G);
+				if (doRepack) {
+					lin = this.repackQ8(prog, names[0], w, scales, N, K, repack!);
+				} else {
+					this.weightBytes += w.size + scales.size;
+					lin = { fmt: q, N, K, G, w, scales };
+				}
+				this.submit(prog);
 				if (this.stagingBytes >= 32 * MB) await this.drain();
 			}
 		}
@@ -265,17 +286,58 @@ class Loader {
 		this.stagingBytes = 0;
 	}
 
-	async stack(prefix: string, cfg: StackCfg, kvh: number, eps: number, nLayers = cfg.num_layers): Promise<Stack> {
+	/**
+	 * Queue the sdot tile repack of raw q8 (G = 64) words + scales onto `prog`, after any quantize
+	 * pass already on it. The raw buffers become staging; the repacked pair is what stays resident.
+	 */
+	private repackQ8(
+		prog: Program,
+		name: string,
+		wRaw: GPUBuffer,
+		sRaw: GPUBuffer,
+		N: number,
+		K: number,
+		repack: { tn: number; wgX: number }
+	): Linear {
+		const tileN = repack.tn * repack.wgX;
+		const nTiles = Math.ceil(N / tileN);
+		const w = this.gpu.buffer(nTiles * (K / 16) * tileN * 16, name + '.qr');
+		const scales = this.gpu.buffer(nTiles * (K / 64) * tileN * 4, name + '.sr');
+		this.weightBytes += w.size + scales.size;
+		this.ops.repackQ8(prog, wRaw, sRaw, w, scales, N, K, repack.tn, repack.wgX);
+		this.staging.push(wRaw, sRaw);
+		this.stagingBytes += wRaw.size + sRaw.size;
+		return { fmt: 'q8', N, K, G: 64, w, scales, repack };
+	}
+
+	private submit(prog: Program): void {
+		const enc = this.gpu.device.createCommandEncoder();
+		const pass = enc.beginComputePass();
+		prog.encode(pass);
+		pass.end();
+		this.gpu.device.queue.submit([enc.finish()]);
+	}
+
+	async stack(
+		prefix: string,
+		cfg: StackCfg,
+		kvh: number,
+		eps: number,
+		nLayers = cfg.num_layers,
+		repackMode: 'none' | 'encoder' | 'decoder' = 'none'
+	): Promise<Stack> {
 		const layers: Layer[] = [];
+		const rep16 = repackMode !== 'none' ? { tn: 4, wgX: 16 } : undefined;
+		const repGu = repackMode === 'decoder' ? { tn: 4, wgX: 8 } : rep16;
 		for (let i = 0; i < nLayers; i++) {
 			const p = `${prefix}.layers.${i}`;
 			layers.push({
 				ln1: await this.f32(`${p}.input_layernorm.weight`),
 				ln2: await this.f32(`${p}.post_attention_layernorm.weight`),
-				qkv: await this.linear([`${p}.self_attn.q_proj.weight`, `${p}.self_attn.k_proj.weight`, `${p}.self_attn.v_proj.weight`]),
-				o: await this.linear([`${p}.self_attn.o_proj.weight`]),
-				gu: await this.linear([`${p}.mlp.gate_proj.weight`, `${p}.mlp.up_proj.weight`]),
-				down: await this.linear([`${p}.mlp.down_proj.weight`])
+				qkv: await this.linear([`${p}.self_attn.q_proj.weight`, `${p}.self_attn.k_proj.weight`, `${p}.self_attn.v_proj.weight`], undefined, undefined, rep16),
+				o: await this.linear([`${p}.self_attn.o_proj.weight`], undefined, undefined, rep16),
+				gu: await this.linear([`${p}.mlp.gate_proj.weight`, `${p}.mlp.up_proj.weight`], undefined, undefined, repGu),
+				down: await this.linear([`${p}.mlp.down_proj.weight`], undefined, undefined, rep16)
 			});
 		}
 		return {
@@ -349,18 +411,22 @@ export class AcousticModel {
 		format: WeightFormat = 'bf16',
 		progress?: LoadProgress,
 		signal?: AbortSignal,
-		policy?: QuantPolicy
+		policy?: QuantPolicy,
+		q8Mode: Q8Mode = ops.q8Mode
 	): Promise<AcousticModel> {
 		const effectivePolicy = policy ?? policyForFormat(format);
 		const m = new AcousticModel(gpu, ops, cfg, model, format, effectivePolicy);
 		const L = new Loader(gpu, ops, model, effectivePolicy, progress, signal);
 		const b = cfg.backbone;
 		const kvh = b.num_kv_heads;
+		// sdot tile repack for the encoder/decoder stacks. Loader.linear applies it only to layers that
+		// end up q8 (G = 64), so it covers uniform q8 and the q8 layers of the mixed presets alike.
+		const doSdotRepack = q8Mode === 'sdot' && gpu.sdot && gpu.subgroups;
 		try {
 			m.base = await L.stack('base_lm', b, kvh, b.rms_eps);
 			m.residual = await L.stack('residual_lm', b, kvh, b.rms_eps, b.residual_layers);
-			m.encoder = await L.stack('feat_encoder.encoder', cfg.encoder, kvh, b.rms_eps);
-			m.decoder = await L.stack('feat_decoder.estimator.decoder', cfg.flow, kvh, b.rms_eps);
+			m.encoder = await L.stack('feat_encoder.encoder', cfg.encoder, kvh, b.rms_eps, cfg.encoder.num_layers, doSdotRepack ? 'encoder' : 'none');
+			m.decoder = await L.stack('feat_decoder.estimator.decoder', cfg.flow, kvh, b.rms_eps, cfg.flow.num_layers, doSdotRepack ? 'decoder' : 'none');
 			// Small projections stay bf16 by default: they are a tiny share of the bytes.
 			const smallFmt = effectivePolicy.small ?? { fmt: 'bf16' as const };
 			const small = (names: string[], bias?: string) => L.linear(names, bias, smallFmt);
@@ -456,6 +522,7 @@ export class AcousticModel {
 			causal: boolean;
 			past: number;
 			normRows?: number;
+			pruneLast?: { start: number; count: number };
 			kv?: { caches: { k: GPUBuffer; v: GPUBuffer }[]; len: number; pos: Pos; S: number };
 		}
 	): void {
@@ -467,11 +534,47 @@ export class AcousticModel {
 		const hn = view(sc.hn, st.hidden);
 		const qkv = view(sc.qkv, qkvDim);
 		const attn = view(sc.attn, qDim);
+		let finalX = x;
+		let finalM = a.normRows ?? M;
 		for (let li = 0; li < st.layers.length; li++) {
 			const ly = st.layers[li];
 			ops.rmsnorm(prog, x, ly.ln1, hn, M, st.hidden, st.eps);
 			ops.linear(prog, hn, ly.qkv, qkv, M, { label: 'qkv' });
 			if (a.rope) ops.rope(prog, qkv, M, a.L, H + st.kvh, a.rope, a.ropePos);
+			const prune = a.pruneLast && !a.kv && li === st.layers.length - 1 ? a.pruneLast : null;
+			if (prune) {
+				const Mp = a.B * prune.count;
+				ops.attention(prog, {
+					qkv: { buf: qkv.buf, stride: qkv.stride, off: prune.start * qkv.stride },
+					out: attn,
+					scores: sc.scores,
+					B: a.B,
+					L: prune.count,
+					H,
+					kvh: st.kvh,
+					S: a.L,
+					causal: a.causal,
+					past: 0,
+					usePos: false,
+					qBatchStride: a.L * qkv.stride
+				});
+				const xp = view(sc.qkv, st.hidden);
+				ops.copy(
+					prog,
+					{ buf: x.buf, stride: a.L * x.stride, off: x.off + prune.start * x.stride },
+					{ buf: xp.buf, stride: prune.count * st.hidden, off: 0 },
+					a.B,
+					prune.count * st.hidden
+				);
+				ops.linear(prog, attn, ly.o, xp, Mp, { acc: true, label: 'o_proj' });
+				ops.rmsnorm(prog, xp, ly.ln2, hn, Mp, st.hidden, st.eps);
+				ops.linear(prog, hn, ly.gu, view(sc.gu, 2 * st.inter), Mp, { label: 'gate_up' });
+				ops.siluMul(prog, sc.gu, sc.act, Mp, st.inter);
+				ops.linear(prog, view(sc.act, st.inter), ly.down, xp, Mp, { acc: true, label: 'down' });
+				finalX = xp;
+				finalM = Mp;
+				break;
+			}
 			if (a.kv) {
 				const cache = a.kv.caches[li];
 				ops.kvWrite(prog, qkv, a.B, a.L, qDim, st.kvh, cache, a.kv.len, a.kv.pos);
@@ -491,7 +594,7 @@ export class AcousticModel {
 			ops.siluMul(prog, sc.gu, sc.act, M, st.inter);
 			ops.linear(prog, view(sc.act, st.inter), ly.down, x, M, { acc: true, label: 'down' });
 		}
-		ops.rmsnorm(prog, x, st.norm, out, a.normRows ?? M, st.hidden, st.eps);
+		ops.rmsnorm(prog, finalX, st.norm, out, finalM, st.hidden, st.eps);
 	}
 
 	/** Generation limits exactly as CaramelEngine._prepare_prefix computes them. */
@@ -523,6 +626,7 @@ export class Generator {
 	readonly cacheLen: number;
 	readonly steps: number;
 	readonly batchSize: number;
+	readonly l11Prune: boolean;
 	readonly maxPatches: number;
 	readonly baseCaches: { k: GPUBuffer; v: GPUBuffer }[];
 	readonly resCaches: { k: GPUBuffer; v: GPUBuffer }[];
@@ -543,7 +647,14 @@ export class Generator {
 	private ownedBufs: GPUBuffer[] = [];
 	private tablesReady = false;
 
-	constructor(m: AcousticModel, cacheLen: number, steps: number, scheduleName: ScheduleName = 'cosine125_180', batchSize = 1) {
+	constructor(
+		m: AcousticModel,
+		cacheLen: number,
+		steps: number,
+		scheduleName: ScheduleName = 'cosine125_180',
+		batchSize = 1,
+		l11Prune = true
+	) {
 		const g = m.gpu;
 		const c = m.cfg;
 		const b = c.backbone;
@@ -552,6 +663,7 @@ export class Generator {
 		this.cacheLen = cacheLen;
 		this.steps = steps;
 		this.batchSize = B;
+		this.l11Prune = l11Prune;
 		this.maxPatches = Math.min(4096, cacheLen);
 		this.arena = new UniformArena(g);
 		const track = (buf: GPUBuffer) => {
@@ -675,10 +787,21 @@ export class Generator {
 			ops.copy(prog, { buf: inTmp, stride: P * D, off: 0 }, { buf: seq, stride: SEQ * D, off: (3 + P) * D }, B, P * D);
 			ops.copy(prog, { buf: inTmp, stride: P * D, off: 0 }, { buf: seq, stride: SEQ * D, off: (B * SEQ + 3 + P) * D }, B, P * D);
 			m.recordStack(prog, m.decoder, seqV, view(normed, D), fsc, {
-				B: 2 * B, L: SEQ, rope: m.localRope, ropePos: 0, causal: false, past: 0
+				B: 2 * B,
+				L: SEQ,
+				rope: m.localRope,
+				ropePos: 0,
+				causal: false,
+				past: 0,
+				pruneLast: this.l11Prune ? { start: 3 + P, count: P } : undefined
 			});
-			ops.linear(prog, view(normed, D), m.est.outProj, view(vel, F), 2 * B * SEQ, { label: 'flow_out' });
-			ops.guidance(prog, vel, this.x, 3 + P, B * SEQ + 3 + P, w[j], dts[j], B, SEQ);
+			if (this.l11Prune) {
+				ops.linear(prog, view(normed, D), m.est.outProj, view(vel, F), 2 * B * P, { label: 'flow_out' });
+				ops.guidance(prog, vel, this.x, 0, B * P, w[j], dts[j], B, P);
+			} else {
+				ops.linear(prog, view(normed, D), m.est.outProj, view(vel, F), 2 * B * SEQ, { label: 'flow_out' });
+				ops.guidance(prog, vel, this.x, 3 + P, B * SEQ + 3 + P, w[j], dts[j], B, SEQ);
+			}
 		}
 		ops.copy(prog, view(this.x, 0), view(this.patches, 0), 1, B * P * F, { dm: B * P * F });
 		ops.copy(prog, view(this.x, 0), view(this.prefixCond, 0), 1, B * P * F);
@@ -695,10 +818,24 @@ export class Generator {
 		ops.linear(prog, view(this.x, F), m.enc.inProj, view(encInTmp, E), B * P, { label: 'enc_in' });
 		ops.copy(prog, { buf: encInTmp, stride: P * E, off: 0 }, { buf: encSeq, stride: (P + 1) * E, off: E }, B, P * E);
 		m.recordStack(prog, m.encoder, view(encSeq, E), view(encNorm, E), esc, {
-			B, L: P + 1, rope: m.localRope, ropePos: 0, causal: false, past: 0, normRows: B === 1 ? 1 : B * (P + 1)
+			B,
+			L: P + 1,
+			rope: m.localRope,
+			ropePos: 0,
+			causal: false,
+			past: 0,
+			normRows: B === 1 ? 1 : B * (P + 1),
+			pruneLast: this.l11Prune ? { start: 0, count: 1 } : undefined
 		});
 		const cat = track(g.f32(B * 2 * H, 'cat'));
-		ops.linear(prog, { buf: encNorm, stride: (P + 1) * E, off: 0 }, m.encToLm, cols(view(cat, 2 * H), H), B, { label: 'enc_to_lm' });
+		ops.linear(
+			prog,
+			{ buf: encNorm, stride: this.l11Prune ? E : (P + 1) * E, off: 0 },
+			m.encToLm,
+			cols(view(cat, 2 * H), H),
+			B,
+			{ label: 'enc_to_lm' }
+		);
 
 		const bx = track(g.f32(B * H, 'bx'));
 		const bnorm = track(g.f32(B * H, 'bnorm'));
