@@ -32,6 +32,14 @@ export interface PerfOpts {
 	vocMode?: VocMode;
 	q8Mode?: Q8Mode;
 	lowBit?: LowBitMode;
+	/**
+	 * Run q8 linears that would take q1TiledF16WGSL (q8Mode f16_sg, M > 4) on `q8F16EmuWGSL`, which
+	 * reproduces how Imagination PowerVR GPUs execute that kernel's f16 arithmetic, and keep the flow
+	 * decoder's q8 weights in its tile layout. Only for GPUs with shader-f16 and without subgroups;
+	 * the engine also runs a load-time bitwise self-test (`q8F16EmuSelfTest`) and turns it off when
+	 * the device does not match. Default: on for PowerVR (vendor `img-tec`).
+	 */
+	q8F16Emu?: boolean;
 	l11Prune?: boolean;
 	pipelineSync?: boolean;
 }
@@ -45,6 +53,9 @@ export interface GpuOptions extends PerfOpts {
 
 export function defaultPerfOpts(gpu: Gpu): Required<PerfOpts> {
 	const vendor = (gpu.info.vendor ?? '').toLowerCase();
+	// Imagination PowerVR (Pixel 10 Pro, D-Series: vendor 'img-tec'). The kernels gated on it were
+	// measured only there; every other GPU keeps the kernels it ran before.
+	const powervr = vendor.includes('img-tec') || vendor.includes('imagination');
 	return {
 		vocMode: gpu.f16 ? 'f16_repack' : 'f32_repack',
 		q8Mode:
@@ -54,6 +65,7 @@ export function defaultPerfOpts(gpu: Gpu): Required<PerfOpts> {
 					? 'f16_sg'
 					: 'baseline',
 		lowBit: defaultLowBit(vendor),
+		q8F16Emu: powervr && gpu.f16 && !gpu.subgroups,
 		l11Prune: true,
 		pipelineSync: true
 	};
@@ -79,11 +91,15 @@ function defaultLowBit(vendor: string): LowBitMode {
 export function resolvePerfOpts(gpu: Gpu, opts: PerfOpts = {}): Required<PerfOpts> {
 	const d = defaultPerfOpts(gpu);
 	const vocMode = opts.vocMode ?? d.vocMode;
-	const q8Mode = opts.q8Mode ?? d.q8Mode;
+	const q8Mode0 = opts.q8Mode ?? d.q8Mode;
+	const q8Mode = q8Mode0 === 'sdot' && !(gpu.sdot && gpu.subgroups) ? 'f16_sg' : q8Mode0;
 	return {
 		vocMode: vocMode === 'f16_repack' && !gpu.f16 ? 'f32_repack' : vocMode,
-		q8Mode: q8Mode === 'sdot' && !(gpu.sdot && gpu.subgroups) ? 'f16_sg' : q8Mode,
+		q8Mode,
 		lowBit: opts.lowBit ?? d.lowBit,
+		// q8F16EmuWGSL stands in for q1TiledF16WGSL with f16 math, which only f16_sg runs on a GPU
+		// without subgroups.
+		q8F16Emu: (opts.q8F16Emu ?? d.q8F16Emu) && gpu.f16 && !gpu.subgroups && q8Mode === 'f16_sg',
 		l11Prune: opts.l11Prune ?? d.l11Prune,
 		pipelineSync: opts.pipelineSync ?? d.pipelineSync
 	};
