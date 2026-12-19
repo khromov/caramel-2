@@ -350,6 +350,11 @@ export class VocoderStream {
 	readonly audio: GPUBuffer;
 	private state: GPUBuffer[] = [];
 	private progs = new Map<number, Map<GPUBuffer | null, Program>>();
+	/**
+	 * Uniforms of the programs that read a generator's patch buffer, one arena per buffer, so
+	 * forget() frees them with the programs. Programs without a source use the Ops arena.
+	 */
+	private srcArenas = new Map<GPUBuffer, UniformArena>();
 	private bufs: Record<string, GPUBuffer>;
 	private hist = new Map<string, GPUBuffer>();
 	private tails: GPUBuffer[] = [];
@@ -408,6 +413,8 @@ export class VocoderStream {
 
 	destroy(): void {
 		this.staging.destroy();
+		for (const a of this.srcArenas.values()) a.destroy();
+		this.srcArenas.clear();
 	}
 
 	/** Chunks (of maxFrames latent frames) per command buffer and map in `begin`. */
@@ -474,9 +481,11 @@ export class VocoderStream {
 		};
 	}
 
-	/** Drop the programs that read latents from `src` (a generator's patch buffer that is going away). */
+	/** Drop the programs that read latents from `src` (a generator's patch buffer that is going away), and their uniforms. */
 	forget(src: GPUBuffer): void {
 		for (const bySrc of this.progs.values()) bySrc.delete(src);
+		this.srcArenas.get(src)?.destroy();
+		this.srcArenas.delete(src);
 	}
 
 	/** Zero the convolution history (start of a new utterance). */
@@ -495,7 +504,13 @@ export class VocoderStream {
 		if (!bySrc) this.progs.set(frames, (bySrc = new Map()));
 		let p = bySrc.get(src ?? null);
 		if (!p) {
-			p = this.record(frames, src);
+			if (src) {
+				let arena = this.srcArenas.get(src);
+				if (!arena) this.srcArenas.set(src, (arena = new UniformArena(this.voc.gpu)));
+				p = this.voc.ops.withArena(arena, () => this.record(frames, src));
+			} else {
+				p = this.record(frames, src);
+			}
 			bySrc.set(src ?? null, p);
 		}
 		return p;
