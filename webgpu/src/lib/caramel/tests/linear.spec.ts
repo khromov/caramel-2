@@ -173,6 +173,7 @@ describe('fast safe Z2/Z3 kernels', () => {
 			q8Mode: 'f16_sg',
 			lowBit: 'direct',
 			q8F16Emu: false,
+			bf16Direct: false,
 			l11Prune: true,
 			pipelineSync: true
 		});
@@ -181,6 +182,7 @@ describe('fast safe Z2/Z3 kernels', () => {
 			q8Mode: 'sdot',
 			lowBit: 'direct',
 			q8F16Emu: false,
+			bf16Direct: false,
 			l11Prune: true,
 			pipelineSync: true
 		});
@@ -192,13 +194,14 @@ describe('fast safe Z2/Z3 kernels', () => {
 			q8Mode: 'baseline',
 			lowBit: 'direct',
 			q8F16Emu: false,
+			bf16Direct: false,
 			l11Prune: true,
 			pipelineSync: true
 		});
 		// PowerVR (Pixel 10 Pro: 32..128-wide subgroups, so none enabled) takes the q1TiledF16WGSL replacement.
 		const dev = (overrides: Partial<Gpu>) => ({ f16: false, subgroups: false, subgroupSize: 0, sdot: false, info: { vendor: '' }, ...overrides }) as Gpu;
 		const pvr = dev({ f16: true, subgroups: false, sdot: true, info: { vendor: 'img-tec' } as GPUAdapterInfo });
-		expect(defaultPerfOpts(pvr)).toMatchObject({ q8Mode: 'f16_sg', q8F16Emu: true });
+		expect(defaultPerfOpts(pvr)).toMatchObject({ q8Mode: 'f16_sg', q8F16Emu: true, bf16Direct: true });
 		expect(resolvePerfOpts(pvr).q8F16Emu).toBe(true);
 		expect(resolvePerfOpts(pvr, { q8F16Emu: false }).q8F16Emu).toBe(false);
 		// Never without shader-f16 or with subgroups, and never for another numeric q8 path.
@@ -208,6 +211,8 @@ describe('fast safe Z2/Z3 kernels', () => {
 		// Other vendors only when asked for.
 		const apple = dev({ f16: true, info: { vendor: 'apple' } as GPUAdapterInfo });
 		expect(resolvePerfOpts(apple).q8F16Emu).toBe(false);
+		expect(resolvePerfOpts(apple).bf16Direct).toBe(false);
+		expect(resolvePerfOpts(apple, { bf16Direct: true }).bf16Direct).toBe(true);
 		expect(resolvePerfOpts(apple, { q8F16Emu: true }).q8F16Emu).toBe(true);
 	});
 
@@ -220,6 +225,7 @@ describe('fast safe Z2/Z3 kernels', () => {
 			q8Mode: 'baseline',
 			lowBit: 'direct',
 			q8F16Emu: false,
+			bf16Direct: false,
 			l11Prune: false,
 			pipelineSync: true
 		});
@@ -1024,4 +1030,63 @@ describe('q8F16EmuWGSL (PowerVR replacement for q1TiledF16WGSL)', () => {
 			}
 		}
 	});
+});
+
+describe('directF32WGSL (bf16Direct) is bit-identical to tiledWGSL', () => {
+	// label, M, N, K, x stride pad, x offset: AR (M = 2..4), encoder / pruned flow (M = 5..32), flow
+	// (M = 88), vocoder (M = 15360, K = 32), split-K, partial tiles, strided and unaligned views.
+	const shapes: [string, number, number, number, number, number][] = [
+		['M=2 split-K', 2, 256, 2048, 0, 0],
+		['M=4', 4, 320, 512, 0, 0],
+		['M=4 split-K', 4, 192, 1536, 0, 0],
+		['M=5', 5, 256, 1024, 0, 0],
+		['M=20 wide', 20, 4096, 256, 0, 0],
+		['M=22 split-K', 22, 128, 2048, 0, 0],
+		['M=22 partial N', 22, 100, 512, 0, 0],
+		['M=88', 88, 1024, 512, 0, 0],
+		['M=88 partial N', 88, 96, 1024, 0, 0],
+		['M=1500 K=32', 1500, 32, 32, 0, 0],
+		['M=4 strided x', 4, 256, 512, 64, 32],
+		['M=20 strided x split-K', 20, 128, 1024, 32, 4],
+		['M=4 unaligned x (tiledWGSL)', 4, 128, 256, 1, 3]
+	];
+	const epilogues = [
+		{ label: 'bias+silu+acc', bias: true, act: 'silu' as const, acc: true },
+		{ label: 'plain', bias: false, act: 'none' as const, acc: false },
+		{ label: 'bias+fsq', bias: true, act: 'fsq' as const, acc: false }
+	];
+	let tiledOps: Ops;
+	let directOps: Ops;
+	beforeAll(() => {
+		tiledOps = new Ops(gpu, {});
+		directOps = new Ops(gpu, { bf16Direct: true });
+	});
+	afterAll(() => {
+		tiledOps?.destroy();
+		directOps?.destroy();
+	});
+	for (const ep of epilogues) {
+		const sh = ep.label === 'bias+silu+acc' ? shapes : shapes.filter(([l]) => ['M=4', 'M=22 split-K', 'M=88', 'M=4 strided x'].includes(l));
+		it.each(sh)(`bf16 ${ep.label} %s`, async (_l, M, N, K, pad, xo) => {
+			const lin: Linear = { fmt: 'bf16', N, K, w: gpu.upload(toBf16(rand(N * K, N + K))) };
+			if (ep.bias) lin.bias = gpu.upload(rand(N, 77));
+			const xs = K + pad;
+			const x = gpu.upload(rand(M * xs + xo, M * 5 + 1));
+			const y0 = rand(M * N, 3);
+			const outs: Float32Array[] = [];
+			const kernels: GPUComputePipeline[][] = [];
+			for (const o of [tiledOps, directOps]) {
+				const y = gpu.upload(y0);
+				const prog = new Program();
+				o.linear(prog, { buf: x, stride: xs, off: xo }, lin, view(y, N), M, { act: ep.act, acc: ep.acc, fsqScale: 9 });
+				await prog.run(gpu);
+				outs.push(await gpu.readF32(y, M * N));
+				kernels.push(prog.ops.map((d) => d.pipeline));
+			}
+			expect(sameBits(outs[1], outs[0])).toBe(0);
+			// The direct kernel really ran (except for the unaligned view, which keeps tiledWGSL).
+			const samePipelines = kernels[1].length === kernels[0].length && kernels[1].every((p, i) => p === kernels[0][i]);
+			expect(samePipelines).toBe(pad % 4 !== 0 || xo % 4 !== 0);
+		});
+	}
 });

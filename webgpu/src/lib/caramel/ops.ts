@@ -52,6 +52,8 @@ export class Ops {
 	readonly lowBit: LowBitMode;
 	/** q8 linears that would run q1TiledF16WGSL run q8F16EmuWGSL instead (PowerVR; see PerfOpts.q8F16Emu). */
 	readonly q8F16Emu: boolean;
+	/** bf16 linears that would run tiledWGSL run directF32WGSL instead (bit-identical; see PerfOpts.bf16Direct). */
+	readonly bf16Direct: boolean;
 	/** Fuse rmsnorm / siluMul with the SDOT activation quantiser (bit-identical; see normLinear). */
 	fuseQuantX = true;
 	/** Tuning knobs for the skinny linear kernel (rows per thread by M). */
@@ -79,6 +81,7 @@ export class Ops {
 		this.q8Mode = perf.q8Mode ?? 'baseline';
 		this.lowBit = perf.lowBit ?? 'tiled';
 		this.q8F16Emu = perf.q8F16Emu ?? false;
+		this.bf16Direct = perf.bf16Direct ?? false;
 	}
 
 	destroy(): void {
@@ -378,6 +381,7 @@ export class Ops {
 
 		// ---- Baseline path (bf16 / q4 / f32<=32 / q8 baseline) ----
 		const baseFmt = lin.fmt as K.WFmt;
+		if (M >= 2 && this.directF32(prog, x, lin, y, M, act, acc, label, o.fsqScale)) return;
 		if (M >= 2) {
 			this.tiled(prog, x, lin, baseFmt, y, M, act, acc, label, o.fsqScale);
 			return;
@@ -442,6 +446,35 @@ export class Ops {
 		const b: (GPUBuffer | GPUBufferBinding)[] = [u, x.buf, lin.w, part ?? y.buf, lin.scales!];
 		if (lin.bias && !split) b.push(lin.bias);
 		this.d(prog, code, label, b, [ceil(lin.N, tn * wgX), ceil(M, tm * wgY), splits]);
+		if (part) {
+			const ur = this.arena.alloc([M, lin.N, splits, y.stride, y.off, 0, 0, 0]);
+			const rb: (GPUBuffer | GPUBufferBinding)[] = [ur, part, y.buf];
+			if (lin.bias) rb.push(lin.bias);
+			this.d(prog, K.splitReduceWGSL({ bias: !!lin.bias, act, acc, fsqScale }), `${label} reduce`, rb, [ceil(lin.N, 256), M, 1]);
+		}
+		return true;
+	}
+
+	/**
+	 * A linear that would take tiledWGSL, on `directF32WGSL` when its PerfOpts option is on (bf16Direct):
+	 * the same split-K (Ops.tileShape), partial sums, reduce and epilogue, so the output bits match
+	 * tiledWGSL's. Returns false when it does not apply (then tiledWGSL runs). Tile shapes measured on
+	 * the Pixel 10 Pro (PowerVR).
+	 */
+	private directF32(prog: Program, x: View, lin: Linear, y: View, M: number, act: K.Act, acc: boolean, label: string, fsqScale?: number): boolean {
+		if (lin.fmt !== 'bf16' || !this.bf16Direct) return false;
+		if (x.stride % 4 || x.off % 4 || lin.K % 32) return false;
+		const maxWg = this.gpu.device.limits.maxComputeWorkgroupStorageSize;
+		const { splits, kPer } = Ops.tileShape(M, lin.N, lin.K, this.targetWgs, maxWg);
+		const split = splits > 1;
+		const part = split ? this.ensurePart(splits * M * lin.N, label) : null;
+		const sh = M <= 4 ? { tm: M, tn: 2, wgX: 16, wgY: 1 } : { tm: 8, tn: 2, wgX: 16, wgY: 2 };
+		const code = KF.directF32WGSL({ fmt: lin.fmt, G: lin.G ?? 64, ...sh, split, bias: !!lin.bias, act, acc, fsqScale });
+		const u = this.arena.alloc([M, lin.N, lin.K, x.stride, x.off, y.stride, y.off, kPer]);
+		const b: (GPUBuffer | GPUBufferBinding)[] = [u, x.buf, lin.w, part ?? y.buf];
+		if (lin.scales) b.push(lin.scales);
+		if (lin.bias && !split) b.push(lin.bias);
+		this.d(prog, code, label, b, [ceil(lin.N, sh.tn * sh.wgX), ceil(M, sh.tm * sh.wgY), splits]);
 		if (part) {
 			const ur = this.arena.alloc([M, lin.N, splits, y.stride, y.off, 0, 0, 0]);
 			const rb: (GPUBuffer | GPUBufferBinding)[] = [ur, part, y.buf];

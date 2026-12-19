@@ -40,6 +40,12 @@ export interface PerfOpts {
 	 * the device does not match. Default: on for PowerVR (vendor `img-tec`).
 	 */
 	q8F16Emu?: boolean;
+	/**
+	 * Run bf16 linears that would take tiledWGSL (M >= 2) on `directF32WGSL`: the same arithmetic in
+	 * the same order (bit-identical), without workgroup memory. Default: on for PowerVR only (measured
+	 * 2-9x faster there; on Apple M3 it was 0.83-1.02x at M = 22 / 88).
+	 */
+	bf16Direct?: boolean;
 	l11Prune?: boolean;
 	pipelineSync?: boolean;
 }
@@ -66,6 +72,7 @@ export function defaultPerfOpts(gpu: Gpu): Required<PerfOpts> {
 					: 'baseline',
 		lowBit: defaultLowBit(vendor),
 		q8F16Emu: powervr && gpu.f16 && !gpu.subgroups,
+		bf16Direct: powervr,
 		l11Prune: true,
 		pipelineSync: true
 	};
@@ -100,6 +107,7 @@ export function resolvePerfOpts(gpu: Gpu, opts: PerfOpts = {}): Required<PerfOpt
 		// q8F16EmuWGSL stands in for q1TiledF16WGSL with f16 math, which only f16_sg runs on a GPU
 		// without subgroups.
 		q8F16Emu: (opts.q8F16Emu ?? d.q8F16Emu) && gpu.f16 && !gpu.subgroups && q8Mode === 'f16_sg',
+		bf16Direct: opts.bf16Direct ?? d.bf16Direct,
 		l11Prune: opts.l11Prune ?? d.l11Prune,
 		pipelineSync: opts.pipelineSync ?? d.pipelineSync
 	};

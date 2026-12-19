@@ -1441,3 +1441,93 @@ export function repackQ8Cpu(words: Uint32Array, scales: Float32Array, N: number,
 	}
 	return { w, s };
 }
+
+// ============================================================================
+// Direct (barrier-free) bf16 / q8 GEMM, bit-identical to tiledWGSL
+// ============================================================================
+
+/**
+ * bf16 or q8 GEMM, Y[M, N] (+)= act(X W^T + b), without workgroup memory or barriers, computing
+ * every output with exactly the arithmetic of `tiledWGSL` (kernels.ts): each weight is decoded as
+ * tiledWGSL does (bf16: the bits shifted into an f32; q8: `f32(q) * scale`), each output
+ * accumulates `acc = fma(x, w, acc)` from 0 in ascending K order over the same split-K range
+ * [z * kPer, z * kPer + kPer), and the epilogue (bias, act, acc) or the split-K partial store is the
+ * same. Only the work assignment differs: each thread computes `tm` rows x `tn` columns, column j
+ * of thread lid.x being n = wid.x * tn * wgX + j * wgX + lid.x, reading row-major weights.
+ * X must be 4-aligned (stride and offset); rows past M are clamped on load and never stored.
+ */
+export function directF32WGSL(o: {
+	fmt: 'bf16' | 'q8';
+	G: number;
+	tm: number;
+	tn: number;
+	wgX: number;
+	wgY: number;
+	split: boolean;
+	bias: boolean;
+	act: Act;
+	acc: boolean;
+	fsqScale?: number;
+}): string {
+	const { fmt, G, tm, tn, wgX, wgY, split } = o;
+	const q8 = fmt === 'q8';
+	const accs: string[] = [];
+	for (let m = 0; m < tm; m++) for (let j = 0; j < tn; j++) accs.push(`var a${m}_${j} = 0.0;`);
+	const decl: string[] = [];
+	for (let j = 0; j < tn; j++) decl.push(`let n${j} = nb + ${j * wgX}u;`, `let nr${j} = min(n${j}, p.N - 1u);`);
+	for (let m = 0; m < tm; m++) decl.push(`let xr${m} = min(m0 + ${m}u, p.M - 1u) * xsV + xoV;`);
+	const body: string[] = [];
+	for (let j = 0; j < tn; j++) body.push(q8 ? `let u${j} = W[nr${j} * KW + k4]; let sc${j} = S[nr${j} * nG + (k4 * 4u) / G];` : `let u${j} = W[nr${j} * KW + k4];`);
+	for (let m = 0; m < tm; m++) body.push(`let x${m} = X[xr${m} + k4];`);
+	const dq = (j: number, e: number) =>
+		q8
+			? [`f32(i32(u${j} << 24u) >> 24u)`, `f32(i32(u${j} << 16u) >> 24u)`, `f32(i32(u${j} << 8u) >> 24u)`, `f32(i32(u${j}) >> 24u)`][e] + ` * sc${j}`
+			: [`bitcast<f32>(u${j}.x << 16u)`, `bitcast<f32>(u${j}.x & 0xffff0000u)`, `bitcast<f32>(u${j}.y << 16u)`, `bitcast<f32>(u${j}.y & 0xffff0000u)`][e];
+	for (let e = 0; e < 4; e++) {
+		for (let j = 0; j < tn; j++) body.push(`let w${j}_${e} = ${dq(j, e)};`);
+		for (let m = 0; m < tm; m++) for (let j = 0; j < tn; j++) body.push(`a${m}_${j} = fma(x${m}[${e}], w${j}_${e}, a${m}_${j});`);
+	}
+	const stores: string[] = [];
+	for (let m = 0; m < tm; m++)
+		for (let j = 0; j < tn; j++) {
+			const st = split
+				? `PART[(wid.z * p.M + m0 + ${m}u) * p.N + n${j}] = a${m}_${j};`
+				: `let n = n${j};
+      var v = a${m}_${j}${o.bias ? ' + B[n]' : ''};
+      ${actExpr(o.act, o.fsqScale)}
+      let yi = (m0 + ${m}u) * p.ys + p.yo + n;
+      ${o.acc ? 'Y[yi] = Y[yi] + v;' : 'Y[yi] = v;'}`;
+			stores.push(`if (m0 + ${m}u < p.M && n${j} < p.N) {
+      ${st}
+    }`);
+		}
+	return /* wgsl */ `
+struct P { M: u32, N: u32, K: u32, xs: u32, xo: u32, ys: u32, yo: u32, kPer: u32 }
+@group(0) @binding(0) var<uniform> p: P;
+@group(0) @binding(1) var<storage, read> X: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> W: array<${q8 ? 'u32' : 'vec2<u32>'}>;
+@group(0) @binding(3) var<storage, read_write> ${split ? 'PART' : 'Y'}: array<f32>;
+${q8 ? '@group(0) @binding(4) var<storage, read> S: array<f32>;' : ''}
+${o.bias && !split ? `@group(0) @binding(${q8 ? 5 : 4}) var<storage, read> B: array<f32>;` : ''}
+${TANH}
+${SILU}
+${q8 ? `const G = ${G}u;` : ''}
+
+@compute @workgroup_size(${wgX}, ${wgY})
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+  let nb = wid.x * ${tn * wgX}u + lid.x;
+  let m0 = (wid.y * ${wgY}u + lid.y) * ${tm}u;
+  let kBeg = wid.z * p.kPer;
+  let kEnd = min(p.K, kBeg + p.kPer);
+  let KW = p.K / 4u;
+  ${q8 ? 'let nG = p.K / G;' : ''}
+  let xsV = p.xs / 4u;
+  let xoV = p.xo / 4u;
+  ${decl.join('\n  ')}
+  ${accs.join('\n  ')}
+  for (var k4 = kBeg / 4u; k4 < kEnd / 4u; k4++) {
+    ${body.join('\n    ')}
+  }
+  ${stores.join('\n  ')}
+}`;
+}
