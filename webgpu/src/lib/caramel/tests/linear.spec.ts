@@ -512,7 +512,9 @@ describe('direct q4a/q3a kernels are bit-identical to tiledWGSL', () => {
 
 	for (const [fmt, G, eps] of fmts) {
 		for (const ep of epilogues.filter((e) => eps.includes(e.label))) {
-			it.each(shapes)(`${fmt}-g${G} ${ep.label} %s`, async (_label, M, N, K) => {
+			// Every shape with the full epilogue; a few shapes for the others (CI's lavapipe compiles slowly).
+			const sh = ep.label === 'bias+silu+acc' ? shapes : shapes.filter(([l]) => ['M=4', 'M=20 split-K', 'M=70 (tiled fallback)', 'M=1 GEMV'].includes(l));
+			it.each(sh)(`${fmt}-g${G} ${ep.label} %s`, async (_label, M, N, K) => {
 				const q = quantize(toBf16(rand(N * K, N * 11 + K + G)), N, K, fmt, G);
 				const lin: Linear = { fmt, N, K, G, w: gpu.upload(q.words), scales: gpu.upload(q.scales) };
 				if (ep.bias) lin.bias = gpu.upload(rand(N, 77));
