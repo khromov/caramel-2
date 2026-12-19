@@ -6,6 +6,13 @@
 
 export type Grid = [number, number, number];
 
+/** A whole buffer, or a sub-range of one (weights packed into a shared slab; see SlabPool). */
+export type BufRef = GPUBuffer | GPUBufferBinding;
+
+export const refBuffer = (r: BufRef): GPUBuffer => ('buffer' in r ? r.buffer : r);
+export const refOffset = (r: BufRef): number => ('buffer' in r ? (r.offset ?? 0) : 0);
+export const refSize = (r: BufRef): number => ('buffer' in r ? (r.size ?? r.buffer.size - (r.offset ?? 0)) : r.size);
+
 export interface Dispatch {
 	pipeline: GPUComputePipeline;
 	bindGroup: GPUBindGroup;
@@ -221,7 +228,7 @@ export class Gpu {
 		return b;
 	}
 
-	write(buf: GPUBuffer, offsetBytes: number, data: ArrayBufferView): void {
+	write(buf: BufRef, offsetBytes: number, data: ArrayBufferView): void {
 		// writeBuffer needs a 4-byte multiple; pad the tail if necessary.
 		let bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
 		if (bytes.byteLength % 4 !== 0) {
@@ -229,7 +236,7 @@ export class Gpu {
 			padded.set(bytes);
 			bytes = padded;
 		}
-		this.device.queue.writeBuffer(buf, offsetBytes, bytes);
+		this.device.queue.writeBuffer(refBuffer(buf), refOffset(buf) + offsetBytes, bytes);
 	}
 
 	async read(buf: GPUBuffer, bytes = buf.size, offset = 0): Promise<ArrayBuffer> {
@@ -271,6 +278,110 @@ export class Gpu {
 		this.owned.clear();
 		this._liveBytes = 0;
 		this.device.destroy();
+	}
+}
+
+/**
+ * Packs long-lived buffers (weights) into shared 8 MiB "slab" buffers.
+ *
+ * Dawn's Vulkan backend sub-allocates every buffer smaller than 4 MiB from a buddy allocator.
+ * That rounds each one up to a power of two (a 2.1 MiB weight occupies 4 MiB; measured on a
+ * Mali-G57), and the blocks of freed buffers stay with the device for reuse. Slabs are 8 MiB, so
+ * Dawn gives each its own exact allocation, and items sit back to back in them at 256-byte
+ * aligned offsets (the binding-offset alignment). Items of 4 MiB or more get their own buffer as
+ * before. An item's bytes and its binding size are the same as with a buffer of its own; only
+ * where the bytes live changes, so kernels compute exactly the same thing.
+ *
+ * Items are never freed one at a time: slabs belong to the Gpu and go with Gpu.destroy().
+ */
+export class SlabPool {
+	static readonly SLAB = 8 * 1024 * 1024;
+	/** Dawn's Vulkan backend gives buffers of at least this size their own allocation. */
+	static readonly DEDICATED = 4 * 1024 * 1024;
+	private gpu: Gpu;
+	private label: string;
+	private slabs: { buf: GPUBuffer; used: number }[] = [];
+
+	constructor(gpu: Gpu, label = 'slab') {
+		this.gpu = gpu;
+		this.label = label;
+	}
+
+	alloc(bytes: number, label = 'buf'): BufRef {
+		const size = Math.max(16, Math.ceil(bytes / 16) * 16);
+		if (size >= SlabPool.DEDICATED) return this.gpu.buffer(size, label);
+		// 256-byte items measured no slower than 64 KiB-aligned ones on a Mali-G57.
+		const align = Math.max(16, this.gpu.device.limits.minStorageBufferOffsetAlignment ?? 256);
+		const at = (s: { used: number }) => Math.ceil(s.used / align) * align;
+		let slab = this.slabs.find((s) => at(s) + size <= s.buf.size);
+		if (!slab) {
+			slab = { buf: this.gpu.buffer(SlabPool.SLAB, `${this.label}${this.slabs.length}`), used: 0 };
+			this.slabs.push(slab);
+		}
+		const offset = at(slab);
+		slab.used = offset + size;
+		return { buffer: slab.buf, offset, size };
+	}
+}
+
+/**
+ * Load-time staging (weights uploaded only to be repacked or quantised on the GPU) below Dawn's
+ * sub-allocation threshold, placed back to back in one 8 MiB buffer.
+ *
+ * As separate buffers these would be sub-allocated, and Dawn keeps freed sub-allocation blocks
+ * for the rest of the device's life, so the staging high-water mark stayed resident after loading.
+ * The ring is one exact allocation that goes back to the system when released. A group of items
+ * read by one program must fit without wrapping: call `fits` first and drain (wait for the queue,
+ * then `reset`) when it does not. Items of 4 MiB or more do not belong here.
+ */
+export class StagingRing {
+	static readonly SIZE = 8 * 1024 * 1024;
+	private gpu: Gpu;
+	private buf: GPUBuffer | null = null;
+	private used = 0;
+
+	constructor(gpu: Gpu) {
+		this.gpu = gpu;
+	}
+
+	private align(): number {
+		return Math.max(16, this.gpu.device.limits.minStorageBufferOffsetAlignment ?? 256);
+	}
+
+	/** True when an upload of `bytes` should get its own buffer instead (Dawn allocates those exactly). */
+	static dedicated(bytes: number): boolean {
+		return Math.max(16, Math.ceil(bytes / 16) * 16) >= SlabPool.DEDICATED;
+	}
+
+	/** True when items of these sizes (dedicated ones skipped) fit after the current contents. */
+	fits(sizes: number[]): boolean {
+		const a = this.align();
+		let at = this.used;
+		for (const s of sizes) {
+			if (StagingRing.dedicated(s)) continue;
+			at = Math.ceil(at / a) * a + Math.max(16, Math.ceil(s / 16) * 16);
+		}
+		return at <= StagingRing.SIZE;
+	}
+
+	alloc(bytes: number): GPUBufferBinding {
+		const size = Math.max(16, Math.ceil(bytes / 16) * 16);
+		const offset = Math.ceil(this.used / this.align()) * this.align();
+		if (offset + size > StagingRing.SIZE) throw new Error('staging ring overflow: call fits() and drain first');
+		if (!this.buf) this.buf = this.gpu.buffer(StagingRing.SIZE, 'staging-ring');
+		this.used = offset + size;
+		return { buffer: this.buf, offset, size };
+	}
+
+	/** Reuse the space. Only once no queued or recorded work still reads the contents. */
+	reset(): void {
+		this.used = 0;
+	}
+
+	release(): void {
+		if (this.buf) this.gpu.release(this.buf);
+		this.buf = null;
+		this.used = 0;
 	}
 }
 
