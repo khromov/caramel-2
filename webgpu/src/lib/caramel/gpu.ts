@@ -333,6 +333,9 @@ export class SlabPool {
  * The ring is one exact allocation that goes back to the system when released. A group of items
  * read by one program must fit without wrapping: call `fits` first and drain (wait for the queue,
  * then `reset`) when it does not. Items of 4 MiB or more do not belong here.
+ *
+ * Only data the GPU reads goes here (filled with writeBuffer). A dispatch that read one item and
+ * wrote another would bind this buffer read-only and writable at once, which WebGPU rejects.
  */
 export class StagingRing {
 	static readonly SIZE = 8 * 1024 * 1024;

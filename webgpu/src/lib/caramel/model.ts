@@ -100,8 +100,8 @@ export function isQuantizedLinear(name: string): boolean {
 	return QUANT_NAMES.has(name) || QUANT_SUFFIXES.some((s) => name.endsWith(s));
 }
 
-/** Loads checkpoint tensors into GPU buffers, fusing q/k/v and gate/up like load_checkpoint. */
-class Loader {
+/** Loads checkpoint tensors into GPU buffers, fusing q/k/v and gate/up like load_checkpoint. Exported for tests. */
+export class Loader {
 	private gpu: Gpu;
 	private ops: Ops;
 	/** Staging uploads of 4 MiB or more (their own buffers), freed once the queue drains. */
@@ -287,9 +287,10 @@ class Loader {
 				const { wBytes, sBytes } = weightBytesFor(N, K, q, G);
 				const doRepack = wantRepack(q, G, K);
 				const doLowBit = wantLowBit(q, G, K);
-				// Raw words that get repacked are staging too; the rest stay resident in slabs.
+				// Raw words that get repacked are staging too, in buffers of their own: the quantise pass
+				// writes them while it reads `src` from the ring (see StagingRing). The rest stay in slabs.
 				const raw = doRepack || doLowBit;
-				await this.reserve(raw ? [N * K * 2, wBytes, sBytes] : [N * K * 2]);
+				await this.reserve([N * K * 2]);
 				const src = this.stage(N * K * 2, 'q-staging');
 				let off = 0;
 				for (const n of names) {
@@ -298,8 +299,8 @@ class Loader {
 					off += bytes.byteLength;
 					this.tick(bytes.byteLength, n);
 				}
-				const w = raw ? this.stage(wBytes, names[0] + '.q-raw') : this.pool.alloc(wBytes, names[0] + '.q');
-				const scales = raw ? this.stage(sBytes, names[0] + '.s-raw') : this.pool.alloc(sBytes, names[0] + '.s');
+				const w = raw ? this.stage(wBytes, names[0] + '.q-raw', true) : this.pool.alloc(wBytes, names[0] + '.q');
+				const scales = raw ? this.stage(sBytes, names[0] + '.s-raw', true) : this.pool.alloc(sBytes, names[0] + '.s');
 				const prog = new Program();
 				this.ops.quantize(prog, src, w, scales, N * K, q, G);
 				if (doRepack) {
@@ -328,9 +329,13 @@ class Loader {
 		if (!this.ring.fits(sizes)) await this.drain();
 	}
 
-	/** A staging upload: in the ring below 4 MiB, else a buffer of its own; both freed by drain(). */
-	private stage(bytes: number, label: string): BufRef {
-		if (!StagingRing.dedicated(bytes)) {
+	/**
+	 * A staging buffer, freed by drain(): in the ring when it is under 4 MiB and only ever read by
+	 * the GPU, else a buffer of its own. `gpuWrites` marks one a dispatch writes (a quantise output):
+	 * the ring must never be bound writable, since the same dispatch reads its other inputs from it.
+	 */
+	private stage(bytes: number, label: string, gpuWrites = false): BufRef {
+		if (!gpuWrites && !StagingRing.dedicated(bytes)) {
 			const b = this.ring.alloc(bytes);
 			this.stagingBytes += refSize(b);
 			return b;
