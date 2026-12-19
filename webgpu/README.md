@@ -15,7 +15,7 @@ npm run build      # static site in build/
 
 Open it in a desktop browser with WebGPU (Chrome or Edge). Press **Load**: the first time it fetches 2.4 GB from Hugging Face (pinned revision `c9d3330b`) into the origin-private file system. After that it loads from disk in a few seconds.
 
-Four weight formats, chosen in the UI. Int8 is the default. Where the browser reports little RAM (`navigator.deviceMemory`, Chromium: the nearest power of two in GiB) it is Balanced at 2 (roughly 2–3 GB devices) and Compact at 1 or less; 4 and up (e.g. a 6 GB Pixel 6a) keeps int8. The last format you loaded wins. The 4-bit/3-bit layers have no mobile fast path yet: on a Pixel 6a, Balanced takes ~1.5× and Compact ~4.5× as long as int8 per line, while on desktop all three run at about the same speed.
+Four weight formats, chosen in the UI. Int8 is the default. iPhones and iPads (any browser there) default to Balanced: Safari doesn't report RAM and caps a tab at about 1.5 GiB, where int8 barely fits. Where the browser reports little RAM (`navigator.deviceMemory`, Chromium: the nearest power of two in GiB) it is Balanced at 2 (roughly 2–3 GB devices) and Compact at 1 or less, and those devices make one take per line by default instead of the best of 4 (a note says so); 4 and up (e.g. a 6 GB Pixel 6a) keeps int8. The last format you loaded wins. The 4-bit/3-bit layers have no mobile fast path yet: on a Pixel 6a, Balanced takes ~1.5× and Compact ~4.5× as long as int8 per line, while on desktop all three run at about the same speed.
 
 | | download | GPU memory | what you get |
 | --- | ---: | ---: | --- |
