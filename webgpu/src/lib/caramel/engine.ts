@@ -698,29 +698,40 @@ export class CaramelEngine {
 		// Candidate k + 1's decode is queued on the GPU before candidate k is scored on the CPU.
 		let nextPatches = candPatches(0);
 		let nextWav = this.vstream.begin(nextPatches, req.signal);
-		for (let k = 0; k < B; k++) {
-			if (req.signal?.aborted) {
-				await nextWav().catch(() => {});
-				yield emptyDone(tPrefill - t0);
-				return;
+		// A begun decode owns transient buffers until it is awaited: if anything below throws while
+		// one is pending, wait for it (which frees them) before rethrowing.
+		let pending = true;
+		try {
+			for (let k = 0; k < B; k++) {
+				if (req.signal?.aborted) {
+					pending = false;
+					await nextWav().catch(() => {});
+					yield emptyDone(tPrefill - t0);
+					return;
+				}
+				const patches = nextPatches;
+				pending = false;
+				const wav = await nextWav();
+				if (k + 1 < B && !req.signal?.aborted) {
+					nextPatches = candPatches(k + 1);
+					nextWav = this.vstream.begin(nextPatches, req.signal);
+					pending = true;
+				}
+				if (req.signal?.aborted) {
+					yield emptyDone(tPrefill - t0);
+					return;
+				}
+				const score = scoreCandidate({ patches, wav, stopped: done[k] }, medDur, refUnit, SAMPLE_RATE, fftScratch);
+				if (bestWav === null || (Number.isFinite(score) && score > bestScore)) {
+					bestScore = Number.isFinite(score) ? score : bestScore;
+					bestIndex = k;
+					bestWav = wav;
+					bestStopped = done[k];
+				}
 			}
-			const patches = nextPatches;
-			const wav = await nextWav();
-			if (k + 1 < B && !req.signal?.aborted) {
-				nextPatches = candPatches(k + 1);
-				nextWav = this.vstream.begin(nextPatches, req.signal);
-			}
-			if (req.signal?.aborted) {
-				yield emptyDone(tPrefill - t0);
-				return;
-			}
-			const score = scoreCandidate({ patches, wav, stopped: done[k] }, medDur, refUnit, SAMPLE_RATE, fftScratch);
-			if (bestWav === null || (Number.isFinite(score) && score > bestScore)) {
-				bestScore = Number.isFinite(score) ? score : bestScore;
-				bestIndex = k;
-				bestWav = wav;
-				bestStopped = done[k];
-			}
+		} catch (e) {
+			if (pending) await nextWav().catch(() => {});
+			throw e;
 		}
 		if (req.signal?.aborted || !bestWav) {
 			yield emptyDone(tPrefill - t0);

@@ -440,7 +440,6 @@ export class VocoderStream {
 		const groupFrames = Math.min(frames, VocoderStream.GROUP_CHUNKS * chunkFrames);
 		const latAll = dev.createBuffer({ size: Math.ceil(latents.byteLength / 4) * 4, usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST, label: 'voc_lat_all' });
 		const staging = dev.createBuffer({ size: groupFrames * hop * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST, label: 'voc_group_staging' });
-		dev.queue.writeBuffer(latAll, 0, latents.buffer, latents.byteOffset, latents.byteLength);
 		const submitGroup = (c0: number): number => {
 			const enc = dev.createCommandEncoder();
 			if (c0 === 0) for (const b of this.state) enc.clearBuffer(b);
@@ -458,7 +457,15 @@ export class VocoderStream {
 			dev.queue.submit([enc.finish()]);
 			return bytes;
 		};
-		let pendingBytes = submitGroup(0);
+		let pendingBytes: number;
+		try {
+			dev.queue.writeBuffer(latAll, 0, latents.buffer, latents.byteOffset, latents.byteLength);
+			pendingBytes = submitGroup(0);
+		} catch (e) {
+			staging.destroy();
+			latAll.destroy();
+			throw e;
+		}
 		return async () => {
 			try {
 				for (let c0 = 0; c0 < nChunks; c0 += VocoderStream.GROUP_CHUNKS) {
