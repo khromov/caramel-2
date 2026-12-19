@@ -21,7 +21,7 @@
 </script>
 
 {#snippet cards(compact: boolean)}
-	<!-- Fast (int8) is the default; Balanced (Q4_K_M), Compact (Q4_K_S), and Reference (bf16) are selectable below. -->
+	<!-- The device default (studio.recommended: int8 unless memory is low) is preselected; every format is selectable below. -->
 	{@const f = s.format}
 	{@const left = s.downloadBytes(f)}
 	{@const total = s.totalBytes(f)}
@@ -29,18 +29,18 @@
 		<button class="card rec" onclick={() => s.load(f)} disabled={phase === 'unsupported'}>
 			<span class="top">
 				<span class="name">Caramel-2 voice</span>
-				<span class="kind mono">{FORMATS[f].short} · {FORMATS[f].tag}{#if f === 'q8'} · Recommended{/if}</span>
+				<span class="kind mono">{FORMATS[f].short} · {FORMATS[f].tag}{f === s.recommended ? ' · Recommended' : ''}</span>
 			</span>
 			<span class="size mono">{formatBytes(left || total)}{#if left > 0 && left < total}<small> left of {formatBytes(total)}</small>{:else if left === 0}<small> · in this browser</small>{/if}</span>
-			{#if !compact}<span class="note">{FORMATS[f].note}</span>{/if}
-			<span class="go">{left === 0 ? 'Load' : 'Download'} · {FORMATS[f].vram} <Icon name="chevR" size={14} /></span>
+			{#if !compact}<span class="note">{FORMATS[f].desc}</span>{/if}
+			<span class="go">{left === 0 ? 'Load' : 'Download'} · {FORMATS[f].gpu} GPU <Icon name="chevR" size={14} /></span>
 		</button>
 	</div>
 	{#if phase !== 'unsupported'}
 		<div class="fmt-pick" role="radiogroup" aria-label="Weight precision">
 			{#each FORMAT_ORDER as opt (opt)}
 				{@const info = FORMATS[opt]}
-				{@const vramShort = info.vram.replace(' GPU', '')}
+				{@const cachedHere = s.downloadBytes(opt) === 0}
 				<button
 					type="button"
 					class="fmt-pill"
@@ -49,8 +49,11 @@
 					aria-checked={s.format === opt}
 					onclick={() => (s.format = opt)}
 				>
-					<span class="fp-name">{info.short}</span>
-					<span class="fp-meta mono">{info.tag === 'q4_k_m' ? 'Q4_K_M' : info.tag === 'q4_k_s' ? 'Q4_K_S' : info.tag} · {vramShort}</span>
+					<span class="fp-name">{info.short} <span class="fp-tag mono">{info.tag}</span></span>
+					<span class="fp-desc">{info.desc}</span>
+					<span class="fp-meta mono" title="{formatBytes(s.totalBytes(opt))} download · about {info.gpu.replace('~', '')} of GPU memory once loaded"
+						><span>{cachedHere ? 'cached' : formatBytes(s.totalBytes(opt))}</span> · <span>GPU {info.gpu}</span></span
+					>
 				</button>
 			{/each}
 		</div>
@@ -668,9 +671,22 @@
 		font-weight: 600;
 		line-height: 1.2;
 	}
+	.fp-tag {
+		font-size: 10.5px;
+		font-weight: 500;
+		color: var(--text-2);
+	}
+	.fp-desc {
+		font-size: 11.5px;
+		color: var(--text-2);
+		line-height: 1.25;
+	}
 	.fp-meta {
 		font-size: 11px;
 		color: var(--text-2);
 		line-height: 1.2;
+	}
+	.fp-meta span {
+		white-space: nowrap;
 	}
 </style>

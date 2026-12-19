@@ -1,5 +1,25 @@
 # Caramel-2 Mixed-Precision Quantization Report
 
+## Status and caveats (2026-12-19, after review)
+
+- **Shipped formats**: int8 (`q8`), `q4_k_m` and `q4_k_s`, plus the `bf16` original. Uniform `q4` is no longer offered by the app or `caramel.py --quant`; it stays in the eval scripts as a baseline.
+- **Published weights**: [`skhromov/caramel-2-q4_k_m`](https://huggingface.co/skhromov/caramel-2-q4_k_m) (`0904ea14`) and [`skhromov/caramel-2-q4_k_s`](https://huggingface.co/skhromov/caramel-2-q4_k_s) (`f0be5f4e`). `hub.ts` loads them as stored: 1.12 GB / 0.88 GB downloads instead of the 2.4 GB original.
+- **Default format**: int8, unless `navigator.deviceMemory` (nearest power of two in GiB, capped at 8) reports 4 (`q4_k_m`; phones with roughly 3–6 GB, e.g. Pixel 6a) or 2 or less (`q4_k_s`). A format the user loaded before wins.
+- **After merging the safe perf stack (PR #2)** the `bf16` and `q8` formats use an f16 vocoder (87 MiB instead of 174.5 MiB f32) on GPUs with `shader-f16`. GPU memory once loaded (M3): `bf16` 1936 MiB, `q8` 1097 MiB, `q4_k_m` 815 MiB, `q4_k_s` 584 MiB. The tables below were measured before that merge.
+- **Tuned vs held-out cases**: the presets were tuned on the 3 fixture cases, so the "Fixture DTW" rows are in-sample. Split of the 8-case free-run DTW mel vs WebGPU `bf16` (recomputed from the saved WAVs):
+
+  | | 3 tuning cases | 5 held-out cases | all 8 |
+  | --- | ---: | ---: | ---: |
+  | `q8` | 1.23 | 6.00 | 4.21 |
+  | `q4_k_m` | 2.78 | 6.32 | 4.99 |
+  | `q4_k_s` | 6.77 | 9.40 | 8.42 |
+  | `q4` | 5.04 | 8.46 | 7.18 |
+
+  The held-out cases are harder for every format; `q4_k_m` stays close to `q8` on them.
+- **Free-run DTW measures drift, not only damage**: the same `bf16` weights on MLX vs WebGPU are already 3.83 dB apart on a 12-take listening set (6 new sentences × 2 seeds), where `q8` scores 5.19, `q4_k_m` 6.13 and `q4_k_s` 8.69 dB. In blind listening both mixed presets sounded good; uniform `q4` had audible artifacts. Teacher-forced rel-L2 is the steadier signal. The single-case sensitivity rankings in §3 (`dtwMelDb / MiB saved`, with the absolute drift) are noisy and should be read as hints.
+- **`verify-quant` checks the export/load path only**: export and on-the-fly loading run the same GPU quantize kernel, so `max |diff| = 0` shows the files round-trip exactly, not that the quantization is right (that is covered by the CPU/GPU kernel tests against an independent CPU reference).
+- **Raw data**: `generations/baseline/report.json` only holds the `q4_k_m`/`q4_k_s` run (a later subset run overwrote it). The `bf16`/`q8`/`q4` DTW figures reproduce from the saved WAVs; their VRAM and teacher-forced figures do not have raw output behind them.
+
 ## 1. Executive Summary & Headline Comparison
 
 Uniform 4-bit symmetric quantization (`q4`, `G=32`) trims Caramel-2 weights from `1987.6 MiB` (`bf16`) to `755.6 MiB`, but degrades generation severely (`13.35 dB` 8-case mel distance, `5.04 dB` fixture DTW vs MLX `f32`) because sensitive flow-matching, residual-AR, and small projection layers amplify quantization noise across autoregressive and Euler steps.
@@ -35,7 +55,7 @@ Guided by layer/projection/component sensitivity sweeps, we introduced two compa
 | **Fixture DTW vs MLX `f32` (dB)** | 0.00 | 1.23 | 5.04 | **2.78** | 6.77 |
 | **Fixture DTW vs MLX `bf16` (dB)** | 0.69 | 1.34 | 4.91 | **2.55** | 6.64 |
 
-Pre-quantized `.safetensors` exports (`export-quant.ts` + `verify-quant.ts`) match on-the-fly GPU quantization bit-for-bit (`max |diff| = 0.000e+0`) and reduce load time by ~42–49%:
+Pre-quantized `.safetensors` exports (`export-quant.ts` + `verify-quant.ts`) load bit-for-bit like on-the-fly GPU quantization (`max |diff| = 0.000e+0`; both run the same quantize kernel, so this checks the file path) and reduce load time by ~42–49%:
 
 - **`q4_k_m`**: `model-q4_k_m.safetensors` = `1019.1 MiB` (`1.069 GB`), `vocoder-q8.safetensors` = `46.6 MiB` (`0.049 GB`), `~1.12 GB` total download, `0.64s` load (vs `1.09s` on-the-fly).
 - **`q4_k_s`**: `model-q4_k_s.safetensors` = `787.7 MiB` (`0.826 GB`), `vocoder-q8.safetensors` = `46.6 MiB` (`0.049 GB`), `~0.88 GB` total download, `0.57s` load (vs `1.11s` on-the-fly).
@@ -231,11 +251,11 @@ All 8 cases stopped cleanly (`100%` stopped) and passed audio sanity (`8/8`) in 
 | `q4_k_s` | `model-q4_k_s.safetensors` (`787.7 MiB` / `0.826 GB`) | `q8=2, q4a=141, q3a=154, bf16=118` | `46.6 MiB` (`0.049 GB`, 167 tensors: `q8=22, bf16=3, f32=120`) | `~0.88 GB` | `0.57s` vs `1.11s` | `0.000e+0` (`PASS`) |
 
 > [!NOTE]
-> In `src/lib/caramel/hub.ts`, browser loading for `q4_k_m` and `q4_k_s` currently reuses the original `naklecha/caramel-2` checkpoint in the OPFS cache and quantizes on-the-fly on the GPU at load time (~1.4 s with 32 MiB bounded staging) until dedicated pre-quantized Hugging Face repos are published.
+> These exports are published as [`skhromov/caramel-2-q4_k_m`](https://huggingface.co/skhromov/caramel-2-q4_k_m) and [`skhromov/caramel-2-q4_k_s`](https://huggingface.co/skhromov/caramel-2-q4_k_s) (`model.safetensors` + `vocoder.safetensors`; config, tokenizer and voices unchanged from the original), and `src/lib/caramel/hub.ts` loads them as stored. Both files were re-exported and re-verified after merging PR #2.
 
-### Python MLX Parity (`caramel.py --quant`)
+### Python MLX Support (`caramel.py --quant`)
 
-`caramel.py` implements matching affine presets via `mx.nn.quantize` (`mode="affine"`, `_quant_spec` matching `quant.ts`). Smoke test results on `female_stream` (7-step take; MLX active memory includes the `287 MiB` `embed_tokens` table and `175 MiB` `f32` vocoder):
+`caramel.py --quant {bf16,q8,q4_k_m,q4_k_s}` applies the same layer map as `quant.ts` (`_quant_spec`: same layers, bit widths and group sizes) through `mx.nn.quantize`, but it is **not numerically identical** to the WebGPU formats: MLX's affine quantizer anchors each group at its larger-magnitude edge and stores bf16 scales/biases, MLX `q8` is affine where WebGPU `q8` is symmetric, and the vocoder stays unquantized in Python. Takes are close to, not bit-identical with, the browser's. Smoke test results on `female_stream` (7-step take; MLX active memory includes the `287 MiB` `embed_tokens` table and `175 MiB` `f32` vocoder):
 
 | Preset | MLX Active Memory | Audio Duration | RMS | Status |
 | --- | ---: | ---: | ---: | --- |
@@ -257,7 +277,7 @@ cd webgpu
 npm run test:cpu
 npm run test:gpu
 
-# 2. 8-case evaluation across all 5 formats (or a subset)
+# 2. 8-case evaluation across the formats (uniform q4 is an eval-only baseline)
 npm run eval -- --formats bf16,q8,q4,q4_k_m,q4_k_s --out generations/baseline
 npm run eval -- --fast --formats q4_k_m,q4_k_s   # 3 fixture cases only
 

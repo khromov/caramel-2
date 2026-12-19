@@ -8,7 +8,7 @@ import { CaramelEngine } from '../engine';
 import { promptIds } from '../text';
 import { CASES, Fixture, compare, engineSources, fmt, haveWeights, webgpu } from './harness';
 
-const FORMAT = (process.env.CARAMEL_FORMAT ?? 'bf16') as 'bf16' | 'q8' | 'q4';
+const FORMAT = (process.env.CARAMEL_FORMAT ?? 'bf16') as 'bf16' | 'q8' | 'q4_k_m' | 'q4_k_s';
 let engine: CaramelEngine;
 
 describe.skipIf(!haveWeights)(`WebGPU runtime (${FORMAT}) vs MLX`, () => {

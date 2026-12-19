@@ -62,7 +62,7 @@
 				<span class="fmt"><Icon name="check" size={14} stroke={2.4} />{FORMATS[s.loadedFormat].short} · {FORMATS[s.loadedFormat].tag}</span>
 				{#if s.mock}<span class="mock">mock</span>{/if}
 			</p>
-			<p class="muted mono">{s.gpuName}{s.gpuName ? ' · ' : ''}{FORMATS[s.loadedFormat].vram}</p>
+			<p class="muted mono">{s.gpuName}{s.gpuName ? ' · ' : ''}GPU {FORMATS[s.loadedFormat].gpu}</p>
 		{:else}
 			<p class="engine">
 				<span class="fmt off">
@@ -94,7 +94,8 @@
 								<span class="fr-stat mono">{left === 0 ? 'cached' : formatBytes(left)}</span>
 							{/if}
 						</span>
-						<span class="fr-vram mono">{info.vram}</span>
+						<span class="fr-desc">{info.desc}</span>
+						<span class="fr-vram mono">{formatBytes(s.totalBytes(f))} download · GPU {info.gpu}</span>
 					</button>
 				{/each}
 			</div>
@@ -748,6 +749,10 @@
 	}
 	.fr-stat {
 		font-size: 11px;
+		color: var(--text-2);
+	}
+	.fr-desc {
+		font-size: 12px;
 		color: var(--text-2);
 	}
 	.fr-vram {

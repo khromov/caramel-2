@@ -11,7 +11,7 @@ import type { WeightFormat } from '../src/lib/caramel/quant';
 import { WEIGHTS, engineSources, fileSource, webgpu } from '../src/lib/caramel/tests/harness';
 
 type VerifyFormat = Exclude<WeightFormat, 'bf16'>;
-const VERIFY_FORMATS: readonly VerifyFormat[] = ['q4_k_m', 'q4_k_s', 'q8', 'q4'];
+const VERIFY_FORMATS: readonly VerifyFormat[] = ['q4_k_m', 'q4_k_s', 'q8'];
 
 interface CliArgs {
 	format: VerifyFormat;

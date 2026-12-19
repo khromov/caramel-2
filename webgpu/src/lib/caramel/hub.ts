@@ -12,6 +12,11 @@ export const REVISION = 'c9d3330b16626cbbf49339387c67386326aed792';
 /** Pre-quantised int8 weights (same format the runtime makes on load; see webgpu/README.md). */
 export const INT8_REPO = 'skhromov/caramel-2-int8';
 export const INT8_REVISION = '2624262071cd74e159ed652c9077440228de2179';
+/** Pre-quantised mixed-precision weights + q8 vocoder (made by scripts/export-quant.ts; see docs/quantization-report.md). */
+export const Q4_K_M_REPO = 'skhromov/caramel-2-q4_k_m';
+export const Q4_K_M_REVISION = '0904ea14495e4c1a44b3814618e07c0578c1df3c';
+export const Q4_K_S_REPO = 'skhromov/caramel-2-q4_k_s';
+export const Q4_K_S_REVISION = 'f0be5f4e7672ab5f9c9225c5b9c66cfeaf95be70';
 
 interface HubFile {
 	repo: string;
@@ -29,27 +34,27 @@ const SHARED = {
 };
 export type HubFormat = 'bf16' | 'q8' | 'q4_k_m' | 'q4_k_s';
 /**
- * Files per weight format.
+ * Files per weight format. Config, tokenizer and voices always come from the original repo, so
+ * switching formats only downloads the weights (and, for the mixed presets, their q8 vocoder).
  *
- * The int8 model shares everything but the weights with the original.
- *
- * Pre-quantized mixed-precision repos (once uploaded via `scripts/export-quant.ts`) will reduce
- * downloads to:
- *   - `q4_k_m`: ~1.05 GB model + ~49 MB vocoder
- *   - `q4_k_s`: ~0.82 GB model + ~49 MB vocoder
- * To swap in dedicated Hugging Face repos, define `Q4_K_M_REPO`/`Q4_K_M_REVISION` (and `Q4_K_S_*`)
- * and point `FILES.q4_k_m` / `FILES.q4_k_s` at those repo/revision/size entries (including their
- * quantized `vocoder.safetensors` if exported).
- *
- * Until those repos are published, `q4_k_m` and `q4_k_s` reuse the original `REPO`/`REVISION`
- * `model.safetensors` + `SHARED` files and quantize on-the-fly on the GPU at load time (~1.4 s with
- * bounded 32 MiB staging), sharing the OPFS cache with `bf16` with zero 404s.
+ * - `bf16`: the original weights.
+ * - `q8`: pre-quantised int8 model, original vocoder.
+ * - `q4_k_m` / `q4_k_s`: pre-quantised mixed-precision model and q8 vocoder, loaded as stored.
  */
+const hub = (repo: string, revision: string, name: string, size: number): HubFile => ({ repo, revision, name, size });
 export const FILES: Record<HubFormat, Record<keyof typeof SHARED | 'model', HubFile>> = {
 	bf16: { ...SHARED, model: base('model.safetensors', 2201743416) },
-	q8: { ...SHARED, model: { repo: INT8_REPO, revision: INT8_REVISION, name: 'model.safetensors', size: 1320977360 } },
-	q4_k_m: { ...SHARED, model: base('model.safetensors', 2201743416) },
-	q4_k_s: { ...SHARED, model: base('model.safetensors', 2201743416) }
+	q8: { ...SHARED, model: hub(INT8_REPO, INT8_REVISION, 'model.safetensors', 1320977360) },
+	q4_k_m: {
+		...SHARED,
+		model: hub(Q4_K_M_REPO, Q4_K_M_REVISION, 'model.safetensors', 1068752664),
+		vocoder: hub(Q4_K_M_REPO, Q4_K_M_REVISION, 'vocoder.safetensors', 48857204)
+	},
+	q4_k_s: {
+		...SHARED,
+		model: hub(Q4_K_S_REPO, Q4_K_S_REVISION, 'model.safetensors', 826072912),
+		vocoder: hub(Q4_K_S_REPO, Q4_K_S_REVISION, 'vocoder.safetensors', 48857204)
+	}
 };
 export const totalBytes = (format: HubFormat) => Object.values(FILES[format]).reduce((a, f) => a + f.size, 0);
 

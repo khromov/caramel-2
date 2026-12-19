@@ -460,8 +460,6 @@ describe('runtime utilities', () => {
 		expect(policyForFormat('bf16').vocoder).toBe('f32');
 		expect(policyForFormat('q8').linear(['base_lm.layers.0.self_attn.k_proj.weight'])).toEqual({ fmt: 'q8', G: 64 });
 		expect(policyForFormat('q8').vocoder).toBe('f32');
-		expect(policyForFormat('q4').linear(['base_lm.layers.0.mlp.up_proj.weight'])).toEqual({ fmt: 'q4', G: 32 });
-		expect(policyForFormat('q4').vocoder).toBe('f32');
 	});
 
 	it('parses checkpoint quantization metadata and resolves packed U32/I8 shapes', () => {

@@ -4,7 +4,7 @@
  * bit-identical takes to on-the-fly quantization.
  *
  * Usage:
- *   tsx scripts/export-quant.ts --format q4_k_m|q4_k_s|q8|q4 \
+ *   tsx scripts/export-quant.ts --format q4_k_m|q4_k_s|q8 \
  *     --in <bf16 model.safetensors> --out <out model.safetensors> \
  *     [--vocoder-in <vocoder.safetensors> --vocoder-out <out vocoder-q8.safetensors>]
  */
@@ -27,7 +27,7 @@ import { openSafetensors, rawBytes, readF32 } from '../src/lib/caramel/safetenso
 import { fileSource, webgpu } from '../src/lib/caramel/tests/harness';
 
 type ExportFormat = Exclude<WeightFormat, 'bf16'>;
-const EXPORT_FORMATS: readonly ExportFormat[] = ['q4_k_m', 'q4_k_s', 'q8', 'q4'];
+const EXPORT_FORMATS: readonly ExportFormat[] = ['q4_k_m', 'q4_k_s', 'q8'];
 const MODEL_SOURCE = 'naklecha/caramel-2@c9d3330b16626cbbf49339387c67386326aed792';
 const MIB = 1024 * 1024;
 
@@ -64,7 +64,7 @@ interface Entry {
 function usage(): string {
 	return [
 		'Usage:',
-		'  tsx scripts/export-quant.ts --format q4_k_m|q4_k_s|q8|q4 \\',
+		'  tsx scripts/export-quant.ts --format q4_k_m|q4_k_s|q8 \\',
 		'    --in <bf16 model.safetensors> --out <out model.safetensors> \\',
 		'    [--vocoder-in <vocoder.safetensors> --vocoder-out <out vocoder-q8.safetensors>]'
 	].join('\n');

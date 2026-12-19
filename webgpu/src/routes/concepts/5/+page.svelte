@@ -219,7 +219,7 @@
 					{:else}
 						<div class="fempty" aria-hidden="true">IN THE SLOT ↗</div>
 					{/if}
-					<p class="fnote">{FORMATS[f].note}</p>
+					<p class="fnote">{FORMATS[f].desc}</p>
 				</div>
 			{/each}
 		</aside>

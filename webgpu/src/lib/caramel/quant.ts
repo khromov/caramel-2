@@ -12,7 +12,7 @@ export type QuantFmt = 'q8' | 'q4' | 'q4a' | 'q3a';
 export type LinearFmt = 'bf16' | QuantFmt;
 export type VocoderFmt = 'f32' | LinearFmt;
 export type MixedPreset = 'q4_k_m' | 'q4_k_s';
-export type WeightFormat = 'bf16' | 'q8' | 'q4' | MixedPreset;
+export type WeightFormat = 'bf16' | 'q8' | MixedPreset;
 
 export interface LinearQuant {
 	fmt: LinearFmt;
@@ -129,8 +129,6 @@ export function policyForFormat(format: WeightFormat): QuantPolicy {
 			return uniformPolicy('bf16', undefined, 'f32');
 		case 'q8':
 			return uniformPolicy('q8', GROUP.q8, 'f32');
-		case 'q4':
-			return uniformPolicy('q4', GROUP.q4, 'f32');
 		case 'q4_k_m':
 			return PRESETS.q4_k_m;
 		case 'q4_k_s':

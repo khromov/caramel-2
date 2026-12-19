@@ -37,7 +37,7 @@ SCHEDULES = {
     "flat125": ("flat", 1.25, 1.25),
 }
 SAMPLE_RATE = 48000
-QUANTS = ("bf16", "q8", "q4", "q4_k_m", "q4_k_s")
+QUANTS = ("bf16", "q8", "q4_k_m", "q4_k_s")
 
 BOS_ID = 1
 AUDIO_START_ID = 101
@@ -340,8 +340,6 @@ def _quant_spec(path: str, quant: str) -> Optional[Tuple[int, int]]:
         return None
     if quant == "q8":
         return (8, 64)
-    if quant == "q4":
-        return (4, 32)
     is_m = quant == "q4_k_m"
     if is_bridge:
         return (8, 64) if is_m else (4, 32)

@@ -131,8 +131,12 @@
 		}
 
 		void studio.init().then(() => {
-			// Later visits: load straight from this browser's cache (restoring the last-loaded format if cached).
-			const candidates = savedFormat ? [savedFormat, ...FORMAT_ORDER.filter((f) => f !== savedFormat)] : FORMAT_ORDER;
+			// The last-loaded format wins over the device default (studio.recommended).
+			if (savedFormat) studio.format = savedFormat;
+			// Later visits: load straight from this browser's cache, trying that format first. Each
+			// format has its own weights file, so only a format that was really downloaded counts.
+			const first = studio.format;
+			const candidates = [first, ...FORMAT_ORDER.filter((f) => f !== first)];
 			const full = candidates.find((f) => studio.cached[f] >= studio.totalBytes(f));
 			if (full && studio.hasWebGPU && studio.status === 'idle') void studio.load(full);
 		});
