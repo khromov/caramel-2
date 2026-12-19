@@ -26,6 +26,24 @@ describe.skipIf(!haveWeights)(`WebGPU runtime (${FORMAT}) vs MLX`, () => {
 		const vs = engine.vocoder.stream(8);
 		vs.reset();
 		const got = await vs.decode(pred);
+		// The grouped decode (one command buffer and map per GROUP_CHUNKS chunks) gives the same bits.
+		const lens = [pred.length / 64, 1, 4, 5, 8, 9, 33];
+		const prevGroup = (vs.constructor as unknown as { GROUP_CHUNKS: number }).GROUP_CHUNKS;
+		try {
+			for (const group of [prevGroup, 2]) {
+				(vs.constructor as unknown as { GROUP_CHUNKS: number }).GROUP_CHUNKS = group;
+				for (const frames of lens) {
+					const lat = pred.subarray(0, Math.min(pred.length, frames * 64));
+					vs.reset();
+					const want = await vs.decode(lat);
+					const got2 = await vs.begin(lat)();
+					expect(got2.length).toBe(want.length);
+					expect(Buffer.compare(Buffer.from(got2.buffer), Buffer.from(want.buffer))).toBe(0);
+				}
+			}
+		} finally {
+			(vs.constructor as unknown as { GROUP_CHUNKS: number }).GROUP_CHUNKS = prevGroup;
+		}
 		const c = compare(got, wav);
 		console.log(`[${name}] vocoder ${fmt(c)}`);
 		expect(got.length).toBe(wav.length);

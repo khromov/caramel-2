@@ -3,6 +3,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { defaultPerfOpts, Gpu, Program, resolvePerfOpts, view } from '../gpu';
 import { Ops, type Linear } from '../ops';
 import { dequantize, quantize, unpack2x16float, weightBytesFor, type QuantFmt } from '../quant';
+import { lowBitGemvWGSL, lowBitRepackBytes, repackLowBitCpu } from '../kernels_fast';
+import { GROUPS, linearWGSL } from '../kernels';
 import { webgpu } from './harness';
 
 let gpu: Gpu;
@@ -167,12 +169,14 @@ describe('fast safe Z2/Z3 kernels', () => {
 		expect(mk({ f16: true, subgroups: true, subgroupSize: 32, sdot: false, info: { vendor: 'Apple' } as GPUAdapterInfo })).toEqual({
 			vocMode: 'f16_repack',
 			q8Mode: 'f16_sg',
+			lowBit: 'direct',
 			l11Prune: true,
 			pipelineSync: true
 		});
 		expect(mk({ f16: true, subgroups: true, subgroupSize: 16, sdot: true, info: { vendor: 'ARM' } as GPUAdapterInfo })).toEqual({
 			vocMode: 'f16_repack',
 			q8Mode: 'sdot',
+			lowBit: 'direct',
 			l11Prune: true,
 			pipelineSync: true
 		});
@@ -182,6 +186,7 @@ describe('fast safe Z2/Z3 kernels', () => {
 		expect(mk({})).toEqual({
 			vocMode: 'f32_repack',
 			q8Mode: 'baseline',
+			lowBit: 'direct',
 			l11Prune: true,
 			pipelineSync: true
 		});
@@ -194,6 +199,7 @@ describe('fast safe Z2/Z3 kernels', () => {
 		expect(resolvePerfOpts(mali, { q8Mode: 'baseline', l11Prune: false })).toEqual({
 			vocMode: 'f16_repack',
 			q8Mode: 'baseline',
+			lowBit: 'direct',
 			l11Prune: false,
 			pipelineSync: true
 		});
@@ -441,4 +447,230 @@ describe('fast safe Z2/Z3 kernels', () => {
 			sgOps.destroy();
 		}
 	});
+});
+
+/** Bitwise equality of two f32 arrays (as raw bits): the zero-functional-change check. */
+function sameBits(a: Float32Array, b: Float32Array): number {
+	const ua = new Uint32Array(a.buffer, a.byteOffset, a.length);
+	const ub = new Uint32Array(b.buffer, b.byteOffset, b.length);
+	let diff = 0;
+	for (let i = 0; i < ua.length; i++) if (ua[i] !== ub[i]) diff++;
+	return diff;
+}
+
+describe('direct q4a/q3a kernels are bit-identical to tiledWGSL', () => {
+	// label, M, N, K: covers M = 2..4 (AR LMs), 5..32 (encoder, pruned flow), split-K, partial tiles.
+	const shapes: [string, number, number, number][] = [
+		['M=2 split-K', 2, 256, 2048],
+		['M=4', 4, 320, 512],
+		['M=4 split-K', 4, 192, 1536],
+		['M=5', 5, 256, 1024],
+		['M=20 wide', 20, 4096, 256],
+		['M=20 split-K', 20, 128, 2048],
+		['M=32 split-K', 32, 128, 1024],
+		['M=22 partial N', 22, 100, 512],
+		['M=70 (tiled fallback)', 70, 192, 256],
+		['M=88 (tiled fallback)', 88, 96, 1024],
+		['M=1 GEMV', 1, 320, 2048],
+		['M=1 GEMV partial', 1, 100, 512]
+	];
+	// [fmt, G, epilogues]: the presets' formats get every epilogue.
+	const fmts: [QuantFmt, number, string[]][] = [
+		['q4a', 32, ['bias+silu+acc', 'plain', 'fsq']],
+		['q4a', 64, ['bias+silu+acc']],
+		['q3a', 64, ['bias+silu+acc', 'plain', 'fsq']],
+		['q3a', 32, ['plain']]
+	];
+	const epilogues = [
+		{ label: 'bias+silu+acc', bias: true, act: 'silu' as const, acc: true },
+		{ label: 'plain', bias: false, act: 'none' as const, acc: false },
+		{ label: 'fsq', bias: true, act: 'fsq' as const, acc: false }
+	];
+	let tiledOps: Ops;
+	let directOps: Ops;
+	beforeAll(() => {
+		tiledOps = new Ops(gpu, { lowBit: 'tiled' });
+		directOps = new Ops(gpu, { lowBit: 'direct' });
+	});
+	afterAll(() => {
+		tiledOps?.destroy();
+		directOps?.destroy();
+	});
+
+	const run = async (o: Ops, lin: Linear, x: Float32Array, y0: Float32Array, M: number, ep: (typeof epilogues)[number]) => {
+		const N = lin.N, K = lin.K;
+		const ys = N + 8;
+		const ybuf = gpu.f32(M * ys + 4);
+		const yinit = new Float32Array(M * ys + 4);
+		for (let m = 0; m < M; m++) yinit.set(y0.subarray(m * N, (m + 1) * N), m * ys + 4);
+		gpu.write(ybuf, 0, yinit);
+		const prog = new Program();
+		o.linear(prog, view(gpu.upload(x), K), lin, { buf: ybuf, stride: ys, off: 4 }, M, { act: ep.act, acc: ep.acc, fsqScale: 9 });
+		await prog.run(gpu);
+		return gpu.readF32(ybuf, M * ys + 4);
+	};
+
+	for (const [fmt, G, eps] of fmts) {
+		for (const ep of epilogues.filter((e) => eps.includes(e.label))) {
+			// Every shape with the full epilogue; a few shapes for the others (CI's lavapipe compiles slowly).
+			const sh = ep.label === 'bias+silu+acc' ? shapes : shapes.filter(([l]) => ['M=4', 'M=20 split-K', 'M=70 (tiled fallback)', 'M=1 GEMV'].includes(l));
+			it.each(sh)(`${fmt}-g${G} ${ep.label} %s`, async (_label, M, N, K) => {
+				const q = quantize(toBf16(rand(N * K, N * 11 + K + G)), N, K, fmt, G);
+				const lin: Linear = { fmt, N, K, G, w: gpu.upload(q.words), scales: gpu.upload(q.scales) };
+				if (ep.bias) lin.bias = gpu.upload(rand(N, 77));
+				const x = rand(M * K, M * 5 + 1);
+				const y0 = rand(M * N, 3);
+				const want = await run(tiledOps, lin, x, y0, M, ep);
+				const got = await run(directOps, lin, x, y0, M, ep);
+				expect(sameBits(got, want)).toBe(0);
+				// Tile-interleaved weights (the flow decoder's layout, never used at M = 1), from the GPU and the CPU repack.
+				if (fmt !== 'q4a' || M === 1) return;
+				for (const tn of [2, 4]) {
+					const rb = lowBitRepackBytes(N, K, G, tn);
+					const wr = gpu.buffer(rb.wBytes);
+					const sr = gpu.buffer(rb.sBytes);
+					const prog = new Program();
+					directOps.repackLowBit(prog, lin.w, lin.scales!, wr, sr, N, K, G, tn);
+					await prog.run(gpu);
+					const cpu = repackLowBitCpu(q.words, q.scales as Uint32Array, N, K, G, tn);
+					expect(sameBits(new Float32Array(await gpu.read(wr, rb.wBytes)), new Float32Array(cpu.w.buffer))).toBe(0);
+					expect(sameBits(new Float32Array(await gpu.read(sr, rb.sBytes)), new Float32Array(cpu.s.buffer))).toBe(0);
+					const rep: Linear = { ...lin, w: wr, scales: sr, repack: { tn, wgX: 16 } };
+					expect(sameBits(await run(directOps, rep, x, y0, M, ep), want)).toBe(0);
+				}
+			});
+		}
+	}
+});
+
+describe('M = 1 q4a/q3a GEMV is bit-identical to linearWGSL (workgroup-tree reduction)', () => {
+	const cases: ['q4a' | 'q3a', number, number, number, boolean][] = [
+		['q4a', 32, 320, 2048, true],
+		['q4a', 64, 100, 512, false],
+		['q3a', 64, 320, 2048, true],
+		['q3a', 32, 100, 512, false]
+	];
+	for (const [fmt, G, N, K, epi] of cases) it(`${fmt} G=${G} N=${N} K=${K} epilogue=${epi}`, async (ctx) => {
+		if (!gpu.subgroups) ctx.skip();
+		const q = quantize(toBf16(rand(N * K, N + K + G)), N, K, fmt, G);
+		const w = gpu.upload(q.words);
+		const sc = gpu.upload(q.scales);
+		const bias = gpu.upload(rand(N, 31));
+		const x = gpu.upload(rand(K + 8, 17));
+		const y0 = rand(N + 4, 23);
+		const RPT = 4;
+		const outs: Float32Array[] = [];
+		for (const which of ['tree', 'port']) {
+			const code =
+				which === 'tree'
+					? linearWGSL({ fmt, MT: 1, RPT, bias: epi, act: epi ? 'silu' : 'none', acc: epi, sg: false, G })
+					: lowBitGemvWGSL({ fmt, G, rpt: RPT, sgsPerWg: 8, bias: epi, act: epi ? 'silu' : 'none', acc: epi });
+			const pipe = gpu.pipeline(code, which);
+			const ybuf = gpu.upload(y0);
+			const u = ops.arena.alloc([1, N, K, K, 8, N, 4, 0]);
+			const b: (GPUBuffer | GPUBufferBinding)[] = [u, x, w, ybuf, sc];
+			if (epi) b.push(bias);
+			const prog = new Program();
+			const per = which === 'tree' ? GROUPS * RPT : 8 * RPT;
+			prog.push({ pipeline: pipe, bindGroup: gpu.bind(pipe, b), grid: [Math.ceil(N / per), 1, 1], label: which });
+			await prog.run(gpu);
+			outs.push(await gpu.readF32(ybuf, N + 4));
+		}
+		expect(sameBits(outs[1], outs[0])).toBe(0);
+	});
+});
+
+describe('rmsnorm / siluMul fused with the SDOT quantiser are bit-identical', () => {
+	// [label, M, hidden N, inter I, repacked]: flow decoder and encoder (repacked), base LM (M <= 4).
+	const shapes: [string, number, number, number, boolean][] = [
+		['flow M=88', 88, 1024, 4096, true],
+		['encoder M=20', 20, 1024, 4096, true],
+		['pruned M=4 repacked', 4, 1024, 4096, true],
+		['LM M=4', 4, 2048, 3072, false],
+		['LM M=1', 1, 2048, 3072, false]
+	];
+	for (const [label, M, N, I, repacked] of shapes) {
+		it(label, async (ctx) => {
+			if (!gpu.sdot || !gpu.subgroups) ctx.skip();
+			const mk = (n: number, k: number, seed: number): Linear => {
+				const q = quantize(toBf16(rand(n * k, seed)), n, k, 'q8');
+				if (!repacked) return { fmt: 'q8', N: n, K: k, G: 64, w: gpu.upload(q.words), scales: gpu.upload(q.scales) };
+				const tn = 4, wgX = 16, tileN = tn * wgX, nT = Math.ceil(n / tileN);
+				const w = gpu.buffer(nT * (k / 16) * tileN * 16);
+				const s = gpu.buffer(nT * (k / 64) * tileN * 4);
+				const p = new Program();
+				ops.repackQ8(p, gpu.upload(q.words), gpu.upload(q.scales), w, s, n, k, tn, wgX);
+				void p.run(gpu);
+				return { fmt: 'q8', N: n, K: k, G: 64, w, scales: s, repack: { tn, wgX } };
+			};
+			const gu = mk(2 * I, N, 11);
+			const down = mk(N, I, 13);
+			const x = gpu.upload(rand(M * N, 17).map((v) => v * 4));
+			const wn = gpu.upload(rand(N, 19));
+			const outs: Float32Array[] = [];
+			for (const fuse of [false, true]) {
+				const o = new Ops(gpu, { q8Mode: 'sdot' });
+				o.fuseQuantX = fuse;
+				const hn = gpu.f32(M * N);
+				const guOut = gpu.f32(M * 2 * I);
+				const act = gpu.f32(M * I);
+				const y = gpu.upload(rand(M * N, 23));
+				const prog = new Program();
+				o.normLinear(prog, view(x, N), wn, view(hn, N), gu, view(guOut, 2 * I), M, N, 1e-5);
+				o.siluMulLinear(prog, guOut, act, down, view(y, N), M, I, { acc: true });
+				const labels = prog.ops.map((d) => d.label);
+				expect(labels.includes('rmsnorm_quantX') && labels.includes('silu_mul_quantX')).toBe(fuse);
+				await prog.run(gpu);
+				outs.push(new Float32Array([...(await gpu.readF32(guOut, M * 2 * I)), ...(await gpu.readF32(y, M * N))]));
+				o.destroy();
+			}
+			expect(sameBits(outs[1], outs[0])).toBe(0);
+		});
+	}
+});
+
+describe('direct q4a/q3a kernels with offset / strided x views match tiledWGSL', () => {
+	// [label, fmt, G, M, N, K, x row stride, x element offset, repack tn]. The model reads x at an offset,
+	// e.g. the prefill fusion over rows(view(encOut, 2H), off); 4-aligned views take the direct kernels,
+	// others fall back to tiledWGSL. The last case is a real flow-decoder shape (o_proj, repacked).
+	const cases: [string, 'q4a' | 'q3a', number, number, number, number, number, number, number][] = [
+		['M=4 rows at an offset', 'q4a', 32, 4, 192, 512, 512, 3 * 512, 4],
+		['M=20 strided + offset', 'q3a', 64, 20, 128, 1024, 2048, 64, 0],
+		['M=5 strided + offset', 'q4a', 64, 5, 96, 512, 1024, 512, 2],
+		['M=1 at an offset', 'q4a', 32, 1, 320, 1024, 1024, 2 * 1024, 0],
+		['M=1 q3a at an offset', 'q3a', 64, 1, 100, 512, 512, 512, 0],
+		['M=4 unaligned (tiled fallback)', 'q4a', 32, 4, 64, 256, 258, 2, 0],
+		['flow o_proj M=88 (repacked)', 'q4a', 32, 88, 1024, 2048, 2048, 0, 2]
+	];
+	for (const [label, fmt, G, M, N, K, xs, xo, tn] of cases) {
+		it(label, async () => {
+			const q = quantize(toBf16(rand(N * K, N + K + M)), N, K, fmt, G);
+			const lin: Linear = { fmt, N, K, G, w: gpu.upload(q.words), scales: gpu.upload(q.scales), bias: gpu.upload(rand(N, 5)) };
+			const xbuf = gpu.upload(rand(xo + M * xs, 41));
+			const y0 = rand(M * N, 43);
+			const runWith = async (o: Ops, l: Linear) => {
+				const ybuf = gpu.upload(y0);
+				const prog = new Program();
+				o.linear(prog, { buf: xbuf, stride: xs, off: xo }, l, view(ybuf, N), M, { act: 'silu', acc: true });
+				await prog.run(gpu);
+				return gpu.readF32(ybuf, M * N);
+			};
+			const tiledOps = new Ops(gpu, { lowBit: 'tiled' });
+			const directOps = new Ops(gpu, { lowBit: 'direct' });
+			try {
+				const want = await runWith(tiledOps, lin);
+				expect(sameBits(await runWith(directOps, lin), want)).toBe(0);
+				if (tn) {
+					const rb = lowBitRepackBytes(N, K, G, tn);
+					const cpu = repackLowBitCpu(q.words, q.scales as Uint32Array, N, K, G, tn);
+					const rep: Linear = { ...lin, w: gpu.upload(cpu.w), scales: gpu.upload(cpu.s), repack: { tn, wgX: 16 } };
+					expect(rb.wBytes).toBe(cpu.w.byteLength);
+					expect(sameBits(await runWith(directOps, rep), want)).toBe(0);
+				}
+			} finally {
+				tiledOps.destroy();
+				directOps.destroy();
+			}
+		});
+	}
 });

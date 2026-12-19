@@ -1,10 +1,13 @@
-/** Per-op GPU time for one patch (flow + AR) and one vocoder chunk. Usage: tsx scripts/profile.ts [bf16|q8|q4] [steps] */
+/** Per-op GPU time for one patch (flow + AR) and one vocoder chunk. Usage: tsx scripts/profile.ts [bf16|q8|q4_k_m|q4_k_s] [steps] */
 import { webgpu, engineSources } from '../src/lib/caramel/tests/harness';
 import { CaramelEngine } from '../src/lib/caramel/engine';
+import type { WeightFormat } from '../src/lib/caramel/model';
 import { Program, type Dispatch } from '../src/lib/caramel/gpu';
 import { promptIds } from '../src/lib/caramel/text';
 const log = (...a: unknown[]) => process.stderr.write(a.join(' ') + '\n');
-const format = (process.argv[2] ?? 'bf16') as 'bf16' | 'q8' | 'q4';
+const FORMATS: WeightFormat[] = ['bf16', 'q8', 'q4_k_m', 'q4_k_s'];
+const format = (process.argv[2] ?? 'bf16') as WeightFormat;
+if (!FORMATS.includes(format)) throw new Error(`Unknown format ${format}; expected ${FORMATS.join(', ')}`);
 const steps = Number(process.argv[3] ?? 16);
 const engine = await CaramelEngine.load(await webgpu(), await engineSources(), { format });
 const g = engine.gpu;
