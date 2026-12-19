@@ -24,7 +24,7 @@ export type VocMode = 'baseline' | 'f32_repack' | 'f16_repack';
 export type Q8Mode = 'baseline' | 'f16_sg' | 'sdot';
 /**
  * Kernels for q4a / q3a weights (the Balanced / Compact presets). `direct` is barrier-free and
- * bit-identical to `tiled` (see lowBitDirectWGSL); only the speed differs between GPUs.
+ * bit-identical to `tiled` (see directLinearWGSL); only the speed differs between GPUs.
  */
 export type LowBitMode = 'tiled' | 'direct';
 
@@ -33,14 +33,15 @@ export interface PerfOpts {
 	q8Mode?: Q8Mode;
 	lowBit?: LowBitMode;
 	/**
-	 * Run bf16 linears that would take tiledWGSL (M >= 2) on `directF32WGSL`: the same arithmetic in
-	 * the same order (bit-identical), without workgroup memory. Default: on for PowerVR only (measured
-	 * 2-9x faster there; on Apple M3 it was 0.83-1.02x at M = 22 / 88).
+	 * Run bf16 linears that would take tiledWGSL (M >= 2) on the shared direct kernel
+	 * (`directLinearWGSL`): the same arithmetic in the same order (bit-identical), without workgroup
+	 * memory. Default: on for PowerVR only (2-9x faster there; on Apple M3 0.83-1.02x at M = 22 / 88).
 	 */
 	bf16Direct?: boolean;
 	/**
-	 * Run q8 linears that would take tiledWGSL (M = 2..32: the AR stacks at best-of-4 on GPUs without
-	 * subgroups, or q8Mode baseline) on `directF32WGSL`, bit-identical. Default: on for PowerVR only.
+	 * Run q8 linears that would take tiledWGSL (M = 2..4 on GPUs without subgroups, every M >= 2 with
+	 * q8Mode baseline) on the shared direct kernel (`directLinearWGSL`), bit-identical. Default: on
+	 * for PowerVR only.
 	 */
 	q8Direct?: boolean;
 	/**

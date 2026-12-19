@@ -850,7 +850,7 @@ describe('load-time staging ring and weight slabs', () => {
 	}
 });
 
-describe('directF32WGSL (bf16Direct, q8Direct) is bit-identical to tiledWGSL', () => {
+describe('directLinearWGSL (bf16Direct, q8Direct) is bit-identical to tiledWGSL', () => {
 	// label, M, N, K, x stride pad, x offset: AR (M = 2..4), encoder / pruned flow (M = 5..32), flow
 	// (M = 88), vocoder (M = 15360, K = 32), split-K, partial tiles, strided and unaligned views.
 	const shapes: [string, number, number, number, number, number][] = [
@@ -873,8 +873,8 @@ describe('directF32WGSL (bf16Direct, q8Direct) is bit-identical to tiledWGSL', (
 		{ label: 'plain', bias: false, act: 'none' as const, acc: false },
 		{ label: 'bias+fsq', bias: true, act: 'fsq' as const, acc: false }
 	];
-	// q8Mode baseline sends q8 at every M >= 2 to tiledWGSL, the kernel q8Direct replaces (on PowerVR
-	// that is M = 2..4), so the comparison runs on any GPU.
+	// q8Mode baseline sends q8 at every M >= 2 to tiledWGSL, which q8Direct replaces bit for bit (on
+	// PowerVR that is M = 2..4), so the comparison runs on any GPU.
 	let tiledOps: Ops;
 	let directOps: Ops;
 	beforeAll(() => {
@@ -885,7 +885,7 @@ describe('directF32WGSL (bf16Direct, q8Direct) is bit-identical to tiledWGSL', (
 		tiledOps?.destroy();
 		directOps?.destroy();
 	});
-	const q8Shapes: [string, number, number, number, number, number][] = [...shapes.filter(([, M]) => M <= 32), ['M=33 (tiledWGSL)', 33, 128, 256, 0, 0]];
+	const q8Shapes: [string, number, number, number, number, number][] = [...shapes.filter(([, M]) => M <= 88), ['M=33', 33, 128, 256, 0, 0]];
 	const cases: { fmt: 'bf16' | 'q8'; G?: number; ep: (typeof epilogues)[number] }[] = [];
 	for (const ep of epilogues) cases.push({ fmt: 'bf16', ep }, { fmt: 'q8', G: 64, ep });
 	cases.push({ fmt: 'q8', G: 32, ep: epilogues[0] });
@@ -916,7 +916,7 @@ describe('directF32WGSL (bf16Direct, q8Direct) is bit-identical to tiledWGSL', (
 			expect(sameBits(outs[1], outs[0])).toBe(0);
 			// The direct kernel really ran (except for the unaligned view, which keeps tiledWGSL).
 			const samePipelines = kernels[1].length === kernels[0].length && kernels[1].every((p, i) => p === kernels[0][i]);
-			expect(samePipelines).toBe(pad % 4 !== 0 || xo % 4 !== 0 || (fmt === 'q8' && M > 32));
+			expect(samePipelines).toBe(pad % 4 !== 0 || xo % 4 !== 0);
 		});
 	}
 });

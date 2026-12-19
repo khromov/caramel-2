@@ -885,26 +885,35 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
 }
 
 // ============================================================================
-// Direct q4a / q3a kernels (barrier-free, no workgroup memory)
+// Direct linear kernels (barrier-free, no workgroup memory), one generator for every weight format
 // ============================================================================
 
+/** Weight formats `directLinearWGSL` reads. */
+export type DirectFmt = 'bf16' | 'q8' | 'q4a' | 'q3a';
+
 /**
- * Low-bit (q4a / q3a) GEMM, Y[M, N] (+)= act(X W^T + b), without workgroup memory or barriers.
+ * Linear Y[M, N] (+)= act(X W^T + b) without workgroup memory or barriers: one generator for bf16,
+ * q8, q4a and q3a weights. Only the weight decode differs between formats; the work assignment,
+ * the f32 accumulation, split-K and epilogue are shared.
  *
- * Every output is computed with exactly the arithmetic of `tiledWGSL` (kernels.ts), so the result
- * is bit-identical to it: each weight is dequantised as `f32(q) * scale + min` (the same mul-add
- * form, not fma), each output accumulates `acc = fma(x, w, acc)` from 0 in ascending K order over
- * the same split-K range [z * kPer, z * kPer + kPer), and the epilogue (bias, act, acc) or the
- * split-K partial store is the same. Only the work assignment and the weight layout differ.
+ * Each output accumulates `acc = fma(x, w, acc)` from 0 in ascending K order over the split-K range
+ * [z * kPer, z * kPer + kPer), with the weight decoded exactly as `tiledWGSL` decodes it:
+ * - bf16: the 16 bits shifted into an f32;
+ * - q8: `f32(q) * scale`;
+ * - q4a / q3a: `f32(q) * scale + min` (the same mul-add form, not fma).
+ * The epilogue (bias, act, acc) or the split-K partial store is the same too, so with tiledWGSL's
+ * split (Ops.tileShape) the result is bit-identical to tiledWGSL on any IEEE f32 GPU.
  *
- * Each thread computes `tm` rows x `tn` columns: column j of thread (lid.x) is n = wid.x * tn * wgX + j * wgX + lid.x.
+ * Each thread computes `tm` rows x `tn` columns: column j of thread lid.x is
+ * n = wid.x * tn * wgX + j * wgX + lid.x. K advances 8 values per step (32 for q3a, whose words
+ * hold 32 values), so x is read as two vec4s per row and step.
  * - repack = false: row-major weights (as loaded).
- * - repack = true (q4a only, wgX = 16): weights and scales tile-interleaved at load
+ * - repack = true (q4a, q8; wgX = 16): weights and scales tile-interleaved at load
  *   (`repackLowBitWGSL` / `repackLowBitCpu`) so the 16 lanes of a row group read 16 adjacent words.
  * X must be 4-aligned (stride and offset); rows past M are clamped on load and never stored.
  */
-export function lowBitDirectWGSL(o: {
-	fmt: 'q4a' | 'q3a';
+export function directLinearWGSL(o: {
+	fmt: DirectFmt;
 	G: number;
 	tm: number;
 	tn: number;
@@ -918,8 +927,7 @@ export function lowBitDirectWGSL(o: {
 	fsqScale?: number;
 }): string {
 	const { fmt, G, tm, tn, wgX, wgY, repack, split } = o;
-	if (repack && (fmt !== 'q4a' || wgX !== 16)) throw new Error('lowBitDirectWGSL: repack needs q4a and wgX = 16');
-	const L: string[] = [];
+	if (repack && (fmt === 'bf16' || fmt === 'q3a' || wgX !== 16)) throw new Error('directLinearWGSL: repack needs q4a or q8 and wgX = 16');
 	const accs: string[] = [];
 	for (let m = 0; m < tm; m++) for (let j = 0; j < tn; j++) accs.push(`var a${m}_${j} = 0.0;`);
 	const xRows: string[] = [];
@@ -929,8 +937,8 @@ export function lowBitDirectWGSL(o: {
 		nDecl.push(`let n${j} = nb + ${j * wgX}u;`);
 		if (!repack) nDecl.push(`let nr${j} = min(n${j}, p.N - 1u);`);
 	}
-	// One k8 step: 8 consecutive K values; xa/xb hold them for each row as two vec4s.
-	const fmaStep = (k8: string, deq: (j: number, e: number) => string, xHalf: boolean) => {
+	// One step of 8 consecutive K values: x as two vec4s per row, then the 8 weights of each column.
+	const fmaStep = (k8: string, deq: (j: number, e: number) => string) => {
 		const f: string[] = [];
 		for (let half = 0; half < 2; half++) {
 			for (let m = 0; m < tm; m++) f.push(`let x${half}_${m} = X[xr${m} + ${k8} * 2u + ${half}u];`);
@@ -939,27 +947,12 @@ export function lowBitDirectWGSL(o: {
 				for (let m = 0; m < tm; m++) for (let j = 0; j < tn; j++) f.push(`a${m}_${j} = fma(x${half}_${m}[${e - half * 4}], w${j}_${e}, a${m}_${j});`);
 			}
 		}
-		void xHalf;
 		return f;
 	};
+	// Element (one per k8 step, per q3a 32-block word) and scale index of column j.
+	const at = (j: number, i: string, rowLen: string) => (repack ? `((wid.x * ${rowLen} + ${i}) * ${tn}u + ${j}u) * 16u + lid.x` : `nr${j} * ${rowLen} + ${i}`);
 	let loop: string;
-	if (fmt === 'q4a') {
-		const wl: string[] = [];
-		for (let j = 0; j < tn; j++) {
-			if (repack) {
-				wl.push(`let u${j} = W[((wid.x * KW + k8) * ${tn}u + ${j}u) * 16u + lid.x];`);
-				wl.push(`let sm${j} = unpack2x16float(S[((wid.x * nG + (k8 * 8u) / G) * ${tn}u + ${j}u) * 16u + lid.x]);`);
-			} else {
-				wl.push(`let u${j} = W[nr${j} * KW + k8];`);
-				wl.push(`let sm${j} = unpack2x16float(S[nr${j} * nG + (k8 * 8u) / G]);`);
-			}
-		}
-		const f = fmaStep('k8', (j, e) => `f32((u${j} >> ${4 * e}u) & 0xfu) * sm${j}.x + sm${j}.y`, true);
-		loop = `for (var k8 = kBeg / 8u; k8 < kEnd / 8u; k8++) {
-    ${wl.join('\n    ')}
-    ${f.join('\n    ')}
-  }`;
-	} else {
+	if (fmt === 'q3a') {
 		const wl: string[] = [];
 		for (let j = 0; j < tn; j++) {
 			wl.push(`let b${j} = (nr${j} * KB + k32) * 3u;`);
@@ -968,12 +961,29 @@ export function lowBitDirectWGSL(o: {
 		}
 		const subs: string[] = [];
 		for (let q = 0; q < 4; q++) {
-			const f = fmaStep(`(k32 * 4u + ${q}u)`, (j, e) => `f32(unpack3(r0_${j}, r1_${j}, r2_${j}, ${q * 8 + e}u)) * sm${j}.x + sm${j}.y`, true);
+			const f = fmaStep(`(k32 * 4u + ${q}u)`, (j, e) => `f32(unpack3(r0_${j}, r1_${j}, r2_${j}, ${q * 8 + e}u)) * sm${j}.x + sm${j}.y`);
 			subs.push(`{\n    ${f.join('\n    ')}\n    }`);
 		}
 		loop = `for (var k32 = kBeg / 32u; k32 < kEnd / 32u; k32++) {
     ${wl.join('\n    ')}
     ${subs.join('\n    ')}
+  }`;
+	} else {
+		const wl: string[] = [];
+		for (let j = 0; j < tn; j++) {
+			wl.push(`let u${j} = W[${at(j, 'k8', 'K8')}];`);
+			if (fmt === 'q8') wl.push(`let sc${j} = S[${at(j, '(k8 * 8u) / G', 'nG')}];`);
+			if (fmt === 'q4a') wl.push(`let sm${j} = unpack2x16float(S[${at(j, '(k8 * 8u) / G', 'nG')}]);`);
+		}
+		const q8Shift = ['i32(W8 << 24u) >> 24u', 'i32(W8 << 16u) >> 24u', 'i32(W8 << 8u) >> 24u', 'i32(W8) >> 24u'];
+		const deq = (j: number, e: number) => {
+			if (fmt === 'bf16') return `bitcast<f32>(u${j}.${'xyzw'[e >> 1]}${e & 1 ? ' & 0xffff0000u' : ' << 16u'})`;
+			if (fmt === 'q8') return `f32(${q8Shift[e & 3].replace('W8', `u${j}.${'xy'[e >> 2]}`)}) * sc${j}`;
+			return `f32((u${j} >> ${4 * e}u) & 0xfu) * sm${j}.x + sm${j}.y`;
+		};
+		loop = `for (var k8 = kBeg / 8u; k8 < kEnd / 8u; k8++) {
+    ${wl.join('\n    ')}
+    ${fmaStep('k8', deq).join('\n    ')}
   }`;
 	}
 	const stores: string[] = [];
@@ -990,15 +1000,16 @@ export function lowBitDirectWGSL(o: {
       ${body}
     }`);
 		}
-	void L;
+	const wType = { bf16: 'vec4<u32>', q8: 'vec2<u32>', q4a: 'u32', q3a: 'u32' }[fmt];
+	const sType = fmt === 'bf16' ? null : fmt === 'q8' ? 'f32' : 'u32';
 	return /* wgsl */ `
 struct P { M: u32, N: u32, K: u32, xs: u32, xo: u32, ys: u32, yo: u32, kPer: u32 }
 @group(0) @binding(0) var<uniform> p: P;
 @group(0) @binding(1) var<storage, read> X: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read> W: array<u32>;
+@group(0) @binding(2) var<storage, read> W: array<${wType}>;
 @group(0) @binding(3) var<storage, read_write> ${split ? 'PART' : 'Y'}: array<f32>;
-@group(0) @binding(4) var<storage, read> S: array<u32>;
-${o.bias && !split ? '@group(0) @binding(5) var<storage, read> B: array<f32>;' : ''}
+${sType ? `@group(0) @binding(4) var<storage, read> S: array<${sType}>;` : ''}
+${o.bias && !split ? `@group(0) @binding(${sType ? 5 : 4}) var<storage, read> B: array<f32>;` : ''}
 ${TANH}
 ${SILU}
 ${fmt === 'q3a' ? UNPACK3 : ''}
@@ -1010,7 +1021,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
   let m0 = (wid.y * ${wgY}u + lid.y) * ${tm}u;
   let kBeg = wid.z * p.kPer;
   let kEnd = min(p.K, kBeg + p.kPer);
-  let KW = p.K / 8u;
+  let K8 = p.K / 8u;
   let KB = p.K / 32u;
   let nG = p.K / G;
   let xsV = p.xs / 4u;
@@ -1036,7 +1047,7 @@ const UNPACK3 = /* wgsl */ `fn unpack3(w0: u32, w1: u32, w2: u32, i: u32) -> u32
 }`;
 
 /**
- * Tile-interleave row-major q4a words [N, K/8] and scales [N, K/G] for `lowBitDirectWGSL` with
+ * Tile-interleave row-major q4a words [N, K/8] and scales [N, K/G] for `directLinearWGSL` with
  * repack = true: word (n, k8) -> ((t * K/8 + k8) * tn + j) * 16 + l where n = t * tn * 16 + j * 16 + l.
  * Rows past N (tile padding) are zero and never stored.
  */
@@ -1068,29 +1079,34 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
   }
 }`;
 
-/** CPU version of `repackLowBitWGSL` (for weights that arrive pre-quantised: no GPU staging copy). */
-export function repackLowBitCpu(words: Uint32Array, scales: Uint32Array, N: number, K: number, G: number, tn: number): { w: Uint32Array; s: Uint32Array } {
+/**
+ * CPU version of `repackLowBitWGSL` (for weights that arrive pre-quantised: no GPU staging copy).
+ * `ew` is the words per 8 K values: 1 for q4a, 2 for q8 (directLinearWGSL's q8 tile layout, same
+ * interleave with two-word elements; its f32 scales are moved as bits).
+ */
+export function repackLowBitCpu(words: Uint32Array, scales: Uint32Array, N: number, K: number, G: number, tn: number, ew = 1): { w: Uint32Array; s: Uint32Array } {
 	const KW = K / 8;
 	const nG = K / G;
 	const tileN = tn * 16;
 	const nT = Math.ceil(N / tileN);
-	const w = new Uint32Array(nT * KW * tileN);
+	const w = new Uint32Array(nT * KW * tileN * ew);
 	const s = new Uint32Array(nT * nG * tileN);
 	for (let n = 0; n < N; n++) {
 		const t = Math.floor(n / tileN);
 		const r = n % tileN;
 		const lane = (Math.floor(r / 16) % tn) * 16 + (r % 16);
-		for (let k8 = 0; k8 < KW; k8++) w[(t * KW + k8) * tileN + lane] = words[n * KW + k8];
+		if (ew === 1) for (let k8 = 0; k8 < KW; k8++) w[(t * KW + k8) * tileN + lane] = words[n * KW + k8];
+		else for (let k8 = 0; k8 < KW; k8++) for (let i = 0; i < ew; i++) w[((t * KW + k8) * tileN + lane) * ew + i] = words[(n * KW + k8) * ew + i];
 		for (let g = 0; g < nG; g++) s[(t * nG + g) * tileN + lane] = scales[n * nG + g];
 	}
 	return { w, s };
 }
 
-/** Bytes of the tile-interleaved q4a weights and scales (`repackLowBitWGSL`). */
-export function lowBitRepackBytes(N: number, K: number, G: number, tn: number): { wBytes: number; sBytes: number } {
+/** Bytes of the tile-interleaved weights and scales (`repackLowBitWGSL`; `ew` as in repackLowBitCpu). */
+export function lowBitRepackBytes(N: number, K: number, G: number, tn: number, ew = 1): { wBytes: number; sBytes: number } {
 	const tileN = tn * 16;
 	const nT = Math.ceil(N / tileN);
-	return { wBytes: nT * (K / 8) * tileN * 4, sBytes: nT * (K / G) * tileN * 4 };
+	return { wBytes: nT * (K / 8) * tileN * 4 * ew, sBytes: nT * (K / G) * tileN * 4 };
 }
 
 /**
@@ -1305,92 +1321,3 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
 }`;
 }
 
-// ============================================================================
-// Direct (barrier-free) bf16 / q8 GEMM, bit-identical to tiledWGSL
-// ============================================================================
-
-/**
- * bf16 or q8 GEMM, Y[M, N] (+)= act(X W^T + b), without workgroup memory or barriers, computing
- * every output with exactly the arithmetic of `tiledWGSL` (kernels.ts): each weight is decoded as
- * tiledWGSL does (bf16: the bits shifted into an f32; q8: `f32(q) * scale`), each output
- * accumulates `acc = fma(x, w, acc)` from 0 in ascending K order over the same split-K range
- * [z * kPer, z * kPer + kPer), and the epilogue (bias, act, acc) or the split-K partial store is the
- * same. Only the work assignment differs: each thread computes `tm` rows x `tn` columns, column j
- * of thread lid.x being n = wid.x * tn * wgX + j * wgX + lid.x, reading row-major weights.
- * X must be 4-aligned (stride and offset); rows past M are clamped on load and never stored.
- */
-export function directF32WGSL(o: {
-	fmt: 'bf16' | 'q8';
-	G: number;
-	tm: number;
-	tn: number;
-	wgX: number;
-	wgY: number;
-	split: boolean;
-	bias: boolean;
-	act: Act;
-	acc: boolean;
-	fsqScale?: number;
-}): string {
-	const { fmt, G, tm, tn, wgX, wgY, split } = o;
-	const q8 = fmt === 'q8';
-	const accs: string[] = [];
-	for (let m = 0; m < tm; m++) for (let j = 0; j < tn; j++) accs.push(`var a${m}_${j} = 0.0;`);
-	const decl: string[] = [];
-	for (let j = 0; j < tn; j++) decl.push(`let n${j} = nb + ${j * wgX}u;`, `let nr${j} = min(n${j}, p.N - 1u);`);
-	for (let m = 0; m < tm; m++) decl.push(`let xr${m} = min(m0 + ${m}u, p.M - 1u) * xsV + xoV;`);
-	const body: string[] = [];
-	for (let j = 0; j < tn; j++) body.push(q8 ? `let u${j} = W[nr${j} * KW + k4]; let sc${j} = S[nr${j} * nG + (k4 * 4u) / G];` : `let u${j} = W[nr${j} * KW + k4];`);
-	for (let m = 0; m < tm; m++) body.push(`let x${m} = X[xr${m} + k4];`);
-	const dq = (j: number, e: number) =>
-		q8
-			? [`f32(i32(u${j} << 24u) >> 24u)`, `f32(i32(u${j} << 16u) >> 24u)`, `f32(i32(u${j} << 8u) >> 24u)`, `f32(i32(u${j}) >> 24u)`][e] + ` * sc${j}`
-			: [`bitcast<f32>(u${j}.x << 16u)`, `bitcast<f32>(u${j}.x & 0xffff0000u)`, `bitcast<f32>(u${j}.y << 16u)`, `bitcast<f32>(u${j}.y & 0xffff0000u)`][e];
-	for (let e = 0; e < 4; e++) {
-		for (let j = 0; j < tn; j++) body.push(`let w${j}_${e} = ${dq(j, e)};`);
-		for (let m = 0; m < tm; m++) for (let j = 0; j < tn; j++) body.push(`a${m}_${j} = fma(x${m}[${e}], w${j}_${e}, a${m}_${j});`);
-	}
-	const stores: string[] = [];
-	for (let m = 0; m < tm; m++)
-		for (let j = 0; j < tn; j++) {
-			const st = split
-				? `PART[(wid.z * p.M + m0 + ${m}u) * p.N + n${j}] = a${m}_${j};`
-				: `let n = n${j};
-      var v = a${m}_${j}${o.bias ? ' + B[n]' : ''};
-      ${actExpr(o.act, o.fsqScale)}
-      let yi = (m0 + ${m}u) * p.ys + p.yo + n;
-      ${o.acc ? 'Y[yi] = Y[yi] + v;' : 'Y[yi] = v;'}`;
-			stores.push(`if (m0 + ${m}u < p.M && n${j} < p.N) {
-      ${st}
-    }`);
-		}
-	return /* wgsl */ `
-struct P { M: u32, N: u32, K: u32, xs: u32, xo: u32, ys: u32, yo: u32, kPer: u32 }
-@group(0) @binding(0) var<uniform> p: P;
-@group(0) @binding(1) var<storage, read> X: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read> W: array<${q8 ? 'u32' : 'vec2<u32>'}>;
-@group(0) @binding(3) var<storage, read_write> ${split ? 'PART' : 'Y'}: array<f32>;
-${q8 ? '@group(0) @binding(4) var<storage, read> S: array<f32>;' : ''}
-${o.bias && !split ? `@group(0) @binding(${q8 ? 5 : 4}) var<storage, read> B: array<f32>;` : ''}
-${TANH}
-${SILU}
-${q8 ? `const G = ${G}u;` : ''}
-
-@compute @workgroup_size(${wgX}, ${wgY})
-fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-  let nb = wid.x * ${tn * wgX}u + lid.x;
-  let m0 = (wid.y * ${wgY}u + lid.y) * ${tm}u;
-  let kBeg = wid.z * p.kPer;
-  let kEnd = min(p.K, kBeg + p.kPer);
-  let KW = p.K / 4u;
-  ${q8 ? 'let nG = p.K / G;' : ''}
-  let xsV = p.xs / 4u;
-  let xoV = p.xo / 4u;
-  ${decl.join('\n  ')}
-  ${accs.join('\n  ')}
-  for (var k4 = kBeg / 4u; k4 < kEnd / 4u; k4++) {
-    ${body.join('\n    ')}
-  }
-  ${stores.join('\n  ')}
-}`;
-}
