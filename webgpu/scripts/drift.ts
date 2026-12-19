@@ -2,20 +2,25 @@
  * Quantisation drift and speed. For each weight format: teacher-forced per-step error vs the
  * f32 reference, free-running takes compared by log-mel distance against MLX f32 and bf16,
  * and WAVs written to webgpu/generations/ for listening.
- * Usage: tsx scripts/drift.ts bf16 q8 q4
+ * Usage: tsx scripts/drift.ts [bf16] [q8] [q4_k_m] [q4_k_s]   (default: all four)
  */
 import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { webgpu, engineSources, Fixture, CASES, compare, ROOT } from '../src/lib/caramel/tests/harness';
 import { melDistance } from '../src/lib/caramel/tests/audio-metrics';
 import { CaramelEngine } from '../src/lib/caramel/engine';
+import type { WeightFormat } from '../src/lib/caramel/model';
 import { promptIds } from '../src/lib/caramel/text';
 import { encodeWav } from '../src/lib/caramel/wav';
 const log = (...a: unknown[]) => process.stderr.write(a.join(' ') + '\n');
 const out = path.join(ROOT, 'webgpu', 'generations');
 mkdirSync(out, { recursive: true });
 
-const formats = (process.argv.slice(2).length ? process.argv.slice(2) : ['bf16', 'q8', 'q4']) as ('bf16' | 'q8' | 'q4')[];
+const FORMATS: WeightFormat[] = ['bf16', 'q8', 'q4_k_m', 'q4_k_s'];
+const args = process.argv.slice(2);
+const bad = args.filter((a) => !(FORMATS as string[]).includes(a));
+if (bad.length) throw new Error(`Unknown format(s) ${bad.join(', ')}; expected ${FORMATS.join(', ')}`);
+const formats = (args.length ? args : FORMATS) as WeightFormat[];
 const rows: string[] = [];
 for (const name of CASES) {
 	const a = await (await Fixture.open('f32', name)).f32('wav');
