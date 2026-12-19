@@ -3,7 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { defaultPerfOpts, Gpu, Program, refBuffer, refOffset, resolvePerfOpts, SlabPool, view, type BufRef } from '../gpu';
 import { Loader } from '../model';
 import { memorySource, openSafetensors } from '../safetensors';
-import { Ops, q8F16EmuSelfTest, type Linear } from '../ops';
+import { Ops, attnSmallSelfTest, q8F16EmuSelfTest, type Linear } from '../ops';
 import { dequantize, quantize, unpack2x16float, weightBytesFor, type QuantFmt } from '../quant';
 import { lowBitGemvWGSL, lowBitRepackBytes, repackLowBitCpu, repackQ8Cpu } from '../kernels_fast';
 import { GROUPS, linearWGSL } from '../kernels';
@@ -175,6 +175,7 @@ describe('fast safe Z2/Z3 kernels', () => {
 			q8F16Emu: false,
 			bf16Direct: false,
 			q8Direct: false,
+			attnSmall: false,
 			l11Prune: true,
 			pipelineSync: true
 		});
@@ -185,6 +186,7 @@ describe('fast safe Z2/Z3 kernels', () => {
 			q8F16Emu: false,
 			bf16Direct: false,
 			q8Direct: false,
+			attnSmall: false,
 			l11Prune: true,
 			pipelineSync: true
 		});
@@ -198,13 +200,14 @@ describe('fast safe Z2/Z3 kernels', () => {
 			q8F16Emu: false,
 			bf16Direct: false,
 			q8Direct: false,
+			attnSmall: false,
 			l11Prune: true,
 			pipelineSync: true
 		});
 		// PowerVR (Pixel 10 Pro: 32..128-wide subgroups, so none enabled) takes the q1TiledF16WGSL replacement.
 		const dev = (overrides: Partial<Gpu>) => ({ f16: false, subgroups: false, subgroupSize: 0, sdot: false, info: { vendor: '' }, ...overrides }) as Gpu;
 		const pvr = dev({ f16: true, subgroups: false, sdot: true, info: { vendor: 'img-tec' } as GPUAdapterInfo });
-		expect(defaultPerfOpts(pvr)).toMatchObject({ q8Mode: 'f16_sg', q8F16Emu: true, bf16Direct: true, q8Direct: true });
+		expect(defaultPerfOpts(pvr)).toMatchObject({ q8Mode: 'f16_sg', q8F16Emu: true, bf16Direct: true, q8Direct: true, attnSmall: true });
 		expect(resolvePerfOpts(pvr).q8F16Emu).toBe(true);
 		expect(resolvePerfOpts(pvr, { q8F16Emu: false }).q8F16Emu).toBe(false);
 		// Never without shader-f16 or with subgroups, and never for another numeric q8 path.
@@ -217,6 +220,7 @@ describe('fast safe Z2/Z3 kernels', () => {
 		expect(resolvePerfOpts(apple).bf16Direct).toBe(false);
 		expect(resolvePerfOpts(apple, { bf16Direct: true }).bf16Direct).toBe(true);
 		expect(resolvePerfOpts(apple).q8Direct).toBe(false);
+		expect(resolvePerfOpts(apple).attnSmall).toBe(false);
 		expect(resolvePerfOpts(apple, { q8F16Emu: true }).q8F16Emu).toBe(true);
 	});
 
@@ -231,6 +235,7 @@ describe('fast safe Z2/Z3 kernels', () => {
 			q8F16Emu: false,
 			bf16Direct: false,
 			q8Direct: false,
+			attnSmall: false,
 			l11Prune: false,
 			pipelineSync: true
 		});
@@ -1106,4 +1111,77 @@ describe('directF32WGSL (bf16Direct, q8Direct) is bit-identical to tiledWGSL', (
 			expect(samePipelines).toBe(pad % 4 !== 0 || xo % 4 !== 0 || (fmt === 'q8' && M > 32));
 		});
 	}
+});
+
+/**
+ * attnPvSmallWGSL adds attnPvWGSL's exp terms in the same tree, but compilers may reassociate an
+ * unrolled sum: on Apple's Metal the last bits differ, on PowerVR they match. As with q8F16Emu, the
+ * engine checks the bits at load (attnSmallSelfTest); here the outputs must be bit-identical on
+ * PowerVR and within f32 rounding elsewhere, and the self-test's verdict must agree with them.
+ */
+describe('attnPvSmallWGSL (attnSmall) vs attnPvWGSL', () => {
+	// label, B, L (queries), S (keys), H, kvh, causal, query rows offset (pruned last flow layer)
+	const cases: [string, number, number, number, number, number, boolean, number][] = [
+		['flow, best-of-4 (CFG doubles B)', 8, 11, 11, 16, 2, false, 0],
+		['flow, pruned last layer', 8, 4, 11, 16, 2, false, 7],
+		['encoder', 4, 5, 5, 16, 2, false, 0],
+		['causal', 2, 9, 9, 16, 2, true, 0],
+		['one key', 2, 1, 1, 16, 2, false, 0],
+		['32 keys', 1, 3, 32, 8, 2, false, 0],
+		['33 keys (attnPvWGSL)', 1, 3, 33, 8, 2, false, 0]
+	];
+	let refOps: Ops;
+	let newOps: Ops;
+	beforeAll(() => {
+		refOps = new Ops(gpu, {});
+		newOps = new Ops(gpu, { attnSmall: true });
+	});
+	afterAll(() => {
+		refOps?.destroy();
+		newOps?.destroy();
+	});
+	it.each(cases)('%s', async (_l, B, L, S, H, kvh, causal, start) => {
+		const qDim = H * 128;
+		const st = qDim + 2 * kvh * 128;
+		// Scores spread wide enough that some exp terms underflow and the maximum matters.
+		const qkv = gpu.upload(rand(B * S * st, B * 31 + S).map((v) => v * 4));
+		const outs: Float32Array[] = [];
+		for (const o of [refOps, newOps]) {
+			const out = gpu.f32(B * L * qDim);
+			const scores = gpu.f32(B * H * L * S);
+			const prog = new Program();
+			o.attention(prog, {
+				qkv: { buf: qkv, stride: st, off: start * st },
+				out: view(out, qDim),
+				scores,
+				B,
+				L,
+				H,
+				kvh,
+				S,
+				causal,
+				past: 0,
+				usePos: false,
+				qBatchStride: S * st
+			});
+			await prog.run(gpu);
+			outs.push(await gpu.readF32(out, B * L * qDim));
+		}
+		if (/img-tec|imagination/i.test(gpu.info.vendor ?? '') || S > 32) expect(sameBits(outs[1], outs[0])).toBe(0);
+		let maxDiff = 0;
+		let maxRef = 0;
+		for (let i = 0; i < outs[0].length; i++) {
+			maxDiff = Math.max(maxDiff, Math.abs(outs[0][i] - outs[1][i]));
+			maxRef = Math.max(maxRef, Math.abs(outs[0][i]));
+		}
+		expect(maxDiff).toBeLessThanOrEqual(1e-5 * maxRef);
+	});
+
+	it('the load-time self-test agrees with the kernels (passes on PowerVR)', async () => {
+		const check = await attnSmallSelfTest(gpu, {});
+		expect(check.cases).toBe(6);
+		expect(check.ok).toBe(check.failed.length === 0);
+		if (/img-tec|imagination/i.test(gpu.info.vendor ?? '')) expect(check.failed).toEqual([]);
+		console.log(`attnSmallSelfTest on ${gpu.info.vendor}/${gpu.info.architecture}: ok=${check.ok} in ${check.ms.toFixed(0)} ms${check.ok ? '' : `, differs in: ${check.failed.join('; ')}`}`);
+	});
 });

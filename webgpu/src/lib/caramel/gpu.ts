@@ -51,6 +51,14 @@ export interface PerfOpts {
 	 * subgroups, or q8Mode baseline) on `directF32WGSL`, bit-identical. Default: on for PowerVR only.
 	 */
 	q8Direct?: boolean;
+	/**
+	 * Attention over at most 32 keys without a KV cache (the flow decoder's and the feature encoder's
+	 * self-attention) on `attnPvSmallWGSL`, which adds the same terms in the same order as
+	 * attnPvWGSL without its barriers. A compiler may still reassociate the sum (Metal does), so the
+	 * engine checks the bits at load (`attnSmallSelfTest`) and keeps attnPvWGSL where they differ.
+	 * Default: on for PowerVR only.
+	 */
+	attnSmall?: boolean;
 	l11Prune?: boolean;
 	pipelineSync?: boolean;
 }
@@ -79,6 +87,7 @@ export function defaultPerfOpts(gpu: Gpu): Required<PerfOpts> {
 		q8F16Emu: powervr && gpu.f16 && !gpu.subgroups,
 		bf16Direct: powervr,
 		q8Direct: powervr,
+		attnSmall: powervr,
 		l11Prune: true,
 		pipelineSync: true
 	};
@@ -115,6 +124,7 @@ export function resolvePerfOpts(gpu: Gpu, opts: PerfOpts = {}): Required<PerfOpt
 		q8F16Emu: (opts.q8F16Emu ?? d.q8F16Emu) && gpu.f16 && !gpu.subgroups && q8Mode === 'f16_sg',
 		bf16Direct: opts.bf16Direct ?? d.bf16Direct,
 		q8Direct: opts.q8Direct ?? d.q8Direct,
+		attnSmall: opts.attnSmall ?? d.attnSmall,
 		l11Prune: opts.l11Prune ?? d.l11Prune,
 		pipelineSync: opts.pipelineSync ?? d.pipelineSync
 	};

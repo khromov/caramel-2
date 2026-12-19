@@ -56,6 +56,8 @@ export class Ops {
 	readonly bf16Direct: boolean;
 	/** q8 linears that would run tiledWGSL (M <= 32) run directF32WGSL instead (bit-identical; see PerfOpts.q8Direct). */
 	readonly q8Direct: boolean;
+	/** Attention over <= 32 keys without a KV cache uses attnPvSmallWGSL (bit-identical; see PerfOpts.attnSmall). */
+	readonly attnSmall: boolean;
 	/** Fuse rmsnorm / siluMul with the SDOT activation quantiser (bit-identical; see normLinear). */
 	fuseQuantX = true;
 	/** Tuning knobs for the skinny linear kernel (rows per thread by M). */
@@ -85,6 +87,7 @@ export class Ops {
 		this.q8F16Emu = perf.q8F16Emu ?? false;
 		this.bf16Direct = perf.bf16Direct ?? false;
 		this.q8Direct = perf.q8Direct ?? false;
+		this.attnSmall = perf.attnSmall ?? false;
 	}
 
 	destroy(): void {
@@ -705,7 +708,9 @@ export class Ops {
 		const up = this.arena.alloc([
 			a.L, a.S, a.H, group, v.s, v.o, v.b, v.h, a.out.stride, a.out.off, a.usePos ? 1 : 0, 0, 0, 0, 0, 0
 		]);
-		this.d(prog, K.attnPvWGSL, 'attn_pv', [up, a.scores, v.buf, a.out.buf, this.pos], [a.L, a.H, a.B]);
+		// Without a cache the key count is S; small rows skip attnPvWGSL's barriers (same bits).
+		const pv = this.attnSmall && !a.usePos && a.S <= 32 ? K.attnPvSmallWGSL(Math.max(1, 2 ** Math.ceil(Math.log2(a.S)))) : K.attnPvWGSL;
+		this.d(prog, pv, 'attn_pv', [up, a.scores, v.buf, a.out.buf, this.pos], [a.L, a.H, a.B]);
 	}
 
 	/**
@@ -817,9 +822,9 @@ export class Ops {
 	}
 }
 
-/** Outcome of `q8F16EmuSelfTest`. */
+/** Outcome of a load-time bitwise self-test (`q8F16EmuSelfTest`, `attnSmallSelfTest`). */
 export interface Q8F16EmuCheck {
-	/** Every case gave the same bits with q8F16EmuWGSL as with q1TiledF16WGSL. */
+	/** Every case gave the same bits with the new kernel as with the one it replaces. */
 	ok: boolean;
 	/** Wall time of the check (pipelines compiled here are reused by the model). */
 	ms: number;
@@ -931,6 +936,104 @@ export async function q8F16EmuSelfTest(gpu: Gpu, perf: PerfOpts): Promise<Q8F16E
 	} finally {
 		ref.destroy();
 		emu.destroy();
+		for (const b of bufs) gpu.release(b);
+	}
+	return { ok: failed.length === 0, ms: performance.now() - t0, cases: cases.length, failed };
+}
+
+/**
+ * Bitwise self-test of attnPvSmallWGSL against attnPvWGSL, run at engine load when `attnSmall` is
+ * on. The two add the same exp terms in the same tree, but a compiler may reassociate the unrolled
+ * sum (Apple's Metal compiler does, so on the Mac they differ in the last bits), so the engine uses
+ * attnPvSmallWGSL only where this check finds them identical (it holds on PowerVR). Cases: the flow
+ * decoder's and the feature encoder's shapes, the pruned last flow layer, causal masking, 1 and 32
+ * keys, with scores wide enough that exp terms underflow.
+ */
+export async function attnSmallSelfTest(gpu: Gpu, perf: PerfOpts): Promise<Q8F16EmuCheck> {
+	const t0 = performance.now();
+	const ref = new Ops(gpu, { ...perf, attnSmall: false });
+	const small = new Ops(gpu, { ...perf, attnSmall: true });
+	const bufs: GPUBuffer[] = [];
+	let seed = 0x6b43a9b5;
+	const rnd = () => {
+		seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+		return (seed + 0.5) / 4294967296;
+	};
+	const randn = () => Math.sqrt(-2 * Math.log(rnd())) * Math.cos(2 * Math.PI * rnd());
+	// label, B, L, S, H, kvh, causal, first query row
+	const cases: [string, number, number, number, number, number, boolean, number][] = [
+		['flow', 8, 11, 11, 16, 2, false, 0],
+		['flow, pruned layer', 8, 4, 11, 16, 2, false, 7],
+		['encoder', 4, 5, 5, 16, 2, false, 0],
+		['causal', 2, 9, 9, 16, 2, true, 0],
+		['one key', 2, 1, 1, 16, 2, false, 0],
+		['32 keys', 1, 3, 32, 8, 2, false, 0]
+	];
+	const prog = new Program();
+	const outs: { label: string; n: number; ref: GPUBuffer; small: GPUBuffer }[] = [];
+	const failed: string[] = [];
+	try {
+		for (const [label, B, L, S, H, kvh, causal, start] of cases) {
+			const qDim = H * 128;
+			const st = qDim + 2 * kvh * 128;
+			const qkv = gpu.upload(new Float32Array(B * S * st).map(() => 4 * randn()), 'attn_check');
+			bufs.push(qkv);
+			const pair: GPUBuffer[] = [];
+			for (const o of [ref, small]) {
+				const out = gpu.f32(B * L * qDim, 'attn_check');
+				const scores = gpu.f32(B * H * L * S, 'attn_check');
+				bufs.push(out, scores);
+				o.attention(prog, {
+					qkv: { buf: qkv, stride: st, off: start * st },
+					out: view(out, qDim),
+					scores,
+					B,
+					L,
+					H,
+					kvh,
+					S,
+					causal,
+					past: 0,
+					usePos: false,
+					qBatchStride: S * st
+				});
+				pair.push(out);
+			}
+			outs.push({ label, n: B * L * qDim, ref: pair[0], small: pair[1] });
+		}
+		const total = outs.reduce((a, o) => a + 2 * o.n, 0);
+		const rb = gpu.device.createBuffer({ size: total * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST, label: 'attn_check_read' });
+		try {
+			const enc = gpu.device.createCommandEncoder();
+			const pass = enc.beginComputePass();
+			prog.encode(pass);
+			pass.end();
+			let off = 0;
+			for (const o of outs) {
+				enc.copyBufferToBuffer(o.ref, 0, rb, off * 4, o.n * 4);
+				enc.copyBufferToBuffer(o.small, 0, rb, (off + o.n) * 4, o.n * 4);
+				off += 2 * o.n;
+			}
+			gpu.device.queue.submit([enc.finish()]);
+			await rb.mapAsync(GPUMapMode.READ);
+			const all = new Uint32Array(rb.getMappedRange());
+			off = 0;
+			for (const o of outs) {
+				for (let i = 0; i < o.n; i++) {
+					if (all[off + i] !== all[off + o.n + i]) {
+						failed.push(o.label);
+						break;
+					}
+				}
+				off += 2 * o.n;
+			}
+			rb.unmap();
+		} finally {
+			rb.destroy();
+		}
+	} finally {
+		ref.destroy();
+		small.destroy();
 		for (const b of bufs) gpu.release(b);
 	}
 	return { ok: failed.length === 0, ms: performance.now() - t0, cases: cases.length, failed };

@@ -433,6 +433,51 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
   O[(b * p.L + l) * p.os + p.oo + h * 128u + d] = acc * inv;
 }`;
 
+/**
+ * `attnPvWGSL` for rows of at most `T` keys (T a power of two <= 128, the key count fixed by p.S),
+ * without workgroup memory or barriers, giving the same bits: every thread finds the row maximum
+ * itself (max is exact in any order) and adds the exp terms in the exact tree attnPvWGSL's 128 lanes
+ * use (lane s holds term s, lanes >= the key count hold 0, then lower + upper halves at offsets
+ * T/2 .. 1; the levels above T only add those zeros). The weighted sum of V and the final scale are
+ * the same expressions. One workgroup of 128 threads (head dim) per (query, head, sequence).
+ */
+export function attnPvSmallWGSL(T: number): string {
+	if (T < 1 || T > 128 || (T & (T - 1)) !== 0) throw new Error(`attnPvSmallWGSL: T=${T} must be a power of two <= 128`);
+	const terms: string[] = [];
+	for (let i = 0; i < T; i++) terms.push(`var e${i} = select(0.0, exp(SC[sb + ${i}u] - mx), ${i}u < nkeys);`);
+	for (let off = T / 2; off >= 1; off /= 2) for (let i = 0; i < off; i++) terms.push(`e${i} = e${i} + e${i + off};`);
+	return /* wgsl */ `
+struct P {
+  L: u32, S: u32, H: u32, group: u32, vs: u32, vo: u32, vb: u32, vh: u32,
+  os: u32, oo: u32, usePos: u32, _a: u32, _b: u32, _c: u32, _d: u32, _e: u32
+}
+@group(0) @binding(0) var<uniform> p: P;
+@group(0) @binding(1) var<storage, read> SC: array<f32>;
+@group(0) @binding(2) var<storage, read> V: array<f32>;
+@group(0) @binding(3) var<storage, read_write> O: array<f32>;
+@group(0) @binding(4) var<storage, read> POS: array<u32>;
+
+@compute @workgroup_size(128)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) d: u32) {
+  let l = wid.x;
+  let h = wid.y;
+  let b = wid.z;
+  var nkeys = p.S;
+  if (p.usePos != 0u) { nkeys = POS[0] + 1u; }
+  let sb = ((b * p.H + h) * p.L + l) * p.S;
+  var mx = -3.4e38;
+  for (var s = 0u; s < nkeys; s++) { mx = max(mx, SC[sb + s]); }
+  ${terms.join('\n  ')}
+  let inv = 1.0 / e0;
+  let vbase = b * p.vb + (h / p.group) * p.vh + p.vo + d;
+  var acc = 0.0;
+  for (var s = 0u; s < nkeys; s++) {
+    acc = fma(exp(SC[sb + s] - mx), V[vbase + s * p.vs], acc);
+  }
+  O[(b * p.L + l) * p.os + p.oo + h * 128u + d] = acc * inv;
+}`;
+}
+
 /** SwiGLU gate: Y[m, i] = silu(G[m, i]) * G[m, I + i]. */
 export const siluMulWGSL = /* wgsl */ `
 struct P { M: u32, I: u32, _a: u32, _b: u32 }

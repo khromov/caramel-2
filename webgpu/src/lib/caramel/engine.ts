@@ -2,7 +2,7 @@ import { Gpu, resolvePerfOpts, type GpuOptions, type PerfOpts, type Q8Mode, type
 import { Helpers } from './helpers';
 import { bf16ToF32, type ScheduleName } from './math';
 import { AcousticModel, Generator, type CaramelConfig, type LoadProgress, type WeightFormat } from './model';
-import { Ops, q8F16EmuSelfTest, type Q8F16EmuCheck } from './ops';
+import { Ops, attnSmallSelfTest, q8F16EmuSelfTest, type Q8F16EmuCheck } from './ops';
 import { policyForFormat, type QuantPolicy } from './quant';
 import { openSafetensors, type ByteSource } from './safetensors';
 import { medianDuration, normalizeRefVec, scoreCandidate } from './score';
@@ -92,6 +92,8 @@ export class CaramelEngine {
 	 * from q1TiledF16WGSL); null when q8F16Emu was not requested for this device.
 	 */
 	q8F16EmuCheck: Q8F16EmuCheck | null = null;
+	/** The same for PerfOpts.attnSmall (attnPvSmallWGSL vs attnPvWGSL); null when not requested. */
+	attnSmallCheck: Q8F16EmuCheck | null = null;
 	private vstream: VocoderStream;
 	private gens = new Map<string, Generator>();
 	private busy = false;
@@ -129,6 +131,16 @@ export class CaramelEngine {
 				if (!emuCheck.ok) {
 					console.warn(`q8F16Emu off: differs from q1TiledF16WGSL on this GPU (${emuCheck.failed.join('; ')})`);
 					perf = { ...perf, q8F16Emu: false };
+				}
+			}
+			// attnPvSmallWGSL adds the same terms in the same tree as attnPvWGSL, which a compiler may
+			// still reassociate (Metal does): use it only where the bits match.
+			let attnCheck: Q8F16EmuCheck | null = null;
+			if (perf.attnSmall) {
+				attnCheck = await attnSmallSelfTest(gpu, perf);
+				if (!attnCheck.ok) {
+					console.warn(`attnSmall off: differs from attnPvWGSL on this GPU (${attnCheck.failed.join('; ')})`);
+					perf = { ...perf, attnSmall: false };
 				}
 			}
 			const ops = new Ops(gpu, perf);
@@ -172,6 +184,7 @@ export class CaramelEngine {
 			await gpu.device.queue.onSubmittedWorkDone();
 			const engine = new CaramelEngine(gpu, ops, helpers, am, voc, perf, !!opts.lowMemory);
 			engine.q8F16EmuCheck = emuCheck;
+			engine.attnSmallCheck = attnCheck;
 			return engine;
 		} catch (e) {
 			gpu.destroy();
