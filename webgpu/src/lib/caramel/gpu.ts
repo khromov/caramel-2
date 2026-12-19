@@ -298,8 +298,6 @@ export class SlabPool {
 	static readonly SLAB = 8 * 1024 * 1024;
 	/** Dawn's Vulkan backend gives buffers of at least this size their own allocation. */
 	static readonly DEDICATED = 4 * 1024 * 1024;
-	/** Item alignment in bytes; 0 = the device's minStorageBufferOffsetAlignment. */
-	static itemAlign = 0;
 	private gpu: Gpu;
 	private label: string;
 	private slabs: { buf: GPUBuffer; used: number }[] = [];
@@ -312,8 +310,8 @@ export class SlabPool {
 	alloc(bytes: number, label = 'buf'): BufRef {
 		const size = Math.max(16, Math.ceil(bytes / 16) * 16);
 		if (size >= SlabPool.DEDICATED) return this.gpu.buffer(size, label);
-		const minAlign = Math.max(16, this.gpu.device.limits.minStorageBufferOffsetAlignment ?? 256);
-		const align = Math.max(minAlign, Math.ceil(SlabPool.itemAlign / minAlign) * minAlign);
+		// 256-byte items measured no slower than 64 KiB-aligned ones on a Mali-G57.
+		const align = Math.max(16, this.gpu.device.limits.minStorageBufferOffsetAlignment ?? 256);
 		const at = (s: { used: number }) => Math.ceil(s.used / align) * align;
 		let slab = this.slabs.find((s) => at(s) + size <= s.buf.size);
 		if (!slab) {
