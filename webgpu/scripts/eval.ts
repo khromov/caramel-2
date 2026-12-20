@@ -5,11 +5,16 @@
  *
  * Usage:
  *   tsx scripts/eval.ts [--fast] [--formats bf16,q8,q4,q4_k_m,q4_k_s] [--out webgpu/generations/eval] [--no-wav]
+ *                       [--perf '{"q8Direct":true}']
+ *   --perf applies PerfOpts to every format in --formats, bf16 included (then the bf16 run, which is
+ *   also the free-run reference for the other formats, uses them too). A cached or implicit bf16
+ *   reference keeps the defaults. Unknown keys are rejected.
  */
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CaramelEngine, SAMPLE_RATE, type EngineSources, type SpeakStats } from '../src/lib/caramel/engine';
+import { CaramelEngine, SAMPLE_RATE, type EngineSources, type PerfOpts, type SpeakStats } from '../src/lib/caramel/engine';
+import { defaultPerfOpts, type Gpu } from '../src/lib/caramel/gpu';
 import { policyForFormat, uniformPolicy, type LinearFmt, type QuantPolicy } from '../src/lib/caramel/quant';
 import { promptIds, type Style, type Voice } from '../src/lib/caramel/text';
 import {
@@ -218,6 +223,8 @@ export interface EvaluatePolicyOpts {
 	outWavDir?: string;
 	includeAudio?: boolean;
 	onProgress?: (msg: string) => void;
+	/** PerfOpts overrides for the engine (e.g. to evaluate a kernel option off its default device). */
+	perf?: PerfOpts;
 }
 
 const log = (...a: unknown[]) => process.stderr.write(a.join(' ') + '\n');
@@ -456,7 +463,7 @@ export async function evaluatePolicy(
 	const vocoderOnly = opts.vocoderOnly ?? false;
 
 	const tLoad0 = performance.now();
-	const engine = await CaramelEngine.load(gpuApi, sources, { policy });
+	const engine = await CaramelEngine.load(gpuApi, sources, { ...opts.perf, policy });
 	const loadTimeSec = (performance.now() - tLoad0) / 1000;
 
 	const loadMem = engine.memoryStats();
@@ -687,15 +694,29 @@ function saveCachedBf16Ref(outDir: string, takes: Map<string, ReferenceTake>): v
 	writeFileSync(metaPath, JSON.stringify(existing, null, 2));
 }
 
+/** PerfOpts from a JSON object, rejecting keys PerfOpts does not have. */
+function parsePerf(json: string): PerfOpts {
+	const v = JSON.parse(json) as Record<string, unknown>;
+	if (!v || typeof v !== 'object' || Array.isArray(v)) throw new Error(`--perf: expected a JSON object, got ${json}`);
+	// The keys of a fully resolved PerfOpts (defaultPerfOpts fills every one).
+	const known = Object.keys(defaultPerfOpts({ info: {}, f16: false, subgroups: false, subgroupSize: 0, sdot: false } as unknown as Gpu));
+	const unknown = Object.keys(v).filter((k) => !known.includes(k));
+	if (unknown.length) throw new Error(`--perf: unknown option(s) ${unknown.join(', ')}; known: ${known.join(', ')}`);
+	return v as PerfOpts;
+}
+
 function parseCliArgs(argv: string[]) {
 	let fast = false;
 	let formatSpecs = ['bf16', 'q8', 'q4'];
 	let outDir = path.join(ROOT, 'webgpu', 'generations', 'eval');
 	let noWav = false;
+	let perf: PerfOpts | undefined;
 
 	for (let i = 0; i < argv.length; i++) {
 		const a = argv[i];
 		if (a === '--fast') fast = true;
+		else if (a === '--perf' && argv[i + 1]) perf = parsePerf(argv[++i]);
+		else if (a.startsWith('--perf=')) perf = parsePerf(a.slice('--perf='.length));
 		else if (a === '--no-wav') noWav = true;
 		else if (a === '--formats' && argv[i + 1]) {
 			formatSpecs = argv[++i]
@@ -714,14 +735,14 @@ function parseCliArgs(argv: string[]) {
 			outDir = path.resolve(a.slice('--out='.length));
 		} else if (a === '--help' || a === '-h') {
 			console.log(
-				'Usage: tsx scripts/eval.ts [--fast] [--formats bf16,q8,q4,q4_k_m,q4_k_s] [--out <dir>] [--no-wav]'
+				'Usage: tsx scripts/eval.ts [--fast] [--formats bf16,q8,q4,q4_k_m,q4_k_s] [--out <dir>] [--no-wav] [--perf <PerfOpts JSON>]'
 			);
 			process.exit(0);
 		} else {
 			throw new Error(`Unknown CLI argument: ${a}`);
 		}
 	}
-	return { fast, formatSpecs, outDir, noWav };
+	return { fast, formatSpecs, outDir, noWav, perf };
 }
 
 function stripAudioTakes(r: PolicyEvalResult) {
@@ -736,7 +757,7 @@ function stripAudioTakes(r: PolicyEvalResult) {
 }
 
 async function main() {
-	const { fast, formatSpecs, outDir, noWav } = parseCliArgs(process.argv.slice(2));
+	const { fast, formatSpecs, outDir, noWav, perf } = parseCliArgs(process.argv.slice(2));
 	const cases = fast ? FIXTURE_CASES : EVAL_CASES;
 	const policies = formatSpecs.map(parsePolicyName);
 
@@ -753,6 +774,7 @@ async function main() {
 		const bf16Policy = policies.find((p) => p.name === 'bf16')!;
 		const res = await evaluatePolicy(gpuApi, sources, bf16Policy, {
 			cases,
+			perf,
 			outWavDir: noWav ? undefined : outDir,
 			includeAudio: true,
 			onProgress: (msg) => log(msg)
@@ -784,6 +806,7 @@ async function main() {
 		const res = await evaluatePolicy(gpuApi, sources, policy, {
 			cases,
 			webgpuRef,
+			perf,
 			outWavDir: noWav ? undefined : outDir,
 			includeAudio: false,
 			onProgress: (msg) => log(msg)

@@ -24,7 +24,7 @@ export type VocMode = 'baseline' | 'f32_repack' | 'f16_repack';
 export type Q8Mode = 'baseline' | 'f16_sg' | 'sdot';
 /**
  * Kernels for q4a / q3a weights (the Balanced / Compact presets). `direct` is barrier-free and
- * bit-identical to `tiled` (see lowBitDirectWGSL); only the speed differs between GPUs.
+ * bit-identical to `tiled` (see directLinearWGSL); only the speed differs between GPUs.
  */
 export type LowBitMode = 'tiled' | 'direct';
 
@@ -32,6 +32,30 @@ export interface PerfOpts {
 	vocMode?: VocMode;
 	q8Mode?: Q8Mode;
 	lowBit?: LowBitMode;
+	/**
+	 * Run bf16 linears that would take tiledWGSL (M >= 2) on the shared direct kernel
+	 * (`directLinearWGSL`): the same arithmetic in the same order (bit-identical), without workgroup
+	 * memory. Default: on for PowerVR only (2-9x faster there; on Apple M3 0.83-1.02x at M = 22 / 88).
+	 */
+	bf16Direct?: boolean;
+	/**
+	 * Run q8 linears (M >= 2) that would take tiledWGSL or q1TiledF16WGSL on the shared direct kernel,
+	 * in f32. Instead of tiledWGSL (M = 2..4 on GPUs without subgroups, every M with q8Mode baseline)
+	 * the bits are the same. Instead of q1TiledF16WGSL (M > 4: flow, feature encoder, the mixed
+	 * presets' q8 vocoder) it accumulates in f32 where that kernel used f16: more precise, so the
+	 * output differs slightly from main's (a validated divergence). SDOT and subgroup kernels are kept.
+	 * Default: on for PowerVR only.
+	 */
+	q8Direct?: boolean;
+	/**
+	 * Self-attention over at most 32 keys without a KV cache (the flow decoder's and the feature
+	 * encoder's) on attnPvWGSL's small-row variant, which drops the 128-lane workgroup reduction and
+	 * adds the exp terms in the same tree as plain f32 adds. On the measured driver (PowerVR D-Series,
+	 * Pixel 10 Pro) the output bits are identical; a compiler that reassociates the unrolled sum (Metal
+	 * does) gives last-bit differences instead, a divergence the Tier V policy accepts. Default: on
+	 * only for the measured GPU family, PowerVR D-Series.
+	 */
+	attnSmall?: boolean;
 	l11Prune?: boolean;
 	pipelineSync?: boolean;
 }
@@ -45,6 +69,10 @@ export interface GpuOptions extends PerfOpts {
 
 export function defaultPerfOpts(gpu: Gpu): Required<PerfOpts> {
 	const vendor = (gpu.info.vendor ?? '').toLowerCase();
+	// Imagination PowerVR (Pixel 10 Pro, D-Series: vendor 'img-tec'). The kernels gated on it were
+	// measured only there; every other GPU keeps the kernels it ran before.
+	const powervr = vendor.includes('img-tec') || vendor.includes('imagination');
+	const powervrD = powervr && (gpu.info.architecture ?? '').toLowerCase() === 'd-series';
 	return {
 		vocMode: gpu.f16 ? 'f16_repack' : 'f32_repack',
 		q8Mode:
@@ -54,6 +82,9 @@ export function defaultPerfOpts(gpu: Gpu): Required<PerfOpts> {
 					? 'f16_sg'
 					: 'baseline',
 		lowBit: defaultLowBit(vendor),
+		bf16Direct: powervr,
+		q8Direct: powervr,
+		attnSmall: powervrD,
 		l11Prune: true,
 		pipelineSync: true
 	};
@@ -84,6 +115,9 @@ export function resolvePerfOpts(gpu: Gpu, opts: PerfOpts = {}): Required<PerfOpt
 		vocMode: vocMode === 'f16_repack' && !gpu.f16 ? 'f32_repack' : vocMode,
 		q8Mode: q8Mode === 'sdot' && !(gpu.sdot && gpu.subgroups) ? 'f16_sg' : q8Mode,
 		lowBit: opts.lowBit ?? d.lowBit,
+		bf16Direct: opts.bf16Direct ?? d.bf16Direct,
+		q8Direct: opts.q8Direct ?? d.q8Direct,
+		attnSmall: opts.attnSmall ?? d.attnSmall,
 		l11Prune: opts.l11Prune ?? d.l11Prune,
 		pipelineSync: opts.pipelineSync ?? d.pipelineSync
 	};

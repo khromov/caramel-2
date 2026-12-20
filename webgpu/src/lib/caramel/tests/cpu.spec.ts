@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { createHash } from 'node:crypto';
+import { attnPvWGSL } from '../kernels';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { Helpers } from '../helpers';
@@ -554,5 +556,28 @@ describe('generator sizing (KV slots, RoPE tables)', () => {
 				expect(new Uint32Array(part.sin.buffer)).toEqual(new Uint32Array(full.sin.buffer, 0, n * 64));
 			}
 		}
+	});
+});
+
+describe('attnPvWGSL emits the attention kernels PR #10 measured on the phone', () => {
+	// SHA-256 of the WGSL text of attnPvWGSL and of its small-row variant (then attnPvSmallWGSL(T)) at
+	// commit fbc14f9, whose kernels were checked bit for bit on the Pixel 10 Pro (PowerVR). Folding the
+	// two into one generator must not change a character, so those results still hold.
+	const want: Record<string, string> = {
+		normal: '58a729dcc1e9848b8af9c81e03e9dab7974756f2b995809766ac0ce39c197416',
+		1: 'eddfabf354d3f51bc0543d506a612777e79d2040916b69389d41c1ee8f166f36',
+		2: '480592d62977c979a937870e078db855283311f5b17cd61761ec91c704edb465',
+		4: '7f7d9fd2751d23e0e660701ec5bfad56cdada27b7a18bc824429ebbe83d3e3c3',
+		8: 'eddf4bdf53ade522b52a0627c6f212df52791bd597ec467877595c91861869a0',
+		16: '955e476a81d243a0d771c89f981062e40b179d498b6e237cd26ada8a0bd5c9b5',
+		32: '232bf8580e365a83dc372c3870acfbb42e36db3f39d2ff8a9375dd10108aedae',
+		64: 'bd71ebc6bd569b51aa58cf88ab254ce8e67b29d799fee1b27b3e3ed14ebc1059',
+		128: 'b5d9293302f69a27c5cacedb15549651433a068bd112cd9d845d0e8583ba0ee1',
+	};
+	const sha = (s: string) => createHash('sha256').update(s).digest('hex');
+	it('normal and small-row variants are character-identical', () => {
+		expect(sha(attnPvWGSL())).toBe(want.normal);
+		for (const T of [1, 2, 4, 8, 16, 32, 64, 128]) expect(sha(attnPvWGSL(T))).toBe(want[T]);
+		expect(() => attnPvWGSL(3)).toThrow();
 	});
 });
