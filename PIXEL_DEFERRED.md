@@ -1,55 +1,90 @@
 # Pixel 10 Pro (PowerVR): work deferred from PR #10
 
-On-device work for PR #10 (`perf/powervr`) stopped on 2026-12-20 at about 01:10 CET. The Pixel 10 Pro was at 14% battery and discharging faster than it charged over USB, and it had been at ThermalStatus 1 (light) since about 00:20. This file lists what is not finished, with the status of each item and the command to resume it.
+On-device work for PR #10 (`perf/powervr`) stopped on 2026-12-20 at about 01:10 CET. The Pixel 10 Pro was at 14% battery and discharging faster than it charged over USB, and it had been at ThermalStatus 1 (light) since about 00:20. The review round that followed was Mac- and CI-only.
 
-- **Device:** Pixel 10 Pro, adb serial `56231FDCH003US`, Imagination PowerVR D-Series (vendor `img-tec`), Chrome 159.
-- **Harness:** `/private/tmp/claude-501/s/181027755255/scratchpad/mobile-perf/pvr/harness/` (scratch, outside git). Results are in `../results/`.
-- **Rules:**
-  - pass `-s 56231FDCH003US` to every adb command;
-  - use host ports 9224 (DevTools) and 4175 (Vite);
-  - wrap Mac-GPU-heavy commands in the `scratchpad/mac-gpu.lock` mkdir lock;
-  - serve the main and branch trees one at a time on the same port, so they share the origin and the OPFS cache.
-- **Trees:** `.worktrees/pvr` is the branch. `.worktrees/pvr-base` is main, detached at `0d5eb0c`.
-- **Setup before any resume:** `cd <harness> && ./chrome-up.sh && ./serve.sh branch` (or `base`).
-- **Afterwards:** close tabs with `node closetabs.mjs`, stop the Vite server on port 4175, and remove the forward (`adb -s 56231FDCH003US forward --remove tcp:9224`) and the reverse (`adb -s 56231FDCH003US reverse --remove tcp:4175`).
+This file lists what is not finished on the phone, ideas not implemented, and open questions.
 
-## 1. Unfinished validations
+## Setup for the next phone round
 
-| Item | Status | What is left | Resume |
-|---|---|---|---|
-| **Timing A/B, merged tree vs main `0d5eb0c`** | Round 1 at best of 4 only, for int8 (161.67 → 57.51 s) and Q4_K_M (118.85 → 52.64 s). One timed run each, at ThermalStatus 1 with the GPU clock at its 1094 MHz maximum (mean 1088–1092 MHz) and the battery low and falling. Earlier rounds measured a pre-merge build that has since been replaced, so they are not usable. | Two interleaved rounds for all four formats at best of 4 and best of 1, on a cool phone (ThermalStatus 0) charged above 50%. | `./runq.sh resume 30 ../jobs-resume-ab.txt`, then `python3 abmd.py abz freq-resume.log` for the PR tables (timings with spread and clocks, memory, load time). |
-| **bf16 full takes byte-identical to main, merged tree** | Best of 1 is done: the merged branch's take of the standard line is identical to main's take, captured from `195dc8e`. #9 is documented as bit-identical. Best of 4 is not done. | bf16 at best of 4 on both sides, compared. | `./runq.sh resumeid 20 ../jobs-resume-id.txt && /Users/k/Documents/GitHub/caramel-2/webgpu/node_modules/.bin/tsx compare.mts ../results idz-main idz-pvr bf16` |
-| **Tier A identity of Q4_K_M / Q4_K_S / int8 at M ≤ 4** | These formats carry the Tier V q8 change, so their takes differ from main by design. The Tier A parts are covered by: the lab (bitwise per layer); the equivalence below; CI and the Mac `linear.spec` bitwise cases. | Nothing more is needed unless a reviewer wants it. | — |
-| **Tier V: equivalence to main's `q8Mode: 'baseline'`** | Done on the merged tree. These takes are byte-identical, every candidate's latents and audio: <br>• standard line, best of 1: int8, Q4_K_M, Q4_K_S; <br>• "Hi there.", best of 4: int8, Q4_K_M. | — | `jobs-post.txt` (tags `eqvm*`) |
-| **Tier V: sound tests** | Done on the pre-merge branch: <br>• the 8 eval lines plus the 12-take listening set at best of 1, for int8, Q4_K_M and Q4_K_S; <br>• the 3 fixture lines at best of 4, for int8 and Q4_K_M. <br>All 24 takes of the eval lines at best of 1 are byte-identical between the pre- and post-merge branch, so the results carry over. | Optional: best of 4 on more lines. The listening set ran at the app default of 7 steps, not the 16 in `listen/sentences.json`, to save phone time. | `node drive.mjs --mode run --lines ../lines-b1.json --formats <fmt> --bestOf 1 --tag <tag>` (also `../lines-b4.json --bestOf 4`). Analyse with `npx tsx ../analyze-val.mts`, run from a `webgpu/` dir. |
-| **Tier V: teacher-forced metrics on the phone** | Not done; only the Mac proxy exists (`eval.ts --fast --perf '{"q8Direct":true}'`). The fixtures load from files in node, and the phone harness has no path for them. | Needs a fixture loader in the in-page harness. | — |
-| **Load time** | Single samples only. <br>• int8: main 8.8 and 11.3 s; branch 9.6 and 9.3 s; branch without q8Direct 8.4 and 8.5 s. <br>• Q4_K_M: 6.7 vs 6.7 s. <br>The flow decoder's CPU tile repack costs up to about 1 s for int8 (200 MB). | A clean interleaved series per format (it comes with the A/B above). | as for the A/B |
-| **Per-program GPU breakdown for the final kernels** | Done for int8 and Q4_K_M on the final code: flow 1031 / 1008 ms and AR 204 / 201 ms per patch at best of 4. The bf16 and Q4_K_S numbers are from a slightly earlier build (bf16Direct the same, attnSmall missing). | Rerun `--mode kernels` for bf16 and Q4_K_S at best of 4 and best of 1. | `node drive.mjs --mode kernels --formats bf16,q4_k_s --bestOf 4 --ts --reps 3 --tag kfinal` |
+- **Device:** Pixel 10 Pro, adb serial `<PIXEL_SERIAL>` (from `adb devices`). Imagination PowerVR D-Series (vendor `img-tec`, architecture `d-series`), Chrome 159.
+- **The harness is not in git.** It lived in this session's scratch (`/private/tmp/claude-501/s/…/mobile-perf/pvr/harness/`), which is local to one machine and session, so expect to rebuild it. What it did:
+  1. Serve one tree at a time (main or the branch) with `vite dev --host 127.0.0.1 --port <PORT>`, checking which working directory is being served. Use the same port for both, so they share the origin and the OPFS weight cache.
+  2. Bring Chrome to the front: `adb -s <PIXEL_SERIAL> shell am start -n com.android.chrome/com.google.android.apps.chrome.Main -a android.intent.action.VIEW -d about:blank`.
+  3. Forward DevTools with `adb -s <PIXEL_SERIAL> forward tcp:<CDP_PORT> localabstract:chrome_devtools_remote`, and the server with `adb -s <PIXEL_SERIAL> reverse tcp:<PORT> tcp:<PORT>`.
+  4. Drive Chrome with Playwright `chromium.connectOverCDP('http://127.0.0.1:<CDP_PORT>')`: open `http://localhost:<PORT>/dev/core` (not `/`, which auto-loads a model), and inject a script that does the following.
+     - **Load:** `hub.loadEngine({ format, ...PerfOpts })`.
+     - **Generate:** `engine.stream(...)` for the given text / voice / style / seed / steps / bestOf.
+     - **Measure:** total time, prefill, loop, vocoder and scoring time, and `engine.memoryStats()`.
+     - **Capture:** each candidate's latents and audio (it hooks `vstream.begin` / `vstream.decode`), with a SHA-256 of the audio.
+  5. Run jobs back to back with 30 s cool-downs. Log the GPU clock (`/sys/class/devfreq/*gpu*/cur_freq`, readable over adb shell) and `dumpsys thermalservice`. Compare captures byte for byte; compute DTW-mel with `tests/audio-metrics.ts`.
+- **Don't edit `src/`** while a job drives the dev server: Vite's hot reload resets the page.
+- **Afterwards:** close the tabs, stop Vite, and remove the forward and reverse.
 
-## 2. Listening pairs
+## Next phone round (cool phone, ThermalStatus 0, charged above 50%)
 
-132 WAV files (16-bit, 48 kHz) with `manifest.json` are in `/private/tmp/claude-501/s/181027755255/scratchpad/mobile-perf/pvr/listen/`. They are main-vs-branch pairs at the same seed, generated on the phone:
-- int8, Q4_K_M and Q4_K_S at best of 1: the 8 eval lines and the 12 listening takes (20 pairs per format);
+1. **Timing A/B, merged tree vs main `0d5eb0c`.** So far only round 1 at best of 4 for int8 (161.67 → 57.51 s) and Q4_K_M (118.85 → 52.64 s): one timed run each, at ThermalStatus 1, GPU clock at its 1094 MHz maximum, battery low and falling. To do: two interleaved rounds (one warm-up plus one timed run per side per round) for all four formats at best of 4 and best of 1, with clocks, `memoryStats()` and load time. Earlier rounds measured a pre-merge build, so they are not usable.
+2. **bf16 byte-identity on the merged tree at best of 4** (best of 1 is done and identical). bf16 is Tier A, so every candidate's latents and audio must match main.
+3. **attnSmall bitwise recheck on the final code.** `attnPvWGSL(T)` now emits the same WGSL text, character for character (pinned by SHA-256 in `cpu.spec.ts`), as the `attnPvSmallWGSL(T)` that was checked bitwise on the phone. So this is expected to be a formality: per-dispatch old-vs-new on the flow (11 keys, B = 8 and 2) and encoder (5 keys) shapes, plus one full take.
+4. **Per-program GPU breakdown for bf16 and Q4_K_S on the final code** (int8 and Q4_K_M are done). Replay the recorded flow, AR and vocoder programs with timestamp queries. On this GPU, the pass timestamps inside a full run under-count; program replays match wall time.
+5. **Load time:** an interleaved series per format. Single samples show int8 at about +1 s, from the CPU tile repack of the flow decoder's 200 MB; Q4_K_M is unchanged.
+6. **Optional:**
+   - teacher-forced metrics on the phone (they need a fixture loader in the in-page script; only the Mac proxy exists);
+   - best of 4 on more lines;
+   - the listening set at its 16 steps (it was run at the app default of 7).
+
+## Status of what was verified
+
+- **Tier V, q8 at M > 4 in f32 instead of f16.**
+  - **Equivalence, merged tree:** the branch is byte-identical on the phone to main's own `q8Mode: 'baseline'` path, every candidate's latents and audio:
+    - standard line at best of 1: int8, Q4_K_M, Q4_K_S;
+    - "Hi there." at best of 4: int8, Q4_K_M.
+  - **Kernel error vs main** on real weights: rel-L2 about 9e-4, which is f16 rounding.
+  - **Sound tests**, on the pre-merge branch: 20 lines × int8 / Q4_K_M / Q4_K_S at best of 1, and the 3 fixture lines at best of 4. They carry over, because all 24 eval-line takes at best of 1 are byte-identical before and after the merge.
+- **Tier A on the phone:**
+  - bf16 at best of 1 on the merged tree;
+  - lab old-vs-new bitwise per layer (bf16; q8 at M = 4);
+  - attnSmall bitwise on 8 shapes.
+
+## Listening pairs
+
+132 WAV files (16-bit, 48 kHz) with `manifest.json` are in the session scratch, `…/mobile-perf/pvr/listen/` (local, session-only; hand them on before the scratch is cleared). They are main-vs-branch pairs at the same seed, from the phone:
+- int8, Q4_K_M and Q4_K_S at best of 1 on the 8 eval lines and the 12-take listening set;
 - the best-of-4 winners for int8 and Q4_K_M on the 3 fixture lines.
 
 **Missing:**
-- bf16 pairs: not needed. bf16 is Tier A and byte-identical, so the pairs would be the same file twice.
-- Q4_K_S at best of 4: not run.
-- Listening-set takes at 16 steps: run at 7 (see above).
+- Q4_K_S at best of 4;
+- the listening set at 16 steps;
+- bf16, which is not needed: its takes are byte-identical.
 
-## 3. Ideas not implemented
+## Ideas not implemented
 
-- **The subgroup-shuffle M = 1 GEMV / rmsnorm.** It would reproduce `linearWGSL`'s 32-lane tree with `subgroupShuffleXor`. Skipped: PowerVR reports subgroups of 32–128, and both PR #5's consecutive-lane assumption and the subgroup size actually used are unverified there. The estimate is −1…−1.5 s per best-of-1 line.
-- **Low-bit (q4a / q3a) tile retuning for PowerVR.** Single lab runs gave 0.7–1.36× per layer, within the ±15–20% noise of single runs. It needs repeated A/B runs and would be worth −1…−3 s at most for Q4_K_S.
-- **attn_pv for rows with a KV cache** (the AR stacks, hundreds of keys). attnSmall covers only ≤ 32 keys without a cache. A Tier A version would have to reproduce the 128-lane tree with per-lane strided partial sums. That is small on PowerVR (AR attention is about 15 ms per patch).
-- **Vocoder `v3DirectF16WGSL` tile shape for small M** (up0 at 8 frames: 1.37×; in1: 1.67×), about −0.1…−0.2 s per best-of-4 line. The current vocoder kernel would need its own bitwise check on PowerVR, because its f16 arithmetic is compiler-dependent there.
-- **attn_scores, rmsnorm, rope and silu_mul** together take about 80 ms per patch in the flow. No candidates are worked out.
-- **bf16Direct, q8Direct and attnSmall on other GPUs.** Only PowerVR is measured. Mac: bf16Direct 0.83–1.02× at M = 22 / 88, 2.3–2.8× at M = 4; attnSmall is not bitwise there. The iOS agent reuses `directLinearWGSL` for Safari.
-- **Other PowerVR generations** (BXM / Rogue in other phones). The defaults key on vendor `img-tec`. The Tier A parts give the same bits on any IEEE GPU, and the Tier V part runs main's own f32 path, but the speed there is unmeasured.
+- **The subgroup-shuffle M = 1 GEMV / rmsnorm.** It would reproduce `linearWGSL`'s 32-lane tree with `subgroupShuffleXor`. Skipped: PowerVR reports subgroups of 32–128, and the lane mapping and actual subgroup size are unverified. The estimate is −1…−1.5 s per best-of-1 line.
+- **Low-bit (q4a / q3a) tile retuning for PowerVR.** Single lab runs gave 0.7–1.36× per layer, within noise. It needs repeated A/B runs; at most −1…−3 s for Q4_K_S.
+- **attn_pv for cached attention** (the AR stacks and the cached prefill, with hundreds of keys). The small-row variant covers only self-attention over ≤ 32 keys without a cache. About 15 ms per patch on PowerVR.
+- **Vocoder `v3DirectF16WGSL` tile shape for small M** (up0 at 8 frames: 1.37×; in1: 1.67×), about −0.1…−0.2 s per best-of-4 line.
+- **attn_scores, rmsnorm, rope and silu_mul:** about 80 ms per patch in the flow together. No candidates yet.
+- **These options on other GPUs.** Only PowerVR D-Series is measured. Mac: bf16Direct 0.83–1.02× at M = 22 / 88 and 2.3–2.8× at M = 4. The iOS agent reuses `directLinearWGSL` for Safari.
+- **Other PowerVR generations** (BXM, Rogue). `bf16Direct` and `q8Direct` default on for vendor `img-tec`.
+  - Their Tier A parts are explicit `fma` chains in the order `tiledWGSL` uses, so the bits match on any GPU that evaluates WGSL `fma` and f32 multiplies as IEEE operations.
+  - Their Tier V part is main's own f32 path.
+  - The speed is unmeasured.
+  - `attnSmall` defaults on only for architecture `d-series`. Its tree is plain f32 adds, which a compiler may reassociate (Metal does), so elsewhere it would give last-bit differences: accepted under Tier V, but unmeasured.
 
-## 4. Open questions
+## Open questions
 
-1. **Split-K scratch on PowerVR is slightly larger.** At best of 4, live memory after a line grows by 0.6 MB for int8 (1184.7 → 1185.3 MB) and 1.4 MB for Q4_K_M (889.5 → 890.9 MB); peak grows by the same amount. Load-time live and peak are unchanged. The cause is that the q8 Tier V path uses `Ops.tileShape`'s split-K, which splits the pruned flow layer's `down` five ways, where `q1TiledF16WGSL` split it two ways, and the shared partial-sum buffer grows to fit. Using `Ops.q1Shape`-style splits for this path would keep main's scratch size, but it would change the Tier V numerics, so it needs the phone validation again. Is this small increase acceptable, or should the split rule change?
-2. **Defaults per format on PowerVR.** After this PR, best of 4 on the standard line takes int8 57.5 s, Q4_K_M 52.6 s and Q4_K_S about 50 s (an earlier build of this branch), so int8 (the current default on this 8 GB phone) is close to the smaller formats. No change was made.
-3. **Q4_K_S `s2_lighthouse`, seed 2026, runs to the patch cap** on both main and the branch. This is a pre-existing Q4_K_S quality issue, not this PR's.
-4. **The Mac teacher-forced int8 prefill error** is +3.9% relative (0.0087 → 0.0090) with q8Direct forced on Metal, above the ~2% guide; one of the three fixtures accounts for most of it. On the phone the same path is byte-identical to main's own `q8Mode: 'baseline'`, so it is the f32 path main already ships for f16-less GPUs. Does that settle it?
+1. **Split-K scratch on PowerVR grows.** The q8 Tier V path uses `Ops.tileShape`'s split-K, which is what makes it byte-identical to main's `q8Mode: 'baseline'`. `q1TiledF16WGSL` used its own split rule. The difference:
+   - prefill `o_proj` / `down_proj` / `fusion` at M = 5..32 text ids now split three ways where `q1TiledF16WGSL` did not split;
+   - the pruned flow layer's `down` splits five ways instead of two.
+
+   So the shared partial-sum buffer grows. Measured on the Mac with q8Direct forced (int8; load-time memory unchanged):
+
+   | Prompt text ids | Best of 4: live after the line / peak | Best of 1: live / peak | Part buffer, main → branch |
+   |---|---|---|---|
+   | ≤ 26 (e.g. the standard line, 20) | +0.63 / +0.63 MiB | +1.04 / ≤ +1.0 MiB | 65,536 → 163,840 floats (best of 4) |
+   | 27–32 | **+1.88 / +1.88 MiB** | +1.04 / +1.0 MiB | 65,536 → 327,680 floats |
+   | ≥ 33 | +0.63 / +0.63 MiB | +0.18 / +0.18 MiB | |
+
+   The phone agrees at 20 ids: +0.6 MB at best of 4 (int8 1184.7 → 1185.3 MB; Q4_K_M +1.4 MB). Keeping `tileShape` is deliberate. Is up to about 1.9 MiB on PowerVR acceptable?
+2. **Defaults per format on PowerVR.** After this PR, best of 4 on the standard line takes int8 57.5 s, Q4_K_M 52.6 s and Q4_K_S about 50 s (an earlier build), so int8 (the default on this 8 GB phone) is close to the smaller formats.
+3. **Q4_K_S `s2_lighthouse`, seed 2026, runs to the patch cap** on both main and the branch: a pre-existing Q4_K_S issue.
+4. **The Mac teacher-forced int8 prefill error** is +3.9% relative (0.0087 → 0.0090) with q8Direct forced on Metal, above the ~2% guide; one of three fixtures accounts for most of it. On the phone the path is byte-identical to main's own `q8Mode: 'baseline'`.
