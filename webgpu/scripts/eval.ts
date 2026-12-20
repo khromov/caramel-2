@@ -5,12 +5,16 @@
  *
  * Usage:
  *   tsx scripts/eval.ts [--fast] [--formats bf16,q8,q4,q4_k_m,q4_k_s] [--out webgpu/generations/eval] [--no-wav]
- *                       [--perf '{"q8Direct":true}']   (PerfOpts for the evaluated formats, not the bf16 reference)
+ *                       [--perf '{"q8Direct":true}']
+ *   --perf applies PerfOpts to every format in --formats, bf16 included (then the bf16 run, which is
+ *   also the free-run reference for the other formats, uses them too). A cached or implicit bf16
+ *   reference keeps the defaults. Unknown keys are rejected.
  */
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CaramelEngine, SAMPLE_RATE, type EngineSources, type PerfOpts, type SpeakStats } from '../src/lib/caramel/engine';
+import { defaultPerfOpts, type Gpu } from '../src/lib/caramel/gpu';
 import { policyForFormat, uniformPolicy, type LinearFmt, type QuantPolicy } from '../src/lib/caramel/quant';
 import { promptIds, type Style, type Voice } from '../src/lib/caramel/text';
 import {
@@ -690,6 +694,17 @@ function saveCachedBf16Ref(outDir: string, takes: Map<string, ReferenceTake>): v
 	writeFileSync(metaPath, JSON.stringify(existing, null, 2));
 }
 
+/** PerfOpts from a JSON object, rejecting keys PerfOpts does not have. */
+function parsePerf(json: string): PerfOpts {
+	const v = JSON.parse(json) as Record<string, unknown>;
+	if (!v || typeof v !== 'object' || Array.isArray(v)) throw new Error(`--perf: expected a JSON object, got ${json}`);
+	// The keys of a fully resolved PerfOpts (defaultPerfOpts fills every one).
+	const known = Object.keys(defaultPerfOpts({ info: {}, f16: false, subgroups: false, subgroupSize: 0, sdot: false } as unknown as Gpu));
+	const unknown = Object.keys(v).filter((k) => !known.includes(k));
+	if (unknown.length) throw new Error(`--perf: unknown option(s) ${unknown.join(', ')}; known: ${known.join(', ')}`);
+	return v as PerfOpts;
+}
+
 function parseCliArgs(argv: string[]) {
 	let fast = false;
 	let formatSpecs = ['bf16', 'q8', 'q4'];
@@ -700,7 +715,8 @@ function parseCliArgs(argv: string[]) {
 	for (let i = 0; i < argv.length; i++) {
 		const a = argv[i];
 		if (a === '--fast') fast = true;
-		else if (a === '--perf' && argv[i + 1]) perf = JSON.parse(argv[++i]) as PerfOpts;
+		else if (a === '--perf' && argv[i + 1]) perf = parsePerf(argv[++i]);
+		else if (a.startsWith('--perf=')) perf = parsePerf(a.slice('--perf='.length));
 		else if (a === '--no-wav') noWav = true;
 		else if (a === '--formats' && argv[i + 1]) {
 			formatSpecs = argv[++i]
@@ -758,6 +774,7 @@ async function main() {
 		const bf16Policy = policies.find((p) => p.name === 'bf16')!;
 		const res = await evaluatePolicy(gpuApi, sources, bf16Policy, {
 			cases,
+			perf,
 			outWavDir: noWav ? undefined : outDir,
 			includeAudio: true,
 			onProgress: (msg) => log(msg)
