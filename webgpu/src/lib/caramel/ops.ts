@@ -54,7 +54,7 @@ export class Ops {
 	readonly bf16Direct: boolean;
 	/** q8 linears that would run tiledWGSL or q1TiledF16WGSL run directLinearWGSL instead (see PerfOpts.q8Direct). */
 	readonly q8Direct: boolean;
-	/** Attention over <= 32 keys without a KV cache uses attnPvSmallWGSL (see PerfOpts.attnSmall). */
+	/** Self-attention over <= 32 keys without a KV cache uses attnPvWGSL's small-row variant (see PerfOpts.attnSmall). */
 	readonly attnSmall: boolean;
 	/** Fuse rmsnorm / siluMul with the SDOT activation quantiser (bit-identical; see normLinear). */
 	fuseQuantX = true;
@@ -427,6 +427,11 @@ export class Ops {
 		const want =
 			fmt === 'bf16' ? this.bf16Direct : fmt === 'q8' ? this.q8Direct || !!lin.repack?.direct : !!lin.repack || (this.lowBit === 'direct' && M <= 32);
 		if (!want || M < 2 || (fmt === 'q8' && lin.repack && !lin.repack.direct)) return false;
+		// The kernel reads one scale per 8 K values: q8 groups must be whole 8-value steps (shipped: 64).
+		if (fmt === 'q8' && (lin.G ?? 64) % 8 !== 0) {
+			if (lin.repack) throw new Error(`${label}: repacked q8 needs a group size that is a multiple of 8`);
+			return false;
+		}
 		const aligned = x.stride % 4 === 0 && x.off % 4 === 0 && lin.K % 32 === 0;
 		if (!aligned) {
 			if (lin.repack) throw new Error(`${label}: repacked ${fmt} needs 4-aligned x and K % 32 == 0`);
@@ -635,8 +640,11 @@ export class Ops {
 		const up = this.arena.alloc([
 			a.L, a.S, a.H, group, v.s, v.o, v.b, v.h, a.out.stride, a.out.off, a.usePos ? 1 : 0, 0, 0, 0, 0, 0
 		]);
-		// Without a cache the key count is S; small rows skip attnPvWGSL's barriers (same bits).
-		const pv = this.attnSmall && !a.usePos && a.S <= 32 ? K.attnPvSmallWGSL(Math.max(1, 2 ** Math.ceil(Math.log2(a.S)))) : K.attnPvWGSL;
+		// Self-attention without a KV cache has exactly S keys; for small rows attnSmall takes the
+		// barrier-free variant of the same kernel (see PerfOpts.attnSmall). Cached attention (the AR
+		// steps and the cached prefill) keeps the 128-lane reduction.
+		const small = this.attnSmall && !a.cache && !a.usePos && a.S <= 32;
+		const pv = K.attnPvWGSL(small ? Math.max(1, 2 ** Math.ceil(Math.log2(a.S))) : undefined);
 		this.d(prog, pv, 'attn_pv', [up, a.scores, v.buf, a.out.buf, this.pos], [a.L, a.H, a.B]);
 	}
 

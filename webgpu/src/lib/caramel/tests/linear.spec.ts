@@ -5,7 +5,7 @@ import { Loader } from '../model';
 import { memorySource, openSafetensors } from '../safetensors';
 import { Ops, type Linear } from '../ops';
 import { dequantize, quantize, unpack2x16float, weightBytesFor, type QuantFmt } from '../quant';
-import { lowBitGemvWGSL, lowBitRepackBytes, repackLowBitCpu } from '../kernels_fast';
+import { directLinearWGSL, lowBitGemvWGSL, lowBitRepackBytes, repackLowBitCpu } from '../kernels_fast';
 import { GROUPS, linearWGSL } from '../kernels';
 import { webgpu } from './harness';
 
@@ -203,8 +203,11 @@ describe('fast safe Z2/Z3 kernels', () => {
 		});
 		// PowerVR (Pixel 10 Pro: 32..128-wide subgroups, so none enabled) takes the direct kernels.
 		const dev = (overrides: Partial<Gpu>) => ({ f16: false, subgroups: false, subgroupSize: 0, sdot: false, info: { vendor: '' }, ...overrides }) as Gpu;
-		const pvr = dev({ f16: true, subgroups: false, sdot: true, info: { vendor: 'img-tec' } as GPUAdapterInfo });
+		const pvr = dev({ f16: true, subgroups: false, sdot: true, info: { vendor: 'img-tec', architecture: 'd-series' } as GPUAdapterInfo });
 		expect(defaultPerfOpts(pvr)).toMatchObject({ q8Mode: 'f16_sg', bf16Direct: true, q8Direct: true, attnSmall: true });
+		// attnSmall only on the measured architecture; the explicit-fma linear kernels vendor-wide.
+		const otherPvr = dev({ f16: true, info: { vendor: 'img-tec', architecture: 'b-series' } as GPUAdapterInfo });
+		expect(defaultPerfOpts(otherPvr)).toMatchObject({ bf16Direct: true, q8Direct: true, attnSmall: false });
 		// Other vendors only when asked for.
 		const apple = dev({ f16: true, info: { vendor: 'apple' } as GPUAdapterInfo });
 		expect(resolvePerfOpts(apple)).toMatchObject({ bf16Direct: false, q8Direct: false, attnSmall: false });
@@ -889,6 +892,31 @@ describe('directLinearWGSL (bf16Direct, q8Direct) is bit-identical to tiledWGSL'
 	const cases: { fmt: 'bf16' | 'q8'; G?: number; ep: (typeof epilogues)[number] }[] = [];
 	for (const ep of epilogues) cases.push({ fmt: 'bf16', ep }, { fmt: 'q8', G: 64, ep });
 	cases.push({ fmt: 'q8', G: 32, ep: epilogues[0] });
+
+	// The direct kernel reads one scale per 8 K values, so q8 groups that are not whole 8-value
+	// steps (eval-only specs; shipped q8 is G = 64) keep tiledWGSL, with tiledWGSL's bits.
+	it.each([4, 12, 20])('q8 G=%i keeps tiledWGSL (bitwise, same pipelines)', async (G) => {
+		const M = 4;
+		const N = 96;
+		const K = 32 * G; // a multiple of both G and the 32-wide K tile
+		const q = quantize(toBf16(rand(N * K, G)), N, K, 'q8', G);
+		const lin: Linear = { fmt: 'q8', N, K, G, w: gpu.upload(q.words), scales: gpu.upload(q.scales), bias: gpu.upload(rand(N, 5)) };
+		const x = gpu.upload(rand(M * K, 7));
+		const outs: Float32Array[] = [];
+		const pipes: GPUComputePipeline[][] = [];
+		for (const o of [tiledOps, directOps]) {
+			const y = gpu.upload(rand(M * N, 3));
+			const prog = new Program();
+			o.linear(prog, view(x, K), lin, view(y, N), M, { act: 'silu', acc: true });
+			await prog.run(gpu);
+			outs.push(await gpu.readF32(y, M * N));
+			pipes.push(prog.ops.map((d) => d.pipeline));
+		}
+		expect(sameBits(outs[1], outs[0])).toBe(0);
+		expect(pipes[1].every((p, i) => p === pipes[0][i]) && pipes[1].length === pipes[0].length).toBe(true);
+		// The generator refuses such a group outright.
+		expect(() => directLinearWGSL({ fmt: 'q8', G, tm: 4, tn: 2, wgX: 16, wgY: 1, repack: false, split: false, bias: false, act: 'none', acc: false })).toThrow();
+	});
 	for (const { fmt, G, ep } of cases) {
 		const all = fmt === 'bf16' ? shapes : q8Shapes;
 		const sh = ep.label === 'bias+silu+acc' && G !== 32 ? all : all.filter(([l]) => ['M=4', 'M=22 split-K', 'M=88', 'M=4 strided x'].includes(l));
@@ -1072,7 +1100,8 @@ describe('q8Direct at M > 4: f32 instead of q1TiledF16WGSL', () => {
 		expect(relF32).toBeLessThan(1e-5); // f32 rounding
 		// q1TiledF16WGSL rounds to f16 where it can (IEEE f16 GPUs); some GPUs keep more precision.
 		expect(relF16).toBeLessThan(5e-3);
-		expect(relF32).toBeLessThanOrEqual(relF16);
+		// Without shader-f16, q1TiledF16WGSL runs in f32 too, so only an f16 GPU can be compared.
+		if (gpu.f16) expect(relF32).toBeLessThanOrEqual(relF16);
 		// Tile layout: the same bits as row-major.
 		const rp = repackLowBitCpu(q.words, new Uint32Array((q.scales as Float32Array).buffer), N, K, 64, 4, 2);
 		const tiled: Linear = { ...lin, w: gpu.upload(rp.w), scales: gpu.upload(rp.s), repack: { tn: 4, wgX: 16, direct: true } };
@@ -1207,5 +1236,115 @@ describe('programs split over several command buffers', () => {
 		expect(e).toBeGreaterThan(0);
 		expect(budget.parts('x')).toBe(Math.max(1, Math.min(8, Math.ceil(e / 50))));
 		expect(budget.fit('x', 16)).toBe(Math.max(1, Math.min(16, Math.floor(50 / e))));
+	});
+});
+
+/**
+ * PowerVR's q8 route on any GPU: with subgroups off and q8Mode f16_sg (what main picks on PowerVR),
+ * q8Direct sends q8 at M = 2..4 (tiledWGSL) and M > 4 (q1TiledF16WGSL) to the direct kernel. Both
+ * must give the bits of main's q8Mode baseline path (tiledWGSL at every M >= 2; linearWGSL at M = 1).
+ */
+describe("PowerVR's q8 route equals main's q8Mode baseline bit for bit", () => {
+	let noSg: Gpu;
+	let routeOps: Ops;
+	let baseOps: Ops;
+	beforeAll(async () => {
+		noSg = await Gpu.create(await webgpu(), { subgroups: false });
+		routeOps = new Ops(noSg, { q8Mode: 'f16_sg', q8Direct: true });
+		baseOps = new Ops(noSg, { q8Mode: 'baseline' });
+	});
+	afterAll(() => {
+		routeOps?.destroy();
+		baseOps?.destroy();
+		noSg?.destroy();
+	});
+	// label, M, N, K, layout
+	const shapes: [string, number, number, number, 'row' | 'tile'][] = [
+		['M=1 (linearWGSL both)', 1, 256, 512, 'row'],
+		['M=4', 4, 320, 2048, 'row'],
+		['M=4 split-K', 4, 192, 1536, 'row'],
+		['M=5', 5, 256, 1024, 'row'],
+		['M=22 split-K', 22, 128, 2048, 'row'],
+		['M=88', 88, 512, 512, 'row'],
+		['M=88 tile layout', 88, 512, 512, 'tile'],
+		['M=8 tile layout, N % 64 != 0', 8, 100, 512, 'tile']
+	];
+	it.each(shapes)('%s', async (_l, M, N, K, layout) => {
+		const q = quantize(toBf16(rand(N * K, M + N)), N, K, 'q8', 64);
+		const lin: Linear = { fmt: 'q8', N, K, G: 64, w: noSg.upload(q.words), scales: noSg.upload(q.scales), bias: noSg.upload(rand(N, 9)) };
+		let routeLin = lin;
+		if (layout === 'tile') {
+			const rp = repackLowBitCpu(q.words, new Uint32Array((q.scales as Float32Array).buffer), N, K, 64, 4, 2);
+			routeLin = { ...lin, w: noSg.upload(rp.w), scales: noSg.upload(rp.s), repack: { tn: 4, wgX: 16, direct: true } };
+		}
+		const x = noSg.upload(rand(M * K, 3));
+		const y0 = rand(M * N, 4);
+		const outs: Float32Array[] = [];
+		for (const [o, l] of [
+			[baseOps, lin],
+			[routeOps, routeLin]
+		] as const) {
+			const y = noSg.upload(y0);
+			const prog = new Program();
+			o.linear(prog, view(x, K), l, view(y, N), M, { act: 'silu', acc: true });
+			await prog.run(noSg);
+			outs.push(await noSg.readF32(y, M * N));
+		}
+		expect(sameBits(outs[1], outs[0])).toBe(0);
+	});
+
+	it("Loader.stack(..., 'direct') lays pre-quantised q8 layers out for the direct kernel, with the same outputs", async () => {
+		// One layer: hidden 128, one head (head dim 128) and one KV head, intermediate 192.
+		const H = 128;
+		const I = 192;
+		const shapes: Record<string, [number, number]> = {
+			'self_attn.q_proj': [128, H],
+			'self_attn.k_proj': [128, H],
+			'self_attn.v_proj': [128, H],
+			'self_attn.o_proj': [H, 128],
+			'mlp.gate_proj': [I, H],
+			'mlp.up_proj': [I, H],
+			'mlp.down_proj': [H, I]
+		};
+		const tensors: Record<string, { dtype: string; shape: number[]; data: ArrayBufferView }> = {};
+		let seed = 1;
+		for (const [n, [N, K]] of Object.entries(shapes)) {
+			const q = quantize(toBf16(rand(N * K, seed++)), N, K, 'q8', 64);
+			tensors[`m.layers.0.${n}.weight`] = { dtype: 'I8', shape: [N, K], data: new Uint8Array(q.words.buffer) };
+			tensors[`m.layers.0.${n}.weight_scale`] = { dtype: 'F32', shape: [N, K / 64], data: q.scales };
+		}
+		tensors['m.layers.0.input_layernorm.weight'] = { dtype: 'F32', shape: [H], data: rand(H, 50) };
+		tensors['m.layers.0.post_attention_layernorm.weight'] = { dtype: 'F32', shape: [H], data: rand(H, 51) };
+		tensors['m.norm.weight'] = { dtype: 'F32', shape: [H], data: rand(H, 52) };
+		const st = await openSafetensors(memorySource(rawSafetensors(tensors)));
+		const cfg = { hidden_size: H, intermediate_size: I, num_layers: 1, num_heads: 1, head_dim: 128 };
+		const policy = { name: 'test', linear: () => ({ fmt: 'q8' as const, G: 64 }) };
+		const rowLoader = new Loader(noSg, baseOps, st, policy);
+		const row = await rowLoader.stack('m', cfg, 1, 1e-5, 1, 'none');
+		await rowLoader.finish();
+		const tileLoader = new Loader(noSg, routeOps, st, policy);
+		const tiled = await tileLoader.stack('m', cfg, 1, 1e-5, 1, 'direct');
+		await tileLoader.finish();
+		expect(tileLoader.weightBytes).toBe(rowLoader.weightBytes);
+		for (const k of ['qkv', 'o', 'gu', 'down'] as const) {
+			const a = row.layers[0][k];
+			const b = tiled.layers[0][k];
+			expect(a.repack).toBeUndefined();
+			expect(b.repack).toEqual({ tn: 4, wgX: 16, direct: true });
+			const M = 22;
+			const x = noSg.upload(rand(M * a.K, 11));
+			const outs: Float32Array[] = [];
+			for (const [o, l] of [
+				[baseOps, a],
+				[routeOps, b]
+			] as const) {
+				const y = noSg.f32(M * a.N);
+				const prog = new Program();
+				o.linear(prog, view(x, a.K), l, view(y, a.N), M, {});
+				await prog.run(noSg);
+				outs.push(await noSg.readF32(y, M * a.N));
+			}
+			expect(sameBits(outs[1], outs[0])).toBe(0);
+		}
 	});
 });

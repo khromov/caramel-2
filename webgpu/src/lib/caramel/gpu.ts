@@ -48,11 +48,12 @@ export interface PerfOpts {
 	 */
 	q8Direct?: boolean;
 	/**
-	 * Attention over at most 32 keys without a KV cache (the flow decoder's and the feature encoder's
-	 * self-attention) on `attnPvSmallWGSL`, which adds the same terms in the same tree as attnPvWGSL
-	 * without its barriers. Bit-identical on PowerVR (measured); a compiler may reassociate the
-	 * unrolled sum (Metal does: last-bit differences), so it is on only where measured. Default:
-	 * PowerVR only.
+	 * Self-attention over at most 32 keys without a KV cache (the flow decoder's and the feature
+	 * encoder's) on attnPvWGSL's small-row variant, which drops the 128-lane workgroup reduction and
+	 * adds the exp terms in the same tree as plain f32 adds. On the measured driver (PowerVR D-Series,
+	 * Pixel 10 Pro) the output bits are identical; a compiler that reassociates the unrolled sum (Metal
+	 * does) gives last-bit differences instead, a divergence the Tier V policy accepts. Default: on
+	 * only for the measured GPU family, PowerVR D-Series.
 	 */
 	attnSmall?: boolean;
 	l11Prune?: boolean;
@@ -71,6 +72,7 @@ export function defaultPerfOpts(gpu: Gpu): Required<PerfOpts> {
 	// Imagination PowerVR (Pixel 10 Pro, D-Series: vendor 'img-tec'). The kernels gated on it were
 	// measured only there; every other GPU keeps the kernels it ran before.
 	const powervr = vendor.includes('img-tec') || vendor.includes('imagination');
+	const powervrD = powervr && (gpu.info.architecture ?? '').toLowerCase() === 'd-series';
 	return {
 		vocMode: gpu.f16 ? 'f16_repack' : 'f32_repack',
 		q8Mode:
@@ -82,7 +84,7 @@ export function defaultPerfOpts(gpu: Gpu): Required<PerfOpts> {
 		lowBit: defaultLowBit(vendor),
 		bf16Direct: powervr,
 		q8Direct: powervr,
-		attnSmall: powervr,
+		attnSmall: powervrD,
 		l11Prune: true,
 		pipelineSync: true
 	};

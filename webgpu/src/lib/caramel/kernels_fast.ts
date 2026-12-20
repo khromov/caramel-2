@@ -928,6 +928,9 @@ export function directLinearWGSL(o: {
 }): string {
 	const { fmt, G, tm, tn, wgX, wgY, repack, split } = o;
 	if (repack && (fmt === 'bf16' || fmt === 'q3a' || wgX !== 16)) throw new Error('directLinearWGSL: repack needs q4a or q8 and wgX = 16');
+	// One scale per K step (8 values; 32 for q3a): a group must hold whole steps.
+	if ((fmt === 'q8' || fmt === 'q4a') && G % 8 !== 0) throw new Error(`directLinearWGSL: ${fmt} group size G=${G} must be a multiple of 8`);
+	if (fmt === 'q3a' && G % 32 !== 0) throw new Error(`directLinearWGSL: q3a group size G=${G} must be a multiple of 32`);
 	const accs: string[] = [];
 	for (let m = 0; m < tm; m++) for (let j = 0; j < tn; j++) accs.push(`var a${m}_${j} = 0.0;`);
 	const xRows: string[] = [];
