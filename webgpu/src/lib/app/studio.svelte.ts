@@ -261,7 +261,7 @@ export class Studio {
 	/** Deduplicated total bytes cached across all formats (shared files counted once). */
 	cachedTotalBytes = $state(0);
 
-	voice = $state<Voice>('female');
+	voice = $state<Voice>('male');
 	tone = $state<Tone>({ id: 'normal' });
 	steps = $state<Steps>(7);
 	/** Candidates generated in parallel per line (4 picks the cleanest; 1 streams single takes). */
