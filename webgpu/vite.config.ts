@@ -1,8 +1,24 @@
+import { execSync } from 'node:child_process';
 import { defineConfig } from 'vitest/config';
 import adapter from '@sveltejs/adapter-static';
 import { sveltekit } from '@sveltejs/kit/vite';
 
+function gitSha(): string {
+	const env = process.env.GITHUB_SHA?.trim();
+	if (env) return env;
+	try {
+		return execSync('git rev-parse HEAD', { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+	} catch {
+		return '';
+	}
+}
+
+const COMMIT_SHA = gitSha();
+
 export default defineConfig({
+	define: {
+		__COMMIT_SHA__: JSON.stringify(COMMIT_SHA)
+	},
 	plugins: [
 		sveltekit({
 			compilerOptions: {

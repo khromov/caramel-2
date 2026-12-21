@@ -1,6 +1,20 @@
 import { SAMPLE_RATE } from './audio';
 
 /**
+ * On iOS Safari, pure Web Audio defaults to the 'ambient' audio session, which is muted when the
+ * hardware Ring/Silent switch is on. Switching to 'playback' routes it like media elements.
+ */
+function ensurePlaybackSession(): void {
+	if (typeof navigator === 'undefined' || !('audioSession' in navigator)) return;
+	try {
+		const session = (navigator as Navigator & { audioSession?: { type: string } }).audioSession;
+		if (session && session.type !== 'playback') session.type = 'playback';
+	} catch {
+		/* unsupported or rejected */
+	}
+}
+
+/**
  * Web Audio output for live streaming (chunks scheduled back to back) and for playing finished
  * takes. Everything goes through `analyser`, so visualisers can draw whatever is playing.
  */
@@ -18,6 +32,7 @@ export class Player {
 	}
 
 	private ensure(): AudioContext {
+		ensurePlaybackSession();
 		if (!this.ctx) {
 			this.ctx = new AudioContext({ sampleRate: SAMPLE_RATE });
 			this.out = this.ctx.createGain();
@@ -31,6 +46,7 @@ export class Player {
 
 	/** Call from a user gesture (click) before the first sound. */
 	async resume(): Promise<void> {
+		ensurePlaybackSession();
 		const ctx = this.ensure();
 		if (ctx.state !== 'running') await ctx.resume();
 	}

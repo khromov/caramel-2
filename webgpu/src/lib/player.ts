@@ -1,3 +1,13 @@
+function ensurePlaybackSession(): void {
+	if (typeof navigator === 'undefined' || !('audioSession' in navigator)) return;
+	try {
+		const session = (navigator as Navigator & { audioSession?: { type: string } }).audioSession;
+		if (session && session.type !== 'playback') session.type = 'playback';
+	} catch {
+		/* unsupported or rejected */
+	}
+}
+
 /** Plays streamed chunks back to back with Web Audio. */
 export class StreamPlayer {
 	private ctx: AudioContext;
@@ -6,10 +16,12 @@ export class StreamPlayer {
 	underruns = 0;
 
 	constructor(sampleRate = 48000) {
+		ensurePlaybackSession();
 		this.ctx = new AudioContext({ sampleRate });
 	}
 
 	async resume(): Promise<void> {
+		ensurePlaybackSession();
 		if (this.ctx.state !== 'running') await this.ctx.resume();
 	}
 
